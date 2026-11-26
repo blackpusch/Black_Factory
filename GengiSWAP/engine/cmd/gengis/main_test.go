@@ -52,7 +52,7 @@ func TestCLI_PlanCheckDecideQAFailAndAbort(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(taskDir, "index.md"), []byte(indexMD), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	chunkMD := "# Chunk 01: CLI test\n- *Criterio de aceptación:* app.txt válido\n- *Verificación:* `findstr ok app.txt`\n- *Prueba de que puede fallar:* borrar app.txt falla findstr.\n"
+	chunkMD := "# Chunk 01: CLI test\n- *Criterio de aceptación:* app.txt válido\n- *Verificación:* `" + containsCmd("ok", "app.txt") + "`\n- *Prueba de que puede fallar:* borrar app.txt falla findstr.\n"
 	if err := os.WriteFile(filepath.Join(chunksDir, "01_cli.md"), []byte(chunkMD), 0o644); err != nil {
 		t.Fatal(err)
 	}

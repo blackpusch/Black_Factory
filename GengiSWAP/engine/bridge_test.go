@@ -95,7 +95,7 @@ Aceptar rutas .. hace fallar TestScope con código 1.
 		t.Fatalf("MaxRetries = %d, esperaba 4", maxRetries)
 	}
 	repo, err := ParseTargetRepoFromDir(taskDir)
-	if err != nil || repo != filepath.FromSlash("C:/Repos/Demo") {
+	if err != nil || repo != `C:\Repos\Demo` {
 		t.Fatalf("TargetRepo = %q, err=%v", repo, err)
 	}
 	if !scope.Allows("src/main.go") || !scope.Allows("docs/guia.md") {
@@ -293,7 +293,7 @@ func TestBridgeLifecycle_RealGitRepoPlanCheckDecideStatus(t *testing.T) {
 
 	chunkMD := "# Chunk 01: Actualizar src/app.txt\n\n" +
 		"- *Criterio de aceptación:* `src/app.txt` contiene la marca LISTO.\n" +
-		"- *Verificación:* `findstr LISTO src\\app.txt`\n" +
+		"- *Verificación:* `" + containsCmd("LISTO", "src/app.txt") + "`\n" +
 		"- *Prueba de que puede fallar:* Sin LISTO en src/app.txt findstr retorna salida 1.\n"
 	if err := os.WriteFile(filepath.Join(chunksDir, "01_app.md"), []byte(chunkMD), 0o644); err != nil {
 		t.Fatal(err)
@@ -446,7 +446,7 @@ func TestBridge_ResplitChunkInteractive(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(taskDir, "index.md"), []byte(indexMD), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	chunkMD := "# Chunk 01: Grande\n- *Criterio de aceptación:* contiene listo.\n- *Verificación:* `findstr LISTO mod.txt`\n- *Prueba de que puede fallar:* sin LISTO retorna 1.\n"
+	chunkMD := "# Chunk 01: Grande\n- *Criterio de aceptación:* contiene listo.\n- *Verificación:* `" + containsCmd("LISTO", "mod.txt") + "`\n- *Prueba de que puede fallar:* sin LISTO retorna 1.\n"
 	if err := os.WriteFile(filepath.Join(chunksDir, "01_grande.md"), []byte(chunkMD), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -469,7 +469,7 @@ func TestBridge_ResplitChunkInteractive(t *testing.T) {
 		"RESPLIT_CHUNK",
 		"dividir en dos partes",
 		"2",
-		"01a_parte", "Primera parte", "archivo listo", "findstr BASE mod.txt", "sin BASE falla",
+		"01a_parte", "Primera parte", "archivo listo", containsCmd("BASE", "mod.txt"), "sin BASE falla",
 		"01b_parte", "Segunda parte", "ok", "echo ok", "echo no falla",
 	}, "\n") + "\n"
 
@@ -661,7 +661,7 @@ func TestCheckChunk_FailureAfterCommitKeepsConsistentStateAndConvergesOnRetry(t 
 	if err := os.WriteFile(filepath.Join(taskDir, "index.md"), []byte(indexMD), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	chunkMD := "# Chunk 01: Actualizar src/app.txt\n- *Criterio de aceptación:* contiene LISTO.\n- *Verificación:* `findstr LISTO src\\app.txt`\n- *Prueba de que puede fallar:* sin LISTO devuelve código 1.\n"
+	chunkMD := "# Chunk 01: Actualizar src/app.txt\n- *Criterio de aceptación:* contiene LISTO.\n- *Verificación:* `" + containsCmd("LISTO", "src/app.txt") + "`\n- *Prueba de que puede fallar:* sin LISTO devuelve código 1.\n"
 	if err := os.WriteFile(filepath.Join(chunksDir, "01_app.md"), []byte(chunkMD), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -820,7 +820,7 @@ func TestDecideChunk_WithAndWithoutExplicitTargetRepo(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(taskDir, "index.md"), []byte(indexMD), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			chunkMD := "# Chunk 01: App\n- *Criterio de aceptación:* contiene LISTO.\n- *Verificación:* `findstr LISTO app.txt`\n- *Prueba de que puede fallar:* sin LISTO falla.\n"
+			chunkMD := "# Chunk 01: App\n- *Criterio de aceptación:* contiene LISTO.\n- *Verificación:* `" + containsCmd("LISTO", "app.txt") + "`\n- *Prueba de que puede fallar:* sin LISTO falla.\n"
 			if err := os.WriteFile(filepath.Join(chunksDir, "01_app.md"), []byte(chunkMD), 0o644); err != nil {
 				t.Fatal(err)
 			}
