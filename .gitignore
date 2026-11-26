@@ -35,3 +35,6 @@ goldfish_review_report.md
 # 1_Intake: WorkItems con peticiones reales (privados) y binario local
 1_Intake/work_items/
 1_Intake/intake
+
+# 2_Spec_Writer: binario local (los documentos viven en la bóveda privada de 0_Brain)
+2_Spec_Writer/spec

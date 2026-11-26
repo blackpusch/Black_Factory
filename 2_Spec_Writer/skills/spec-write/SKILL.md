@@ -1,0 +1,83 @@
+---
+name: spec-write
+description: A partir de un WorkItem triado (FTD o ASDD), generar y redactar el documento FTD o la spec ASDD en la bóveda de 0_Brain, pasar su gate determinista y, en ASDD, obtener la aprobación humana.
+---
+
+# Skill `spec-write` (Equipo `2_Spec_Writer`)
+
+## Cuándo usarla
+
+Cuando `1_Intake` entrega un WorkItem con `status: triaged` y `lane: FTD` o
+`lane: ASDD`. Los carriles CONSULTA y ACLARAR no pasan por aquí.
+
+## Comandos (`spec`; `spec.exe` en Windows)
+
+```text
+2_Spec_Writer/spec new <WorkItem.md> --vault 0_Brain/vault [--project <proyecto>] [--author A] [--branch B]
+2_Spec_Writer/spec gate <doc.md> [--content-only] [--json]
+2_Spec_Writer/spec approve <spec.md> --by "<persona>"     ← SOLO lo ejecuta una persona
+```
+
+Códigos de salida: `0` ok, `1` error o gate fallido, `2` uso incorrecto. Sin
+`--author` ni `--branch`, se toman `git config user.name` y la rama actual.
+
+## Procedimiento
+
+1. **Read-Before-Act**: aplica la skill `brain-query` sobre las rutas del
+   WorkItem (`covers_paths`) y consulta `constitution.md`, `risk_zones.md` y
+   las specs o FTD previos del proyecto.
+2. **Generar el esqueleto** con `spec new`:
+   - FTD → `<vault>/projects/<proyecto>/ftd/<slug>.md`;
+   - ASDD → `<vault>/projects/<proyecto>/specs/<slug>.md`.
+
+   La petición original queda citada en un bloque fenced; no cuenta como
+   contenido propio de ninguna sección.
+3. **Redactar** según el carril.
+
+   **FTD** (*Fast-Track Development*):
+   - `## Intent`: qué cambia y por qué merece la pena.
+   - `## Scope`: qué entra y qué queda explícitamente fuera.
+   - `## Checklist`: una línea por tarea,
+     `- [ ] tarea — comprobación que la demuestra`.
+   - `## Evidence`: se rellena durante la construcción. Una tarea solo se marca
+     `[x]` con su comprobación observada; lo no ejecutado se escribe como «not
+     executed».
+   - `## Next`: el siguiente paso único.
+
+   **ASDD** (*Agent Spec-Driven Development*). La spec responde las cuatro
+   preguntas:
+   - `## What the user can do`;
+   - `## Expected result`, con una línea `Reference: …` que apunte a la
+     referencia aprobada por el humano (captura, boceto o respuesta de API
+     esperada);
+   - `## What it must respect`: decisiones previas, specs y comportamiento
+     existente;
+   - `## How it proves it`: pruebas de aceptación y evidencia que quedará.
+
+   Además, `## Out of scope`, y en `## Open decisions` cada decisión heredada
+   del WorkItem debe quedar resuelta (`- [x] decisión — resolución`). Si no
+   puedes resolver una, pregunta al usuario; no la inventes.
+4. **Pasar el gate**:
+   - FTD: `spec gate <doc>` debe dar OK antes de entregar a `3_Builder` (al
+     principio, con al menos una tarea en la Checklist).
+   - ASDD: `spec gate <spec> --content-only` debe dar OK. Después, **pide al
+     usuario** que ejecute `spec approve <spec> --by "<su nombre>"` en su
+     terminal.
+5. **Entregar a `3_Builder`** solo si `spec gate <doc>` (sin `--content-only`)
+   da OK.
+
+## Reglas
+
+- **Nunca ejecutes `spec approve`**, ni lo simules con una pseudo-terminal, ni
+  edites los campos de aprobación. La aprobación de un agente no cuenta como la
+  de un humano. El motor exige una terminal interactiva y que se escriba
+  «aprobar», y liga la aprobación al contenido (`approval_hash`): si cambias la
+  spec después de aprobada, el gate falla y hay que volver a pedir la
+  aprobación.
+- No edites a mano `status`, `approved_by`, `approved_at`, `approval_hash` ni
+  `decisions_seeded`. Las tareas y decisiones siguen el formato
+  «- [ ] texto — comprobación/resolución».
+- **G4:** el gate rechaza secretos, tokens, cadenas de conexión y rutas
+  personales.
+- Los documentos viven en la bóveda privada de `0_Brain` (fuera de Git) y
+  deben seguir pasando `brain verify`.

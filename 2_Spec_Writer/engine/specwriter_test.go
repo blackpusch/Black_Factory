@@ -1,0 +1,376 @@
+package specwriter
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	brain "blackfactory/brain"
+	intake "blackfactory/intake"
+)
+
+var now = time.Date(2026, 11, 26, 15, 0, 0, 0, time.UTC)
+
+// newVault crea una bóveda real de 0_Brain desde los esquemas del repo.
+func newVault(t *testing.T) string {
+	t.Helper()
+	v := filepath.Join(t.TempDir(), "vault")
+	if err := brain.InitVault(v, filepath.Join("..", "..", "0_Brain", "schemas")); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// triagedWI crea un WorkItem, rellena los campos del agente y lo tría como haría `intake triage`.
+func triagedWI(t *testing.T, title, request string, fields map[string]string, decisions ...string) string {
+	t.Helper()
+	p, err := intake.New(intake.NewOptions{Dir: t.TempDir(), Title: title, Request: request, Source: "cli", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(p)
+	var keys []string
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	s, _ := intake.SetFrontmatter(string(raw), keys, fields)
+	for _, d := range decisions {
+		s = strings.Replace(s, intake.SectionDecision+"\n", intake.SectionDecision+"\n- "+d+"\n", 1)
+	}
+	os.WriteFile(p, []byte(s), 0o644)
+	wi, err := intake.Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issues := intake.ValidateInput(wi); len(issues) > 0 {
+		t.Fatalf("WorkItem de prueba inválido: %v", issues)
+	}
+	dec := intake.Classify(wi)
+	s, _ = intake.SetFrontmatter(wi.Raw, []string{"status", "lane", "lane_reason", "triaged_at"}, map[string]string{
+		"status": intake.StatusTriaged, "lane": dec.Lane, "lane_reason": intake.Quote(dec.Reason), "triaged_at": intake.Quote(now.Format(time.RFC3339)),
+	})
+	os.WriteFile(p, []byte(s), 0o644)
+	return p
+}
+
+func ftdWI(t *testing.T) string {
+	return triagedWI(t, "Total en el CSV de pedidos", "Añade una columna al CSV de pedidos con el total que ya muestra la pantalla",
+		map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "false", "affected_paths": "[src/export/orders_csv.py]"})
+}
+
+func asddWI(t *testing.T) string {
+	return triagedWI(t, "Exportar pedidos por organización", "Permite exportar pedidos por organización",
+		map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "true"},
+		"Qué pedidos puede ver cada rol", "Columnas del archivo según el rol")
+}
+
+func replaceSection(t *testing.T, path, heading, content string) {
+	t.Helper()
+	raw, _ := os.ReadFile(path)
+	s := string(raw)
+	i := strings.Index(s, heading+"\n")
+	if i < 0 {
+		t.Fatalf("no está %s", heading)
+	}
+	j := strings.Index(s[i+len(heading):], "\n## ")
+	end := len(s)
+	if j >= 0 {
+		end = i + len(heading) + j + 1
+	}
+	s = s[:i] + heading + "\n\n" + content + "\n\n" + s[end:]
+	os.WriteFile(path, []byte(s), 0o644)
+}
+
+func setFM(t *testing.T, path string, kv map[string]string) {
+	t.Helper()
+	raw, _ := os.ReadFile(path)
+	var keys []string
+	for k := range kv {
+		keys = append(keys, k)
+	}
+	s, err := intake.SetFrontmatter(string(raw), keys, kv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(path, []byte(s), 0o644)
+}
+
+func mustGate(t *testing.T, path string, contentOnly bool) Report {
+	t.Helper()
+	r, err := Gate(path, contentOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func hasIssue(r Report, section string) bool {
+	for _, i := range r.Issues {
+		if i.Section == section {
+			return true
+		}
+	}
+	return false
+}
+
+func TestFTD_Lifecycle(t *testing.T) {
+	vault := newVault(t)
+	p, err := New(NewOptions{WorkItemPath: ftdWI(t), Vault: vault, Project: "pedidos", Author: "Ana", Branch: "feat/total-csv", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(vault, "projects", "pedidos", "ftd", "total-en-el-csv-de-pedidos.md"); p != want {
+		t.Fatalf("ruta %s, esperada %s", p, want)
+	}
+	raw, _ := os.ReadFile(p)
+	for _, w := range []string{"type: ftd", "status: in-progress", "work_item: WI-20261126-001", `author: "Ana"`, "covers_paths: [src/export/orders_csv.py]", "## Intent", "## Evidence"} {
+		if !strings.Contains(string(raw), w) {
+			t.Fatalf("falta %q:\n%s", w, raw)
+		}
+	}
+	// La bóveda sigue siendo válida para brain verify con el documento nuevo.
+	if rep, err := brain.ValidateVault(vault); err != nil || !rep.OK {
+		t.Fatalf("brain ValidateVault: %v %+v", err, rep.Issues)
+	}
+
+	r := mustGate(t, p, false)
+	if r.OK || !hasIssue(r, "## Intent") || !hasIssue(r, "## Checklist") {
+		t.Fatalf("esqueleto vacío debía fallar en Intent y Checklist: %+v", r.Issues)
+	}
+	replaceSection(t, p, "## Intent", "Exponer el total por pedido en el CSV para conciliación contable.")
+	replaceSection(t, p, "## Scope", "Dentro: columna `total`. Fuera: cambiar formato de otras columnas.")
+	replaceSection(t, p, "## Checklist", "- [x] Añadir columna total — test test_csv_total pasa")
+	replaceSection(t, p, "## Next", "Abrir PR.")
+	if r := mustGate(t, p, false); r.OK || !hasIssue(r, "## Evidence") {
+		t.Fatalf("tarea hecha sin evidencia debía fallar: %+v", r.Issues)
+	}
+	replaceSection(t, p, "## Evidence", "- test_csv_total: 1 passed")
+	if r := mustGate(t, p, false); !r.OK {
+		t.Fatalf("FTD completo debía pasar: %+v", r.Issues)
+	}
+	replaceSection(t, p, "## Checklist", "- [x] Añadir columna total — test pasa\n- [ ] Documentar columna — README actualizado")
+	setFM(t, p, map[string]string{"status": "done"})
+	if r := mustGate(t, p, false); r.OK || !hasIssue(r, "## Checklist") {
+		t.Fatalf("done con tareas abiertas debía fallar: %+v", r.Issues)
+	}
+}
+
+func TestASDD_SpecGateAndApproval(t *testing.T) {
+	vault := newVault(t)
+	p, err := New(NewOptions{WorkItemPath: asddWI(t), Vault: vault, Project: "pedidos", Author: "Ana", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(p, filepath.Join("pedidos", "specs", "exportar-pedidos-por-organizacion.md")) {
+		t.Fatalf("ruta inesperada %s", p)
+	}
+	raw, _ := os.ReadFile(p)
+	if !strings.Contains(string(raw), "- [ ] Qué pedidos puede ver cada rol") || !strings.Contains(string(raw), "status: draft") {
+		t.Fatalf("decisiones no heredadas o status incorrecto:\n%s", raw)
+	}
+
+	r := mustGate(t, p, true)
+	for _, sec := range []string{"## What the user can do", "## Expected result", "## Out of scope", "## Open decisions"} {
+		if !hasIssue(r, sec) {
+			t.Fatalf("falta problema en %s: %+v", sec, r.Issues)
+		}
+	}
+	replaceSection(t, p, "## What the user can do", "Un gestor descarga un CSV con los pedidos de su organización.")
+	replaceSection(t, p, "## Expected result", "CSV con columnas id, fecha, total.\n\nReference: respuesta de ejemplo en docs/export_ejemplo.csv aprobada por Ana.")
+	replaceSection(t, p, "## What it must respect", "Permisos por rol existentes.")
+	replaceSection(t, p, "## How it proves it", "Tests de aceptación por rol.")
+	replaceSection(t, p, "## Out of scope", "Exportar a Excel.")
+	if r := mustGate(t, p, true); r.OK || !hasIssue(r, "## Open decisions") {
+		t.Fatalf("decisiones sin resolver debían bloquear: %+v", r.Issues)
+	}
+	replaceSection(t, p, "## Open decisions", "- [x] Qué pedidos puede ver cada rol — solo los de su organización\n- [x] Columnas según el rol — iguales para todos")
+	if r := mustGate(t, p, true); !r.OK {
+		t.Fatalf("spec completa debía pasar el gate de contenido: %+v", r.Issues)
+	}
+	if r := mustGate(t, p, false); r.OK || !hasIssue(r, "status") {
+		t.Fatalf("sin aprobar debía fallar el gate completo: %+v", r.Issues)
+	}
+	if err := Approve(p, "", now); err == nil {
+		t.Fatal("aprobar sin --by debía fallar")
+	}
+	if err := Approve(p, "Ana", now); err != nil {
+		t.Fatal(err)
+	}
+	if r := mustGate(t, p, false); !r.OK || r.Status != StatusApproved {
+		t.Fatalf("spec aprobada debía pasar: %+v", r)
+	}
+	if rep, err := brain.ValidateVault(vault); err != nil || !rep.OK {
+		t.Fatalf("brain ValidateVault: %v %+v", err, rep.Issues)
+	}
+}
+
+func TestApproveRefusesIncompleteSpec(t *testing.T) {
+	vault := newVault(t)
+	p, _ := New(NewOptions{WorkItemPath: asddWI(t), Vault: vault, Project: "pedidos", Now: now})
+	if err := Approve(p, "Ana", now); err == nil || !strings.Contains(err.Error(), "gate de contenido") {
+		t.Fatalf("una spec incompleta no se puede aprobar: %v", err)
+	}
+}
+
+func TestNewRejectsNonBuildLanesAndDuplicates(t *testing.T) {
+	vault := newVault(t)
+	consulta := triagedWI(t, "Elegir cola", "¿Qué librería de colas conviene?", map[string]string{"authorizes_change": "no"})
+	if _, err := New(NewOptions{WorkItemPath: consulta, Vault: vault, Project: "p", Now: now}); err == nil {
+		t.Fatal("CONSULTA no debe generar documento")
+	}
+	draft, _ := intake.New(intake.NewOptions{Dir: t.TempDir(), Title: "Sin triar", Request: "r", Source: "cli", Now: now})
+	if _, err := New(NewOptions{WorkItemPath: draft, Vault: vault, Project: "p", Now: now}); err == nil {
+		t.Fatal("un WorkItem sin triar no debe generar documento")
+	}
+	if _, err := New(NewOptions{WorkItemPath: ftdWI(t), Vault: vault, Project: "p", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(NewOptions{WorkItemPath: ftdWI(t), Vault: vault, Project: "p", Now: now}); err == nil {
+		t.Fatal("un segundo documento con el mismo título no debe sobrescribir el primero")
+	}
+	if _, err := New(NewOptions{WorkItemPath: ftdWI(t), Vault: filepath.Join(vault, "nope"), Project: "p", Now: now}); err == nil {
+		t.Fatal("bóveda inexistente debe fallar")
+	}
+	if _, err := New(NewOptions{WorkItemPath: ftdWI(t), Vault: vault, Project: "Mal Proyecto", Now: now}); err == nil {
+		t.Fatal("proyecto con formato inválido debe fallar")
+	}
+}
+
+func TestSlugify(t *testing.T) {
+	cases := map[string]string{
+		"Exportar pedidos por organización": "exportar-pedidos-por-organizacion",
+		"  ¿Añadir ÑANDÚ?  ":                "anadir-nandu",
+		"CSV: total / IVA (2026)":           "csv-total-iva-2026",
+	}
+	for in, want := range cases {
+		if got := Slugify(in); got != want {
+			t.Fatalf("Slugify(%q) = %q, esperado %q", in, got, want)
+		}
+	}
+	if len(Slugify(strings.Repeat("palabra ", 20))) > 60 {
+		t.Fatal("slug demasiado largo")
+	}
+}
+
+func TestGateIgnoresFencedRequestContent(t *testing.T) {
+	vault := newVault(t)
+	wi := triagedWI(t, "Con checklist en la petición", "## Checklist\n- [x] algo hecho\n[enlace](no/existe.md)",
+		map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "false"})
+	p, err := New(NewOptions{WorkItemPath: wi, Vault: vault, Project: "p", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := mustGate(t, p, false)
+	if !hasIssue(r, "## Intent") || !hasIssue(r, "## Checklist") {
+		t.Fatalf("el contenido de la petición citada no debe contar como propio: %+v", r.Issues)
+	}
+	if rep, _ := brain.ValidateVault(vault); !rep.OK {
+		t.Fatalf("los enlaces dentro de la petición citada no deben romper la bóveda: %+v", rep.Issues)
+	}
+}
+
+// readySpec deja una spec ASDD con contenido completo (decisiones resueltas).
+func readySpec(t *testing.T) (vault, path string) {
+	t.Helper()
+	vault = newVault(t)
+	p, err := New(NewOptions{WorkItemPath: asddWI(t), Vault: vault, Project: "pedidos", Author: "Ana", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaceSection(t, p, "## What the user can do", "Un gestor descarga los pedidos de su organización.")
+	replaceSection(t, p, "## Expected result", "CSV con id y total.\nReference: ejemplo aprobado.")
+	replaceSection(t, p, "## What it must respect", "Permisos por rol.")
+	replaceSection(t, p, "## How it proves it", "Tests de aceptación.")
+	replaceSection(t, p, "## Out of scope", "Excel.")
+	replaceSection(t, p, "## Open decisions", "- [x] Qué pedidos ve cada rol — los de su organización\n- [x] Columnas según el rol — iguales")
+	if r := mustGate(t, p, true); !r.OK {
+		t.Fatalf("spec de prueba incompleta: %+v", r.Issues)
+	}
+	return vault, p
+}
+
+func TestApprovalIsBoundToContent(t *testing.T) {
+	_, p := readySpec(t)
+	if err := Approve(p, "Ana", now); err != nil {
+		t.Fatal(err)
+	}
+	if r := mustGate(t, p, false); !r.OK {
+		t.Fatalf("recién aprobada debía pasar: %+v", r.Issues)
+	}
+	replaceSection(t, p, "## Expected result", "CSV con id, total y datos personales.\nReference: otra.")
+	if r := mustGate(t, p, false); r.OK || !hasIssue(r, "status") {
+		t.Fatalf("un cambio tras la aprobación debe invalidarla: %+v", r.Issues)
+	}
+	if err := Approve(p, "Ana", now); err != nil {
+		t.Fatal(err)
+	}
+	if r := mustGate(t, p, false); !r.OK {
+		t.Fatalf("tras re-aprobar debía pasar: %+v", r.Issues)
+	}
+}
+
+func TestManualApprovalEditWithoutHashFails(t *testing.T) {
+	_, p := readySpec(t)
+	setFM(t, p, map[string]string{"status": "approved", "approved_by": `"Ana"`, "approved_at": `"x"`})
+	if r := mustGate(t, p, false); r.OK {
+		t.Fatal("editar el frontmatter a mano sin approval_hash válido no debe pasar el gate")
+	}
+}
+
+func TestInlineTripleBackticksDoNotHideOpenDecisions(t *testing.T) {
+	_, p := readySpec(t)
+	replaceSection(t, p, "## Open decisions", "```json``` es el formato\n- [ ] Qué pedidos ve cada rol\n- [ ] Columnas según el rol")
+	if r := mustGate(t, p, true); r.OK || !hasIssue(r, "## Open decisions") {
+		t.Fatalf("```json``` inline no abre un fence: las decisiones abiertas deben contar: %+v", r.Issues)
+	}
+}
+
+func TestSeededDecisionsCannotBeDeleted(t *testing.T) {
+	_, p := readySpec(t)
+	replaceSection(t, p, "## Open decisions", "- Columnas")
+	if r := mustGate(t, p, true); r.OK || !hasIssue(r, "## Open decisions") {
+		t.Fatalf("borrar decisiones sembradas debe fallar: %+v", r.Issues)
+	}
+}
+
+func TestTasksRequireCheckOrResolution(t *testing.T) {
+	_, p := readySpec(t)
+	replaceSection(t, p, "## Open decisions", "- [x] Qué pedidos ve cada rol\n- [x] Columnas — iguales")
+	if r := mustGate(t, p, true); r.OK || !hasIssue(r, "## Open decisions") {
+		t.Fatalf("decisión resuelta sin «— resolución» debe fallar: %+v", r.Issues)
+	}
+	vault := newVault(t)
+	f, _ := New(NewOptions{WorkItemPath: ftdWI(t), Vault: vault, Project: "p", Now: now})
+	replaceSection(t, f, "## Intent", "x")
+	replaceSection(t, f, "## Scope", "x")
+	replaceSection(t, f, "## Next", "x")
+	replaceSection(t, f, "## Checklist", "- [x] hecho")
+	replaceSection(t, f, "## Evidence", "algo")
+	if r := mustGate(t, f, false); r.OK || !hasIssue(r, "## Checklist") {
+		t.Fatalf("tarea sin «— comprobación» debe fallar: %+v", r.Issues)
+	}
+}
+
+func TestLinksInTitleAndDecisionsKeepVaultValid(t *testing.T) {
+	vault := newVault(t)
+	wi := triagedWI(t, "Ver [guía](guia.md) de export", "Permite exportar",
+		map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "true"},
+		"Formato según [rfc](rfc.md)", "Columnas")
+	p, err := New(NewOptions{WorkItemPath: wi, Vault: vault, Project: "p", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep, _ := brain.ValidateVault(vault); !rep.OK {
+		t.Fatalf("enlaces del título/decisiones no deben romper la bóveda: %+v", rep.Issues)
+	}
+	replaceSection(t, p, "## Out of scope", "Ver [otra spec](no-existe.md).")
+	found := false
+	for _, i := range mustGate(t, p, true).Issues {
+		found = found || strings.Contains(i.Message, "enlace relativo roto")
+	}
+	if !found {
+		t.Fatal("el gate debe detectar enlaces relativos rotos")
+	}
+}

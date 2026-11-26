@@ -309,3 +309,18 @@ func TestTitleWithQuotesAndBackslashes(t *testing.T) {
 		t.Fatalf("título frontmatter=%q; cuerpo:\n%s", wi.Title, raw)
 	}
 }
+
+func TestInlineTripleBackticksAreNotFences(t *testing.T) {
+	dir := t.TempDir()
+	p := mustNew(t, dir, "x", "petición")
+	raw, _ := os.ReadFile(p)
+	s := strings.Replace(string(raw), SectionDecision+"\n", SectionDecision+"\n```json``` es el formato\n- una\n- dos\n", 1)
+	os.WriteFile(p, []byte(s), 0o644)
+	wi, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wi.OpenDecisions) != 2 {
+		t.Fatalf("```json``` inline no debe ocultar decisiones: %v", wi.OpenDecisions)
+	}
+}

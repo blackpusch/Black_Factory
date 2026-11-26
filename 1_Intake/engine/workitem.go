@@ -220,6 +220,17 @@ func splitList(s string) []string {
 	return out
 }
 
+// fenceOpener devuelve el delimitador si la línea abre un bloque fenced según
+// CommonMark: tres o más ` o ~; en un fence de backticks, la info string no
+// puede contener backticks (```json``` en una línea es código inline).
+func fenceOpener(t string) string {
+	m := reFence.FindString(t)
+	if m == "" || (m[0] == '`' && strings.Contains(t[len(m):], "`")) {
+		return ""
+	}
+	return m
+}
+
 // fencedLine indica, para cada línea del cuerpo, si está dentro (o es el
 // delimitador) de un bloque fenced ``` o ~~~.
 func fencedLines(lines []string) []bool {
@@ -229,7 +240,8 @@ func fencedLines(lines []string) []bool {
 		t := strings.TrimSpace(l)
 		m := reFence.FindString(t)
 		switch {
-		case open == "" && m != "":
+		case open == "" && fenceOpener(t) != "":
+			m = fenceOpener(t)
 			open = m
 			out[i] = true
 		case open != "":
