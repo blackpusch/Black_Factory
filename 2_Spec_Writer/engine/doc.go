@@ -20,6 +20,7 @@ import (
 const (
 	TypeFTD  = "ftd"
 	TypeSpec = "spec"
+	TypePlan = "plan" // plan ASDD (lo genera 3_Builder)
 
 	StatusInProgress = "in-progress" // FTD
 	StatusDone       = "done"        // FTD
@@ -32,6 +33,7 @@ var (
 	FTDSections  = []string{"## Intent", "## Scope", "## Checklist", "## Evidence", "## Next"}
 	SpecSections = []string{"## What the user can do", "## Expected result", "## What it must respect",
 		"## How it proves it", "## Out of scope", "## Open decisions"}
+	PlanSections = []string{"## Approach", "## Tasks", "## Evidence"}
 )
 
 // ErrLane se devuelve cuando el WorkItem no está en un carril que se especifique.

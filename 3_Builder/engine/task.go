@@ -1,0 +1,369 @@
+package builder
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	intake "blackfactory/intake"
+	specwriter "blackfactory/specwriter"
+	ring "gengiswap/ring"
+)
+
+// Manifest enlaza una tarea de gengis con su documento origen (build.json).
+type Manifest struct {
+	Doc       string          `json:"doc"`
+	DocType   string          `json:"doc_type"`
+	Repo      string          `json:"repo"`
+	Worktree  string          `json:"worktree"`
+	Branch    string          `json:"branch"`
+	CreatedAt string          `json:"created_at"`
+	Chunks    []ManifestChunk `json:"chunks"`
+}
+
+// ManifestChunk relaciona un chunk con la tarea del documento. Las tareas se
+// identifican por texto + comprobación + ordinal (posición entre las tareas
+// de la sección), para no confundir tareas con el mismo texto. Text vacío =
+// chunk de integración.
+type ManifestChunk struct {
+	ID       string `json:"id"`
+	TaskText string `json:"task_text"`
+	Check    string `json:"check,omitempty"`
+	Ordinal  int    `json:"ordinal"`
+}
+
+// TaskOptions describe la generación de una tarea gengis.
+type TaskOptions struct {
+	DocPath      string // FTD o plan que supera su gate
+	Repo         string // repositorio destino (cualquier ruta dentro de él)
+	TasksRoot    string // carpeta donde se crea <slug>/ (p. ej. GengiSWAP/gengis_task)
+	WorktreeRoot string // carpeta de worktrees (por defecto <repo>/../<repo>.worktrees)
+	Branch       string // rama nueva del build (por defecto bf/<slug>); no debe existir
+	Now          time.Time
+}
+
+// TaskResult resume lo creado.
+type TaskResult struct {
+	TaskDir  string `json:"task_dir"`
+	Worktree string `json:"worktree"`
+	Branch   string `json:"branch"`
+	Chunks   int    `json:"chunks"`
+}
+
+func git(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func headingFor(docType string) string {
+	if docType == specwriter.TypePlan {
+		return "## Tasks"
+	}
+	return "## Checklist"
+}
+
+// Task crea la carpeta de tarea gengis y un worktree en una rama NUEVA propia
+// del build a partir de un FTD o plan. Si algo falla, deshace lo creado.
+func Task(o TaskOptions) (TaskResult, error) {
+	r, err := gateOK(o.DocPath)
+	if err != nil {
+		return TaskResult{}, err
+	}
+	switch r.Type {
+	case specwriter.TypeFTD:
+	case specwriter.TypePlan:
+		if err := checkPlanSpec(o.DocPath); err != nil {
+			return TaskResult{}, err
+		}
+	default:
+		return TaskResult{}, fmt.Errorf("build task admite FTD o plan (type=%s); una spec necesita antes «build plan»", r.Type)
+	}
+	doc, err := readDoc(o.DocPath)
+	if err != nil {
+		return TaskResult{}, err
+	}
+	all := specwriter.ListTasks(doc.Raw, headingFor(r.Type))
+	var chunks []ManifestChunk
+	for i, t := range all {
+		if !t.Done {
+			chunks = append(chunks, ManifestChunk{TaskText: t.Text, Check: t.Check, Ordinal: i})
+		}
+	}
+	if len(chunks) == 0 {
+		return TaskResult{}, fmt.Errorf("el documento no tiene tareas pendientes en %s", headingFor(r.Type))
+	}
+	if len(doc.Meta.CoversPaths) == 0 {
+		return TaskResult{}, errors.New("el documento no tiene covers_paths: definen el alcance (Puede modificar) de la tarea")
+	}
+
+	slug := strings.TrimSuffix(filepath.Base(o.DocPath), ".md")
+	branch := strings.TrimSpace(o.Branch)
+	if branch == "" {
+		branch = "bf/" + slug
+	}
+	top, err := git(o.Repo, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return TaskResult{}, fmt.Errorf("el repositorio destino no es un repo Git: %w", err)
+	}
+	if _, err := git(top, "check-ref-format", "--branch", branch); err != nil {
+		return TaskResult{}, fmt.Errorf("nombre de rama no válido %q", branch)
+	}
+	// La rama del build es siempre nueva: así gengis nunca hace commits en una
+	// rama compartida (p. ej. main o la rama actual del usuario).
+	if _, err := git(top, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
+		return TaskResult{}, fmt.Errorf("la rama %q ya existe: build trabaja siempre en una rama nueva propia (usa --branch con otro nombre)", branch)
+	}
+	wtRoot := o.WorktreeRoot
+	if wtRoot == "" {
+		wtRoot = filepath.Join(filepath.Dir(top), filepath.Base(top)+".worktrees")
+	}
+	wt, _ := filepath.Abs(filepath.Join(wtRoot, slug))
+	tasksRoot, _ := filepath.Abs(o.TasksRoot)
+	taskDir := filepath.Join(tasksRoot, slug)
+	for _, p := range []string{wt, taskDir} {
+		if _, err := os.Stat(p); err == nil {
+			return TaskResult{}, fmt.Errorf("ya existe %s; no se sobrescribe", p)
+		}
+	}
+
+	// 1) Escribe la tarea completa en una carpeta temporal.
+	if err := os.MkdirAll(tasksRoot, 0o755); err != nil {
+		return TaskResult{}, err
+	}
+	tmp, err := os.MkdirTemp(tasksRoot, ".build-"+slug+"-")
+	if err != nil {
+		return TaskResult{}, err
+	}
+	cleanupTmp := func() { os.RemoveAll(tmp) }
+	docAbs, _ := filepath.Abs(o.DocPath)
+	for i := range chunks {
+		chunks[i].ID = fmt.Sprintf("%02d_%s", i+1, chunkSlug(chunks[i].TaskText))
+	}
+	chunks = append(chunks, ManifestChunk{ID: fmt.Sprintf("%02d_integracion", len(chunks)+1), Ordinal: -1})
+	man := Manifest{Doc: docAbs, DocType: r.Type, Repo: top, Worktree: wt, Branch: branch, CreatedAt: o.Now.Format(time.RFC3339), Chunks: chunks}
+	if err := writeTask(tmp, man, slug, doc.Meta.Title, doc.Meta.ID, doc.Meta.CoversPaths); err != nil {
+		cleanupTmp()
+		return TaskResult{}, err
+	}
+
+	// 2) Crea el worktree en la rama nueva; 3) publica la tarea. Si algo falla, deshace.
+	if err := os.MkdirAll(wtRoot, 0o755); err != nil {
+		cleanupTmp()
+		return TaskResult{}, err
+	}
+	if _, err := git(top, "worktree", "add", "-b", branch, wt); err != nil {
+		cleanupTmp()
+		return TaskResult{}, err
+	}
+	rollback := func() {
+		git(top, "worktree", "remove", "--force", wt)
+		git(top, "branch", "-D", branch)
+		cleanupTmp()
+	}
+	if err := os.Rename(tmp, taskDir); err != nil {
+		rollback()
+		return TaskResult{}, err
+	}
+	// 4) El documento registra la rama en la que se construye.
+	raw, err := os.ReadFile(o.DocPath)
+	if err == nil {
+		var out string
+		if out, err = intake.SetFrontmatter(string(raw), []string{"branch"}, map[string]string{"branch": intake.Quote(branch)}); err == nil {
+			err = intake.WriteAtomic(o.DocPath, out)
+		}
+	}
+	if err != nil {
+		git(top, "worktree", "remove", "--force", wt)
+		git(top, "branch", "-D", branch)
+		os.RemoveAll(taskDir)
+		return TaskResult{}, fmt.Errorf("actualizando branch en el documento: %w", err)
+	}
+	return TaskResult{TaskDir: taskDir, Worktree: wt, Branch: branch, Chunks: len(chunks)}, nil
+}
+
+func writeTask(dir string, man Manifest, slug, title, docID string, covers []string) error {
+	if err := os.MkdirAll(filepath.Join(dir, "chunks"), 0o755); err != nil {
+		return err
+	}
+	for i, c := range man.Chunks {
+		text, check := c.TaskText, c.Check
+		if text == "" {
+			text = "Integración: suite completa y revisión del alcance"
+			check = "Suite completa en verde y solo archivos de «Puede modificar» cambiados respecto a la rama base"
+		}
+		if err := writeFile(filepath.Join(dir, "chunks", c.ID+".md"), chunkMD(i+1, text, check)); err != nil {
+			return err
+		}
+	}
+	if err := writeFile(filepath.Join(dir, "index.md"), indexMD(slug, title, docID, man.Doc, man.Worktree, man.Repo, man.Branch, covers, man.Chunks)); err != nil {
+		return err
+	}
+	js, _ := json.MarshalIndent(man, "", "  ")
+	return writeFile(filepath.Join(dir, "build.json"), string(js)+"\n")
+}
+
+// checkPlanSpec exige que el plan siga ligado a la spec aprobada de la que
+// salió: mismo id y mismo approval_hash que cuando se creó el plan.
+func checkPlanSpec(planPath string) error {
+	plan, err := readDoc(planPath)
+	if err != nil {
+		return err
+	}
+	rel := strings.TrimSpace(plan.Meta.Extra["spec_path"])
+	if rel == "" {
+		return errors.New("el plan no indica spec_path")
+	}
+	specPath := filepath.Join(filepath.Dir(planPath), filepath.FromSlash(rel))
+	r, err := gateOK(specPath)
+	if err != nil {
+		return fmt.Errorf("la spec del plan no está aprobada o cambió tras aprobarse: %w", err)
+	}
+	if r.Type != specwriter.TypeSpec {
+		return fmt.Errorf("spec_path no apunta a una spec (type=%s)", r.Type)
+	}
+	spec, err := readDoc(specPath)
+	if err != nil {
+		return err
+	}
+	if spec.Meta.ID != strings.TrimSpace(plan.Meta.Extra["spec"]) {
+		return fmt.Errorf("spec_path apunta a %q, pero el plan es de %q", spec.Meta.ID, plan.Meta.Extra["spec"])
+	}
+	if want := strings.TrimSpace(plan.Meta.Extra["spec_approval_hash"]); want == "" || want != strings.TrimSpace(spec.Meta.Extra["approval_hash"]) {
+		return errors.New("la spec del plan se aprobó con otro contenido después de crear el plan: revisa el plan y regéneralo con build plan")
+	}
+	return nil
+}
+
+func writeFile(path, content string) error {
+	return os.WriteFile(path, []byte(content), 0o644)
+}
+
+func chunkSlug(text string) string {
+	s := specwriter.Slugify(text)
+	if len(s) > 40 {
+		s = strings.TrimRight(s[:40], "-")
+	}
+	if s == "" {
+		s = "tarea"
+	}
+	return s
+}
+
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+func chunkMD(n int, text, check string) string {
+	return fmt.Sprintf("# Chunk %02d: %s\n\n- *Descripción:* %s\n- *Criterio de aceptación:* %s\n"+
+		"- *Verificación:* `<COMANDO_VERIFICACION>`\n- *Prueba de que puede fallar:* <PRUEBA_DE_FALLO>\n",
+		n, oneLine(text), oneLine(text), oneLine(check))
+}
+
+func indexMD(slug, title, docID, docPath, wt, repo, branch string, covers []string, chunks []ManifestChunk) string {
+	var paths []string
+	for _, p := range covers {
+		paths = append(paths, "`"+p+"`")
+	}
+	var trace strings.Builder
+	for _, c := range chunks {
+		src := c.TaskText
+		if src == "" {
+			src = "(integración, añadido por build)"
+		}
+		trace.WriteString("  - " + c.ID + " ← " + oneLine(src) + "\n")
+	}
+	return "# Mapa de Tarea: " + slug + "\n" +
+		"Plantilla: build v1 (3_Builder)\n\n" +
+		"**Objetivo genérico:** " + oneLine(title) + " (documento " + docID + ")\n\n" +
+		"## Alcance\n" +
+		"- Puede modificar: " + strings.Join(paths, ", ") + "\n" +
+		"- Mutación de datos (G3): no autorizada\n\n" +
+		"## Directorio de Destino Real\n" +
+		"- Repositorio destino: `" + filepath.ToSlash(wt) + "`\n" +
+		"- Worktree de " + filepath.ToSlash(repo) + " en la rama " + branch + "\n\n" +
+		"## Supuestos y Stack Tecnológico\n" +
+		"- **Máx. intentos por chunk:** 3\n\n" +
+		"## Documento origen\n" +
+		"- Documento: " + filepath.ToSlash(docPath) + "\n" +
+		"- Trazabilidad (chunk ← tarea del documento):\n" + trace.String()
+}
+
+var (
+	rePlaceholder = regexp.MustCompile(`<[A-Z][A-Z0-9_]{2,}>`)
+	// Solo los campos que completa el Preparador; la descripción y el criterio
+	// vienen del documento y pueden contener texto como <HTML>.
+	rePrepField = regexp.MustCompile(`^\s*-\s*\*(Verificación|Prueba de que puede fallar):\*`)
+)
+
+// Ready comprueba que la tarea no tiene marcadores pendientes en los campos del
+// Preparador y que gengis la parsea; replica la validación de chunks de gengis.
+func Ready(taskDir string) []string {
+	var issues []string
+	files, _ := filepath.Glob(filepath.Join(taskDir, "chunks", "*.md"))
+	sort.Strings(files)
+	if _, err := os.Stat(filepath.Join(taskDir, "index.md")); err != nil {
+		issues = append(issues, err.Error())
+	}
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			issues = append(issues, err.Error())
+			continue
+		}
+		for i, l := range strings.Split(string(raw), "\n") {
+			if !rePrepField.MatchString(l) {
+				continue
+			}
+			for _, m := range rePlaceholder.FindAllString(l, -1) {
+				issues = append(issues, fmt.Sprintf("%s:%d: marcador sin completar %s", filepath.Base(f), i+1, m))
+			}
+		}
+	}
+	if _, _, chunks, _, err := ring.ParseTaskFromDir(taskDir); err != nil {
+		issues = append(issues, "gengis no puede parsear la tarea: "+err.Error())
+	} else {
+		issues = append(issues, validateChunks(chunks)...)
+	}
+	return issues
+}
+
+// validateChunks replica validateChunks de gengis (ring.go), no exportado, para
+// no modificar el núcleo del motor (zona de riesgo RZ-001).
+func validateChunks(chunks []ring.Chunk) []string {
+	if len(chunks) == 0 {
+		return []string{"la tarea no tiene chunks"}
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, c := range chunks {
+		hasCmd := false
+		for _, cmd := range c.VerifyCommands {
+			hasCmd = hasCmd || strings.TrimSpace(cmd) != ""
+		}
+		switch {
+		case strings.TrimSpace(c.ID) == "":
+			out = append(out, "chunk sin ID")
+		case seen[c.ID]:
+			out = append(out, c.ID+": ID duplicado")
+		case strings.TrimSpace(c.Spec) == "":
+			out = append(out, c.ID+": sin descripción")
+		case len(c.Acceptance) == 0:
+			out = append(out, c.ID+": sin criterio de aceptación")
+		case strings.TrimSpace(c.FailureProof) == "":
+			out = append(out, c.ID+": sin prueba de que puede fallar")
+		case !hasCmd:
+			out = append(out, c.ID+": sin comando de verificación")
+		}
+		seen[c.ID] = true
+	}
+	return out
+}

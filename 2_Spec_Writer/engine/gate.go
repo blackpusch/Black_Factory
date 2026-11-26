@@ -137,8 +137,32 @@ func Gate(path string, contentOnly bool) (Report, error) {
 				add("status", "el contenido cambió después de la aprobación (o approval_hash no coincide): vuelve a aprobar con spec approve")
 			}
 		}
+	case TypePlan:
+		requireSections(secs, PlanSections, add)
+		if doc.Meta.Status != StatusInProgress && doc.Meta.Status != StatusDone {
+			add("status", "valor no permitido (in-progress | done): "+doc.Meta.Status)
+		}
+		if strings.TrimSpace(doc.Meta.Extra["spec"]) == "" {
+			add("spec", "falta el id de la spec aprobada de la que sale el plan")
+		}
+		if sec, ok := secs["## Approach"]; ok && !sec.hasOwnContent() {
+			add("## Approach", "sin contenido propio")
+		}
+		open, done, bad := s(secs, "## Tasks").tasks()
+		if open+done == 0 {
+			add("## Tasks", "sin tareas («- [ ] tarea — comprobación»)")
+		}
+		if bad > 0 {
+			add("## Tasks", fmt.Sprintf("%d tarea(s) sin «— comprobación que la demuestra»", bad))
+		}
+		if done > 0 && !s(secs, "## Evidence").hasOwnContent() {
+			add("## Evidence", fmt.Sprintf("%d tarea(s) marcadas como hechas sin evidencia registrada", done))
+		}
+		if doc.Meta.Status == StatusDone && open > 0 {
+			add("## Tasks", fmt.Sprintf("status done con %d tarea(s) sin completar", open))
+		}
 	default:
-		add("type", fmt.Sprintf("type=%q; se esperaba %s o %s", doc.Meta.Type, TypeFTD, TypeSpec))
+		add("type", fmt.Sprintf("type=%q; se esperaba %s, %s o %s", doc.Meta.Type, TypeFTD, TypeSpec, TypePlan))
 	}
 	r.OK = len(r.Issues) == 0
 	return r, nil
@@ -303,4 +327,56 @@ func (sec section) tasks() (open, done, malformed int) {
 		}
 	}
 	return open, done, malformed
+}
+
+// Task es una línea de tarea («- [ ] texto — comprobación») de un documento.
+type Task struct {
+	Line  int    `json:"line"` // índice (0-based) de la línea en el archivo completo
+	Done  bool   `json:"done"`
+	Text  string `json:"text"`
+	Check string `json:"check"`
+}
+
+var reTaskParts = regexp.MustCompile(`^\s*[-*]\s+\[([ xX])\]\s+(.+?)\s+(?:—|--)\s+(.+?)\s*$`)
+
+// ListTasks devuelve las tareas bien formadas de la sección `heading` (p. ej.
+// «## Checklist» o «## Tasks»), ignorando bloques fenced y comentarios.
+func ListTasks(content, heading string) []Task {
+	lines := strings.Split(content, "\n")
+	start := 0
+	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
+		for i := 1; i < len(lines); i++ {
+			if t := strings.TrimSpace(lines[i]); t == "---" || t == "..." {
+				start = i + 1
+				break
+			}
+		}
+	}
+	var out []Task
+	in, open := false, ""
+	for i := start; i < len(lines); i++ {
+		t := strings.TrimSpace(lines[i])
+		if open == "" {
+			if m := fenceOpener(t); m != "" {
+				open = m
+				continue
+			}
+		} else {
+			if m := reFence.FindString(t); m != "" && m[0] == open[0] && len(m) >= len(open) && strings.TrimSpace(t[len(m):]) == "" {
+				open = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(t, "## ") {
+			in = t == heading
+			continue
+		}
+		if !in {
+			continue
+		}
+		if m := reTaskParts.FindStringSubmatch(lines[i]); m != nil {
+			out = append(out, Task{Line: i, Done: m[1] != " ", Text: m[2], Check: m[3]})
+		}
+	}
+	return out
 }
