@@ -66,8 +66,8 @@ Cada chunk debe usar esta plantilla exacta:
 - **Entradas:** Qué contexto o archivos se necesitan.
 - **Salidas:** Qué archivos se van a crear o modificar.
 - **Criterios de Aceptación:** Qué debe cumplir el código.
-- **Comando de Verificación:** Comando de terminal (ej. pruebas, linter, o compilación) para probar este chunk.
-- **Prueba de que puede fallar:** <qué cambio concreto haría fallar el Comando de Verificación>
+- **Comando de Verificación:** Comando de terminal (ej. pruebas, linter, o compilación) para probar este chunk, válido para el intérprete del sistema donde corre `gengis` y con rutas absolutas fuera del repo destino. Si la plantilla ofrece variantes POSIX/Windows, copia solo la secuencia de tu sistema, sin etiqueta ni subviñeta. Fija antes de `gengis plan` los valores que necesite. Contrato completo en `gengis_swap_common.md` (sección «Motor (`gengis`)»).
+- **Prueba de que puede fallar:** <qué cambio concreto haría salir el Comando de Verificación con código distinto de `0`; si la discrepancia solo puede detectarla el Preparador, declararla como comprobación semántica G5>
 - **Fuera de Alcance:** Qué NO se debe hacer en este paso. *(Solo puede restringir aún más; nunca puede ampliar lo permitido en `## Alcance` de `index.md`.)*
 
 **Reglas obligatorias de segmentación y cadena:**

@@ -62,31 +62,44 @@ Plantilla: mapeo_estatico v1
 
 ## Estructura Típica de Chunks (Guía de Segmentación y Verificación)
 
-> Cada comando de verificación debe ser válido para el intérprete del sistema donde corre gengis (sh -c en macOS/Linux, cmd.exe /S /C en Windows). Los comandos PowerShell de esta plantilla (Select-String, Get-ChildItem, Get-Content, Test-Path) están pendientes de revisión multiplataforma: el Preparador los adapta al redactar cada chunk.
+> Contrato de verificación (detalle en gengis_swap_common.md, sección Motor): el campo Verificación de cada chunk real lleva uno o varios comandos válidos para el intérprete del sistema donde corre gengis (sh -c en macOS/Linux, cmd.exe /S /C en Windows), unidos solo por «,», «;», «y», «e», «o», «and» u «or». Cuando un chunk de esta guía da variantes POSIX (sh -c) y Windows (cmd.exe), copia al campo Verificación del chunk real solo la secuencia de tu sistema, sin la etiqueta ni la subviñeta: en un archivo de chunk, una subviñeta se sumaría a los comandos. Los comandos se ejecutan con el repo destino como directorio de trabajo (o la carpeta de la tarea si no hay destino), así que todo lo que esté fuera de él, como el workspace de la tarea, va con ruta absoluta. Los valores que un comando necesite (hashes, conteos esperados) se fijan antes de gengis plan. Las líneas «Nota» de esta guía no se copian al chunk.
 
 *(Ciclo de anillo, `Modo QA` y decisiones del `[AUTOR]` según `gengis_swap_common.md`; todo chunk requiere **Prueba de que puede fallar**.)*
+- Nota (conteos M2-M4): `<PATRON_…_ERE>` es una regex extendida POSIX (`grep -E`) y `<PATRON_…_NET>` una regex .NET (`Select-String`); ambas sin distinguir mayúsculas. En POSIX, una comilla simple del patrón se escribe `'\''`; en PowerShell, `''`. `grep -c` imprime `archivo:N` por archivo cuando hay varios y `N` con uno solo; `Measure-Object` imprime el total. El comando falla por código de salida si la ruta o el patrón no son válidos; el cotejo del conteo es una comprobación semántica **G5**.
 1. **`01_m1_ubicacion_estructura.md`:** Verificar rutas en disco, ramas, `HEAD`, blueprints y dependencias.
    - *Verificación:* `git -C "<REPO_PRINCIPAL>" rev-parse --show-toplevel && git -C "<REPO_PRINCIPAL>" branch --show-current && git -C "<REPO_PRINCIPAL>" rev-parse --short HEAD`
    - *Prueba de que puede fallar:* Omitir el encabezado de ubicación (Repo/Rama/HEAD) en `workspace/m1_ubicacion_estructura.md` o apuntar a una ruta fuera de `<REPO_PRINCIPAL>` hace fallar la validación contra la salida literal de Git.
 2. **`02_m2_rutas_inventario.md` (subdivisible en `m2a`/`m2b` si hay >50 rutas):** Extraer 100% de rutas con URL, métodos, función y `archivo:línea`.
-   - *Verificación:* `Select-String -Path "<REPO_PRINCIPAL>\<RUTA_MODULO>\*.py" -Pattern "<PATRON_DECORADOR_RUTAS>" | Measure-Object`
-   - *Prueba de que puede fallar:* Omitir rutas o reportar un conteo distinto al arrojado por `Select-String` sobre los decoradores en `<RUTA_MODULO>` provoca discrepancia detectable de conteo.
+   - *Verificación:* `<CMD_CONTEO_RUTAS>`
+     - POSIX (sh -c): `grep -Eci '<PATRON_DECORADOR_RUTAS_ERE>' "<REPO_PRINCIPAL>/<RUTA_MODULO>"/*.py ; test $? -le 1`
+     - Windows (cmd.exe): `powershell -NoProfile -Command "(Select-String -Path '<REPO_PRINCIPAL>\<RUTA_MODULO>\*.py' -Pattern '<PATRON_DECORADOR_RUTAS_NET>' -ErrorAction Stop | Measure-Object).Count"`
+   - *Prueba de que puede fallar:* Una ruta de módulo inexistente o un patrón inválido hacen salir el conteo con código distinto de `0`. Omitir rutas o reportar un conteo distinto al de la salida literal es una comprobación semántica **G5**.
 3. **`03_m3_seguridad_permisos.md`:** Auditar autenticación, roles, validación de entradas y CSRF por ruta (y diff de `<COMMIT_REFERENCIA>` si existe).
-   - *Verificación:* `Select-String -Path "<REPO_PRINCIPAL>\<RUTA_MODULO>\*.py" -Pattern "<PATRON_AUTH_O_ROLES>" | Measure-Object`
-   - *Prueba de que puede fallar:* Inventar o omitir un decorador de rol/CSRF respecto a las líneas reales contadas por `Select-String` falla el cotejo directo `archivo:línea`.
+   - *Verificación:* `<CMD_CONTEO_AUTH>`
+     - POSIX (sh -c): `grep -Eci '<PATRON_AUTH_O_ROLES_ERE>' "<REPO_PRINCIPAL>/<RUTA_MODULO>"/*.py ; test $? -le 1`
+     - Windows (cmd.exe): `powershell -NoProfile -Command "(Select-String -Path '<REPO_PRINCIPAL>\<RUTA_MODULO>\*.py' -Pattern '<PATRON_AUTH_O_ROLES_NET>' -ErrorAction Stop | Measure-Object).Count"`
+   - *Prueba de que puede fallar:* Una ruta o un patrón inválidos hacen salir el conteo con código distinto de `0`. Inventar u omitir un decorador de rol/CSRF respecto a las líneas reales es una comprobación semántica **G5** (cotejo `archivo:línea`).
 4. **`04_m4_modelo_datos.md`:** Catalogar modelos/tablas, relaciones y matriz Tabla × Ruta sobre `<ARCHIVO_MODELOS>`.
-   - *Verificación:* `Select-String -Path "<REPO_PRINCIPAL>\<ARCHIVO_MODELOS>" -Pattern "<PATRON_MODELO>" | Measure-Object`
-   - *Prueba de que puede fallar:* Citar un modelo/columna inexistente o un total diferente al contado por `Select-String` en `<ARCHIVO_MODELOS>` falla la verificación G5 y de conteo.
+   - *Verificación:* `<CMD_CONTEO_MODELOS>`
+     - POSIX (sh -c): `grep -Eci '<PATRON_MODELO_ERE>' "<REPO_PRINCIPAL>/<ARCHIVO_MODELOS>" ; test $? -le 1`
+     - Windows (cmd.exe): `powershell -NoProfile -Command "(Select-String -Path '<REPO_PRINCIPAL>\<ARCHIVO_MODELOS>' -Pattern '<PATRON_MODELO_NET>' -ErrorAction Stop | Measure-Object).Count"`
+   - *Prueba de que puede fallar:* Un `<ARCHIVO_MODELOS>` inexistente o un patrón inválido hacen salir el conteo con código distinto de `0`. Citar un modelo/columna inexistente o un total diferente es una comprobación semántica **G5**.
 5. **`05_m5_cobertura_verificacion.md`:** Cruzar estáticamente rutas/vistas contra `<RUTA_SUITES_PRUEBAS>` (E2E, mutación, Axe, Lighthouse).
-   - *Verificación:* `Get-ChildItem -Path "<RUTA_SUITES_PRUEBAS>" -Recurse -File | Select-Object Name, Length`
-   - *Prueba de que puede fallar:* Citar un archivo `.spec` inexistente en `<RUTA_SUITES_PRUEBAS>` o reportar cobertura sin cruce con `workspace/m2_rutas_inventario.md` falla la comprobación de existencia.
+   - *Verificación:* `<CMD_LISTAR_SUITES>`
+     - POSIX (sh -c): `test -d "<RUTA_SUITES_PRUEBAS>" && find "<RUTA_SUITES_PRUEBAS>" -type f`
+     - Windows (cmd.exe): `powershell -NoProfile -Command "Get-ChildItem -Path '<RUTA_SUITES_PRUEBAS>' -Recurse -File -ErrorAction Stop | Select-Object Name, Length"`
+   - *Prueba de que puede fallar:* Una `<RUTA_SUITES_PRUEBAS>` inexistente hace salir el listado con código distinto de `0`. Citar un archivo `.spec` inexistente o reportar cobertura sin cruce con `workspace/m2_rutas_inventario.md` es una comprobación semántica **G5**.
 6. **`06_m6_matriz_huecos.md`:** Clasificar huecos (rutas sin cobertura, mutaciones expuestas, plantillas huérfanas) con criterios de riesgo, impacto y esfuerzo.
-   - *Verificación:* Revisión de consistencia de conteos entre `workspace\m2..m6*.md` (script o comando de verificación sobre totales y citas `archivo:línea`).
-   - *Prueba de que puede fallar:* Que la suma de hallazgos por severidad o rutas sin cobertura no cuadre con `workspace/m2..m5*.md` hace fallar la verificación de consistencia.
+   - *Criterio de aceptación:* Totales y citas `archivo:línea` consistentes entre `workspace/m2..m6*.md`.
+   - *Verificación:* `<COMANDO_CONSISTENCIA_CONTEOS>`
+   - *Prueba de que puede fallar:* Que la suma de hallazgos por severidad o rutas sin cobertura no cuadre con `workspace/m2..m5*.md` hace salir `<COMANDO_CONSISTENCIA_CONTEOS>` con código distinto de `0`.
 7. **`07_m7_entregables_integracion.md` (Integración):** Generar `<MAPA_GENERAL>.md` (ej. `APP_MAP.md` con diagramas según estándar offline de `gengis_swap_common.md`), `<MATRIZ_COBERTURA>.csv` (1 fila por ruta, acompañado de `UBICACION.md` según **G2**) y `<HUECOS_PRIORIZADOS>.md`, validando limpieza de repos.
    - *Criterio de aceptación:* Filas del CSV iguales al total de rutas inventariadas; `UBICACION.md` y diagramas válidos conforme a **G2**; cero cambios en `<REPO_PRINCIPAL>`.
-   - *Verificación:* `(Get-Content "<RAIZ_GENGISWAP>gengis_task\<ID_DE_LA_TAREA>\workspace\<CARPETA_SALIDA>\<MATRIZ_COBERTURA>.csv").Count`, `Test-Path "<RAIZ_GENGISWAP>gengis_task\<ID_DE_LA_TAREA>\workspace\<CARPETA_SALIDA>\UBICACION.md"` y `git -C "<REPO_PRINCIPAL>" status`
-   - *Prueba de que puede fallar:* Que el CSV tenga más o menos filas que el total de rutas de M2, que falte `UBICACION.md` o que `<REPO_PRINCIPAL>` muestre cambios en `git status` hace fallar la verificación.
+   - *Verificación:* `<CMD_FILAS_CSV>`, `<CMD_UBICACION>` y `<CMD_REPO_LIMPIO>`
+     - POSIX (sh -c): `test "$(awk 'END{print NR}' "<RUTA_CSV>")" -eq <FILAS_ESPERADAS>`, `test -f "<RUTA_SALIDA>/UBICACION.md"` y `s=$(git -C "<REPO_PRINCIPAL>" status --porcelain) && test -z "$s"`
+     - Windows (cmd.exe): `powershell -NoProfile -Command "if ((Get-Content '<RUTA_CSV>' -ErrorAction Stop).Count -ne <FILAS_ESPERADAS>) { exit 1 }"`, `powershell -NoProfile -Command "if (-not (Test-Path '<RUTA_SALIDA>\UBICACION.md')) { exit 1 }"` y `powershell -NoProfile -Command "$s = git -C '<REPO_PRINCIPAL>' status --porcelain; if ($LASTEXITCODE -ne 0 -or $s) { exit 1 }"`
+   - *Prueba de que puede fallar:* Que el CSV tenga más o menos filas que `<FILAS_ESPERADAS>`, que falte `UBICACION.md`, que `<REPO_PRINCIPAL>` tenga cambios o que su ruta sea inválida hace salir la verificación con código distinto de `0`.
+   - Nota: `<RUTA_SALIDA>` = `<RAIZ_GENGISWAP>gengis_task/<ID_DE_LA_TAREA>/workspace/<CARPETA_SALIDA>` (absoluta) y `<RUTA_CSV>` = `<RUTA_SALIDA>/<MATRIZ_COBERTURA>.csv`. `<FILAS_ESPERADAS>` = total de rutas de M2 (más 1 si el CSV lleva cabecera), fijado antes de `gengis plan` con el conteo de la exploración previa del Preparador; si un valor cambia después de `plan`, el chunk afectado falla; el `[AUTOR]` decide `RESPLIT_CHUNK` sobre él y el Preparador carga un chunk con ID nuevo (p. ej. `07b_…`) y el valor corregido: el motor no reescribe chunks ya congelados.
 
 ## Definición de Terminado (DoD)
 - Inventario del 100% de rutas de `<APLICACION_O_MODULO>` con `archivo:línea`, matriz de seguridad/CSRF, mapa de datos CRUD y matriz de cobertura automatizada.

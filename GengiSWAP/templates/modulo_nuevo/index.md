@@ -49,13 +49,16 @@ Plantilla: modulo_nuevo v1
 
 ## Estructura Típica de Chunks (Guía de Segmentación y Verificación)
 
-> Cada comando de verificación debe ser válido para el intérprete del sistema donde corre gengis (sh -c en macOS/Linux, cmd.exe /S /C en Windows).
+> Contrato de verificación (detalle en gengis_swap_common.md, sección Motor): el campo Verificación de cada chunk real lleva uno o varios comandos válidos para el intérprete del sistema donde corre gengis (sh -c en macOS/Linux, cmd.exe /S /C en Windows), unidos solo por «,», «;», «y», «e», «o», «and» u «or». Cuando un chunk de esta guía da variantes POSIX (sh -c) y Windows (cmd.exe), copia al campo Verificación del chunk real solo la secuencia de tu sistema, sin la etiqueta ni la subviñeta: en un archivo de chunk, una subviñeta se sumaría a los comandos. Los comandos se ejecutan con el repo destino como directorio de trabajo (o la carpeta de la tarea si no hay destino), así que todo lo que esté fuera de él, como el workspace de la tarea, va con ruta absoluta. Los valores que un comando necesite (hashes, conteos esperados) se fijan antes de gengis plan. Las líneas «Nota» de esta guía no se copian al chunk.
 
 *(Ciclo de anillo, `Modo QA` y decisiones del `[AUTOR]` según `gengis_swap_common.md`; todo chunk requiere **Prueba de que puede fallar**.)*
 1. **`01_exploracion_y_contratos.md`:** Inspeccionar en solo lectura `<REPO_DESTINO>` y documentar contratos técnicos del módulo en `workspace/diseno_<NOMBRE_MODULO>.md`.
-   - *Criterio de aceptación:* Contratos alineados a convenciones reales del proyecto; cero modificaciones en código.
-   - *Verificación:* `git -C "<REPO_DESTINO>" status` (debe permanecer limpio) y lectura del documento en `workspace\`.
-   - *Prueba de que puede fallar:* Modificar cualquier archivo dentro de `<REPO_DESTINO>` u omitir el encabezado **G2** en `workspace/diseno_<NOMBRE_MODULO>.md` haría fallar el chequeo de limpieza o formato.
+   - *Criterio de aceptación:* Contratos alineados a convenciones reales del proyecto; cero modificaciones en código; documento legible con encabezado **G2**.
+   - *Verificación:* `<CMD_REPO_LIMPIO>` y `<CMD_DOC_DISENO>`
+     - POSIX (sh -c): `s=$(git -C "<REPO_DESTINO>" status --porcelain) && test -z "$s"` y `test -f "<RUTA_DOC_DISENO>"`
+     - Windows (cmd.exe): `powershell -NoProfile -Command "$s = git -C '<REPO_DESTINO>' status --porcelain; if ($LASTEXITCODE -ne 0 -or $s) { exit 1 }"` y `powershell -NoProfile -Command "if (-not (Test-Path '<RUTA_DOC_DISENO>')) { exit 1 }"`
+   - *Prueba de que puede fallar:* Si falta el documento, la ruta del repositorio es inválida o quedan archivos sin commitear en `<REPO_DESTINO>` (los que están fuera del alcance, que además hacen fallar el QA por `ScopeViolations`), la verificación sale con código distinto de `0`. Un cambio dentro del alcance lo commitea el motor antes de verificar y no se detecta aquí. El encabezado **G2** y la lectura del documento son una comprobación semántica **G5**.
+   - Nota: `<RUTA_DOC_DISENO>` = `<RAIZ_GENGISWAP>gengis_task/<ID_DE_LA_TAREA>/workspace/diseno_<NOMBRE_MODULO>.md` (absoluta).
 2. **`02_modelo_y_capa_datos.md`:** Crear modelos, esquemas o servicios base en `<RUTA_MODULO_NUEVO>/<ARCHIVO_MODELOS_O_SERVICIOS>`.
    - *Criterio de aceptación:* Modelos consistentes con `<BASE_DE_DATOS_Y_ORM>` sin mutar BD real.
    - *Verificación:* `<COMANDO_VALIDACION_MODELOS_O_MIGRACIONES>`
@@ -70,8 +73,11 @@ Plantilla: modulo_nuevo v1
    - *Prueba de que puede fallar:* Invertir un código de estado esperado o romper la lógica de validación de entrada en un endpoint provoca el fallo de `<COMANDO_PRUEBAS_MODULO>`.
 5. **`05_integracion_y_regresion.md` (Integración):** Verificar integración completa en `<RAMA_TRABAJO>`, correr suite de regresión general y revisar `git diff` contra `## Alcance`.
    - *Criterio de aceptación:* Suite completa sin fallos ni regresiones; solo archivos autorizados modificados.
-   - *Verificación:* `<COMANDO_SUITE_COMPLETA>` y `git -C "<REPO_DESTINO>" status`
-   - *Prueba de que puede fallar:* Romper un endpoint existente o tocar archivos fuera de `<RUTA_MODULO_NUEVO>` provoca fallo en `<COMANDO_SUITE_COMPLETA>` o en el cotejo de alcance.
+   - *Verificación:* `<CMD_REPO_LIMPIO>` y `<COMANDO_SUITE_COMPLETA>`
+     - POSIX (sh -c): `s=$(git -C "<REPO_DESTINO>" status --porcelain) && test -z "$s"` y `<COMANDO_SUITE_COMPLETA>`
+     - Windows (cmd.exe): `powershell -NoProfile -Command "$s = git -C '<REPO_DESTINO>' status --porcelain; if ($LASTEXITCODE -ne 0 -or $s) { exit 1 }"` y `<COMANDO_SUITE_COMPLETA>`
+   - *Prueba de que puede fallar:* Romper un endpoint existente hace fallar `<COMANDO_SUITE_COMPLETA>`. Un archivo modificado fuera de `## Alcance` (módulo, registro y pruebas autorizados) queda sin commitear: lo detectan la comprobación de limpieza y el motor (`ScopeViolations`). Los cambios dentro del alcance los commitea el motor antes de verificar.
+   - Nota: los artefactos que genere la suite (cobertura, snapshots, cachés) deben estar en `.gitignore` o fuera del repo destino: el motor no los commitea en ese intento y aparecen como cambios en el siguiente QA.
 
 ## Definición de Terminado (DoD)
 - Módulo `<NOMBRE_MODULO>` implementado, registrado en `<ARCHIVO_REGISTRO_MODULO>` y funcionando en `<ENTORNO_PRUEBAS>`.
