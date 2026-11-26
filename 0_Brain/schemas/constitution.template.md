@@ -19,7 +19,7 @@ Este documento define las invariantes arquitectónicas, de seguridad y de verifi
 
 ## Principios Innegociables
 
-1. **Determinismo del motor sobre buena voluntad del modelo:** las reglas de alcance, compilación, pruebas, validación OKF y escaneo `G4` se hacen cumplir mediante herramientas deterministas (`gengis.exe` y `brain.exe`), nunca por afirmaciones sin respaldo.
+1. **Determinismo del motor sobre buena voluntad del modelo:** las reglas de alcance, compilación, pruebas, validación OKF y escaneo `G4` se hacen cumplir mediante herramientas deterministas (`gengis` y `brain`; `gengis.exe` y `brain.exe` en Windows), nunca por afirmaciones sin respaldo.
 2. **Evidencia literal (`G1`):** ningún cambio ni verificación se considera válido sin registrar el comando ejecutado, el código de salida y la salida literal pertinente.
 3. **Disciplina de pruebas (`TDD` y carriles):**
    - Toda funcionalidad nueva o corrección de defecto sigue el ciclo *Red → Green → Refactor* dentro de su carril asignado (`ASDD`/`SDD`, `FTD` o `TDD`).
@@ -30,7 +30,7 @@ Este documento define las invariantes arquitectónicas, de seguridad y de verifi
 
 - **No mutar datos reales (`G3`):** está prohibido alterar bases de datos reales o ejecutar operaciones destructivas sobre entornos productivos fuera de autorización explícita.
 - **Cero secretos y cero rutas personales (`G4`):** ningún documento, plantilla, propuesta o código versionado puede contener credenciales, contraseñas en cadenas de conexión, claves privadas PEM/SSH, tokens de autorización HTTP, API keys, correos electrónicos sensibles ni rutas absolutas de perfiles personales de usuario del sistema operativo.
-- **Privacidad estructural (`Opción i`):** la bóveda operativa `0_Brain/vault/`, el binario compilado `0_Brain/brain.exe` y los archivos de índice local (`*.db`, `.index/`) deben permanecer ignorados en `.gitignore` y nunca ser versionados en Git.
+- **Privacidad estructural (`Opción i`):** la bóveda operativa `0_Brain/vault/`, el binario compilado `0_Brain/brain` (`0_Brain/brain.exe` en Windows) y los archivos de índice local (`*.db`, `.index/`) deben permanecer ignorados en `.gitignore` y nunca ser versionados en Git.
 
 ## Rigor de Evidencia y Manejo de Ambigüedad (`G5` y `G6`)
 
@@ -42,8 +42,8 @@ Este documento define las invariantes arquitectónicas, de seguridad y de verifi
 Este documento y [wiki/risk_zones.md](wiki/risk_zones.md) son artefactos gobernados de alto impacto:
 
 - Queda prohibido editarlos de forma directa o unilateral por un agente constructor.
-- Todo cambio debe formularse como una propuesta `BrainPatch` dentro de `_proposals/` mediante `brain.exe propose`.
-- La aplicación exige validación OKF y `G4` limpia más aprobación explícita del `[AUTOR]` (`brain.exe apply --approve-autor`), generando automáticamente una entrada *append-only* en [log.md](log.md) y la reindexación de `.index/brain.db`.
+- Todo cambio debe formularse como una propuesta `BrainPatch` dentro de `_proposals/` mediante `brain propose`.
+- La aplicación exige validación OKF y `G4` limpia más aprobación explícita del `[AUTOR]` (`brain apply --approve-autor`), generando automáticamente una entrada *append-only* en [log.md](log.md) y la reindexación de `.index/brain.db`.
 
 ## Referencias Núcleo
 

@@ -41,9 +41,9 @@ Este documento centraliza las zonas de código, datos e infraestructura cuyo cam
 
 Toda adición, modificación o retiro de una entrada en este catálogo exige un procedimiento gobernado estricto:
 
-- Redactar una propuesta `BrainPatch` en `_proposals/` vía `brain.exe propose`.
+- Redactar una propuesta `BrainPatch` en `_proposals/` vía `brain propose` (`brain.exe` en Windows).
 - Validar esquema OKF y escaneo `G4` limpio.
-- Aplicar únicamente con aprobación explícita del `[AUTOR]` (`brain.exe apply --approve-autor`), registrando el evento de forma *append-only* en [../log.md](../log.md).
+- Aplicar únicamente con aprobación explícita del `[AUTOR]` (`brain apply --approve-autor`), registrando el evento de forma *append-only* en [../log.md](../log.md).
 
 ## Referencias Núcleo
 

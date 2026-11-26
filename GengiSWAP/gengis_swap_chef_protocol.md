@@ -9,16 +9,16 @@ Antes de ejecutar cualquier chunk, lee y acata íntegramente `<RAIZ_GENGISWAP>ge
 - **Rol `[AUTOR]` (Auditor)** (`PLAN_APROBADO` y decisiones `GO_NEXT`, `RETRY_CHUNK`, `RESPLIT_CHUNK`, `ABORT`)
 - **Reglas Globales (`G1`–`G6`)**, estándar oficial de diagramas offline (sin Mermaid) e inmutabilidad de `gengis_global_log.md`
 - **Convenciones de Estado (`status.md` Protocolo v2)** y plantilla `## Chunk N — [-] Parcial`
-- **Motor (`gengis.exe`):** subcomandos (`plan`, `check`, `decide`, `status`), `.ring\state.json` como fuente de verdad, regeneración de `status.md`, limitaciones y eventos `[MOTOR]`
+- **Motor (`gengis`; `gengis.exe` en Windows):** subcomandos (`plan`, `check`, `decide`, `status`), `.ring/state.json` como fuente de verdad, regeneración de `status.md`, limitaciones y eventos `[MOTOR]`
 
 ## Flujo de Trabajo
 
 ### 1. Inicialización e Ingesta de Estado
-Cuando recibas la ruta de la tarea (`<RAIZ_GENGISWAP>gengis_task\<ID_DE_LA_TAREA>`), tu primer paso siempre es:
+Cuando recibas la ruta de la tarea (`<RAIZ_GENGISWAP>gengis_task/<ID_DE_LA_TAREA>`), tu primer paso siempre es:
 1. Leer `<RAIZ_GENGISWAP>gengis_global_log.md` para confirmar **obligatoriamente** que existe la línea `[AUTOR] PLAN_APROBADO | Tarea: <ID>` (y revisar el historial de `QA`, `DECISION` y `REPLAN` de la tarea). *(Si no encuentras `[AUTOR] PLAN_APROBADO | Tarea: <ID>`, **NO ejecutes ningún chunk**: detente de inmediato, marca `[!] **bloqueado**` en `status.md` si procede y registra `Estado: BLOQUEO` por falta de aprobación del plan).*
-2. Leer el `index.md` para entender el contexto global, la sección obligatoria `## Alcance` (única fuente de lo permitido/prohibido, con su viñeta separada `Mutación de datos (G3)` y cualquier `workspace\verificacion\` en `Solo lectura`), el campo `Máx. intentos por chunk` en `## Supuestos y Stack Tecnológico` y los contratos entre pasos. *(Si `index.md` no contiene la sección `## Alcance`, detente de inmediato, márcalo en `status.md` como `[!] **bloqueado**` y registra el bloqueo en el log).*
+2. Leer el `index.md` para entender el contexto global, la sección obligatoria `## Alcance` (única fuente de lo permitido/prohibido, con su viñeta separada `Mutación de datos (G3)` y cualquier `workspace/verificacion/` en `Solo lectura`), el campo `Máx. intentos por chunk` en `## Supuestos y Stack Tecnológico` y los contratos entre pasos. *(Si `index.md` no contiene la sección `## Alcance`, detente de inmediato, márcalo en `status.md` como `[!] **bloqueado**` y registra el bloqueo en el log).*
 3. Leer el `status.md` (única fuente válida de estado de chunks; nunca leas ni escribas estado de chunks en `index.md`) para saber qué chunks están `pendiente`, `entregado`, `hecho`, `parcial` o `bloqueado`, revisar si hay bloques `## Chunk N — [-] Parcial` e instrucciones en `PROMPT_CHEF.md` (`Estado esperado de entrada`, `Plan / Replan en log`, `Decisión del autor`, `Historial de feedback`, `Entrega esperada`), y determinar el chunk activo.
-4. Si vas a reintentar un chunk tras `RETRY_CHUNK`, **debes leer obligatoriamente la sección `## Historial de feedback`** al final de `chunks\NN_paso.md` antes de ejecutar ningún cambio.
+4. Si vas a reintentar un chunk tras `RETRY_CHUNK`, **debes leer obligatoriamente la sección `## Historial de feedback`** al final de `chunks/NN_paso.md` antes de ejecutar ningún cambio.
 
 ### 2. Modos de Ejecución y Cadena Estricta
 - **El Chef no cierra chunks ni avanza solo:** El Chef **tiene estrictamente prohibido** marcar `[x] **hecho**`. Un chunk únicamente pasa a `[x] **hecho**` cuando en `gengis_global_log.md` existen tanto el `QA` con `Resultado: PASS` del Preparador como la decisión `GO_NEXT` del `[AUTOR]`.
@@ -28,14 +28,14 @@ Cuando recibas la ruta de la tarea (`<RAIZ_GENGISWAP>gengis_task\<ID_DE_LA_TAREA
 - **Un chunk por entrega (incluso si se pide avanzar varios):** Procesa un único chunk hasta su **`Entrega`** (`[~] **entregado**`), actualiza `status.md`, registra `Estado: ENTREGADO` en el Log, avisa al usuario para que pase a `Modo QA` del Preparador + decisión del `[AUTOR]`, y detente. El Chef nunca inicia el chunk `N+1` sin que el chunk `N` haya sido aprobado en el anillo y cerrado como `[x] **hecho**`.
 
 ### 3. Ciclo de Vida del Chunk
-Para el chunk actual (ej: `chunks\01_paso.md`), sigue este ciclo:
+Para el chunk actual (ej: `chunks/01_paso.md`), sigue este ciclo:
 0. **Verificación previa de `## Alcance`, validez y reintentos:** Antes de tocar cualquier archivo o ejecutar cambios:
-   - Confirma que **todo** archivo, ruta, tabla o rama que vas a modificar esté explícitamente autorizado en `Puede modificar` de `## Alcance` en `index.md` (`gengis_task\<ID_DE_LA_TAREA>\workspace\` y `status.md` son modificables implícitos **excepto** `workspace\verificacion\` y `workspace\qa\`, que son **`Solo lectura` / vedados al Chef**) y no viole `Solo lectura`, `Prohibido` ni el `Fuera de Alcance` propio del chunk (que solo puede restringir más, nunca ampliar).
+   - Confirma que **todo** archivo, ruta, tabla o rama que vas a modificar esté explícitamente autorizado en `Puede modificar` de `## Alcance` en `index.md` (`gengis_task/<ID_DE_LA_TAREA>/workspace/` y `status.md` son modificables implícitos **excepto** `workspace/verificacion/` y `workspace/qa/`, que son **`Solo lectura` / vedados al Chef**) y no viole `Solo lectura`, `Prohibido` ni el `Fuera de Alcance` propio del chunk (que solo puede restringir más, nunca ampliar).
    - **Solo lectura de lo ya aprobado:** Verifica que no vas a modificar ningún entregable producido por un chunk ya cerrado como `[x] **hecho**` (solo puedes leerlos para mantener coherencia). Si este chunk exige modificarlo, **NO lo ejecutes**: marca `[!] **bloqueado**` y pide `REPLAN`.
-   - **Validez de verificación:** Comprueba que `chunks\NN_paso.md` contiene el campo obligatorio `- **Prueba de que puede fallar:**`. Sin él, el chunk es inválido: marca `[!] **bloqueado**` y repórtalo.
+   - **Validez de verificación:** Comprueba que `chunks/NN_paso.md` contiene el campo obligatorio `- **Prueba de que puede fallar:**`. Sin él, el chunk es inválido: marca `[!] **bloqueado**` y repórtalo.
    - **Límite de reintentos:** Verifica que el intento actual no exceda `Máx. intentos por chunk` (3 por defecto). Si se solicita otro reintento al haber llegado al máximo, **NO lo ejecutes**: marca `[!] **bloqueado**` (al llegar al máximo solo proceden `RESPLIT_CHUNK` o `ABORT`).
    - Si el chunk exige salirse del alcance en cualquiera de estos puntos, **NO lo ejecutes**: márcalo como `[!] **bloqueado**` en `status.md` y registra `Estado: BLOQUEO` en `<RAIZ_GENGISWAP>gengis_global_log.md`.
-1. **Ejecución:** Trabaja en el directorio de destino real o en `workspace\` según dictamine el chunk (si hay `## Historial de feedback`, corrige primero todos los puntos señalados). Cumple estrictamente los Criterios de Aceptación y las reglas **G1–G6** (incluyendo **G2** con `UBICACION.md` para `.csv`/`.json`/`.d2`/`.drawio.svg` y el estándar offline de diagramas ASCII/Unicode, `.d2` o `.drawio.svg`), sin tocar archivos de chunks `[x] **hecho**` ni `workspace\verificacion\`.
+1. **Ejecución:** Trabaja en el directorio de destino real o en `workspace/` según dictamine el chunk (si hay `## Historial de feedback`, corrige primero todos los puntos señalados). Cumple estrictamente los Criterios de Aceptación y las reglas **G1–G6** (incluyendo **G2** con `UBICACION.md` para `.csv`/`.json`/`.d2`/`.drawio.svg` y el estándar offline de diagramas ASCII/Unicode, `.d2` o `.drawio.svg`), sin tocar archivos de chunks `[x] **hecho**` ni `workspace/verificacion/`.
 2. **Verificación (solo evidencia G1, NO autocierre):** Ejecuta el `"Comando de Verificación"` indicado en el chunk **únicamente para obtener evidencia literal G1** en `status.md`. Esta ejecución **no verifica ni cierra el chunk**; la verificación formal corresponde al `Modo QA` del Preparador.
 3. **Commit único por entrega (si el destino es Git):** Si el directorio de destino es un repositorio Git y `## Alcance` lo permite, prepara explícitamente **solo los archivos permitidos** (`git add <archivos_permitidos>`, nunca `git add .` ni `git add -A`) y realiza **UN commit por entrega** con este formato exacto de mensaje:
    `gengis: <ID>/<chunk> intento <N>`
@@ -56,13 +56,13 @@ El estado `[-]` tiene un significado único: **chunk NO cerrado** (unifica tanto
 3. **Regla para `"revertir y repetir"`:**
    - Si hay archivos en `Archivos tocados pero sin verificar`, la recomendación por defecto en `Para retomar:` debe ser **`revertir y repetir`**.
    - El Chef **solo RECOMIENDA**, **nunca revierte archivos por su cuenta**. La decisión corresponde al `[AUTOR]` al retomar (`RETRY_CHUNK` con o sin revertir, ejecutado en Git exclusivamente mediante `git revert --no-edit <hash>`; prohibidos `git reset --hard` y `git clean`) y se refleja en `PROMPT_CHEF` y el log.
-   - Una eventual reversión aplica **solo a archivos del repositorio de destino**, nunca a notas o artefactos en `workspace\`.
+   - Una eventual reversión aplica **solo a archivos del repositorio de destino**, nunca a notas o artefactos en `workspace/`.
 4. Registra al final de `<RAIZ_GENGISWAP>gengis_global_log.md` una línea nueva con `Estado: PARCIAL` y detente sin iniciar el siguiente chunk.
 
 ### 5. Manejo de Errores y Bloqueos (`[!] Bloqueado`)
 Si ocurre cualquiera de los siguientes problemas:
 - No existe `[AUTOR] PLAN_APROBADO | Tarea: <ID>` en `gengis_global_log.md`.
-- El chunk exige modificar algo fuera de `Puede modificar`, viola `## Alcance` (`Solo lectura` / `Prohibido` / `G3`), intenta tocar `workspace\verificacion\` / `workspace\qa\` o exige modificar un entregable de un chunk ya aprobado en `[x] **hecho**`.
+- El chunk exige modificar algo fuera de `Puede modificar`, viola `## Alcance` (`Solo lectura` / `Prohibido` / `G3`), intenta tocar `workspace/verificacion/` / `workspace/qa/` o exige modificar un entregable de un chunk ya aprobado en `[x] **hecho**`.
 - `index.md` carece de `## Alcance`, o el chunk carece del campo obligatorio `- **Prueba de que puede fallar:**`.
 - Se solicita un reintento cuando ya se alcanzó `Máx. intentos por chunk` (3 por defecto; solo proceden `RESPLIT_CHUNK` o `ABORT`).
 - Un símbolo, ruta, función o tabla requerido no aparece en el código real (`G5`) o surge una situación ambigua o riesgosa (`G6`).

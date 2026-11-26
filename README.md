@@ -8,7 +8,7 @@ Repositorio oficial: `https://github.com/blackpusch/Black_Factory`
 
 ## Arquitectura en 7 Etapas (Equipos)
 
-1. [`0_Brain/`](0_Brain/README.md) — Memoria persistente (*The Brain*): estándar OKF/RSC + motor Go `brain.exe` con índice SQLite FTS5, validación `G4`/enlaces, detección de *drift* Git y futura exposición MCP. Bajo **Opción i**, `0_Brain/vault/` permanece *untracked* en `.gitignore`.
+1. [`0_Brain/`](0_Brain/README.md) — Memoria persistente (*The Brain*): estándar OKF/RSC + motor Go `brain` (`brain.exe` en Windows) con índice SQLite FTS5, validación `G4`/enlaces, detección de *drift* Git y futura exposición MCP. Bajo **Opción i**, `0_Brain/vault/` permanece *untracked* en `.gitignore`.
 2. [`1_Intake/`](1_Intake/README.md) — Recepción y normalización de incidencias/peticiones (`WorkItem`) y triaje de carril (`ASDD` / `FTD`).
 3. [`2_Spec_Writer/`](2_Spec_Writer/README.md) — Generación de especificaciones técnicas consultando `0_Brain` antes de construir.
 4. [`3_Builder/`](3_Builder/README.md) — Construcción y remediación bajo TDD en ramas/worktrees aislados, integrando el anillo determinista de **`GengiSWAP/` (`gengis`)**.
@@ -23,11 +23,11 @@ Repositorio oficial: `https://github.com/blackpusch/Black_Factory`
 - `GengiSWAP/`: Protocolos v2 (`gengis_swap_common.md`, `gengis_swap_prep_protocol.md`, `gengis_swap_chef_protocol.md`), plantillas `v1` (`templates/`) y motor determinista en **Go 1.24** (`GengiSWAP/engine/`, módulo `gengiswap/ring`).
 - [`Docs/PROYECTO_TUNGSTENO.md`](Docs/PROYECTO_TUNGSTENO.md): Referencia técnica del motor `gengis`.
 - **Artefactos privados / locales (ignorados en `.gitignore`):**
-  - `0_Brain/vault/`, `0_Brain/brain.exe` y archivos `*.db` (`Opción i`).
-  - `GengiSWAP/gengis.exe` y `GengiSWAP/gengis_global_log.md`.
-  - `C:\Desarrollo\GengiSWAP_data\` para tareas activas/archivadas (`gengis_task\`) y respaldos.
+  - `0_Brain/vault/`, `0_Brain/brain` (`brain.exe` en Windows) y archivos `*.db` (`Opción i`).
+  - `GengiSWAP/gengis` (`gengis.exe` en Windows) y `GengiSWAP/gengis_global_log.md`.
+  - Carpeta externa de datos (`<DIR_TAREA>`, ver [`gengis_swap_common.md`](GengiSWAP/gengis_swap_common.md)) para tareas activas/archivadas (`gengis_task/`) y respaldos: p. ej. `C:\Desarrollo\GengiSWAP_data\` en Windows o `$HOME/Desarrollo/GengiSWAP_data/` en macOS/Linux.
 
-### Verificación y Compilación de `GengiSWAP` (`gengis.exe`)
+### Verificación y Compilación de `GengiSWAP` en Windows (`gengis.exe`)
 
 ```powershell
 Set-Location "C:\Black Factory\GengiSWAP\engine"
@@ -38,8 +38,29 @@ go build -o ..\gengis.exe .\cmd\gengis
 
 *(Nota: en entornos Windows sin pila de red activa, `TestShellRunnerWaitDelay` puede omitirse con `-skip TestShellRunnerWaitDelay`.)*
 
-### Uso rápido de `gengis.exe` desde `Black Factory`
+### Uso rápido de `gengis` desde `Black Factory` en Windows (`gengis.exe`)
 
 ```powershell
 & "C:\Black Factory\GengiSWAP\gengis.exe" status "C:\Desarrollo\GengiSWAP_data\gengis_task\<ID>" --root "C:\Black Factory\GengiSWAP"
 ```
+
+### macOS / Linux
+
+Los motores son multiplataforma (`runner_unix.go` ejecuta los comandos de verificación con `sh -c`). En Unix los binarios se compilan sin extensión (`GengiSWAP/gengis`, `0_Brain/brain`, ambos ignorados en `.gitignore`):
+
+```bash
+cd "$HOME/projects/Black_Factory/GengiSWAP/engine"
+go vet ./... && go test -count=1 ./...
+go build -o ../gengis ./cmd/gengis
+
+cd "$HOME/projects/Black_Factory/0_Brain/engine"
+export CGO_ENABLED=0
+go vet ./... && go test -count=1 ./...
+go build -o ../brain ./cmd/brain
+
+# Uso
+"$HOME/projects/Black_Factory/GengiSWAP/gengis" status "$HOME/Desarrollo/GengiSWAP_data/gengis_task/<ID>" --root "$HOME/projects/Black_Factory/GengiSWAP"
+"$HOME/projects/Black_Factory/0_Brain/brain" init-vault --vault "$HOME/projects/Black_Factory/0_Brain/vault" --schemas "$HOME/projects/Black_Factory/0_Brain/schemas"
+```
+
+> `gengis` ejecuta cada `Comando de Verificación` con el intérprete del sistema donde corre: `sh -c` en macOS/Linux y `cmd.exe /S /C` en Windows. El comando de cada chunk debe ser válido para ese intérprete (p. ej. `grep -q LISTO app.txt` en macOS/Linux, `findstr LISTO app.txt` en Windows). Ver [`gengis_swap_common.md`](GengiSWAP/gengis_swap_common.md#motor-gengis).

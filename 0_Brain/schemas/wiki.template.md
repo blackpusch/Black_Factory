@@ -51,4 +51,4 @@ Usar exclusivamente diagramas en texto plano ASCII o Unicode Box-Drawing dentro 
 
 - Verificar que `covers_paths` liste todas las rutas o prefijos de directorio relevantes con `/`.
 - Actualizar `verified_head` cada vez que un cambio en las rutas cubiertas sea contrastado con el código real.
-- Ejecutar `brain.exe verify --vault <RUTA_VAULT> --repo <PROYECTO>=<RUTA_REPO>` para detectar obsolescencia respecto a commits recientes.
+- Ejecutar `brain verify --vault <RUTA_VAULT> --repo <PROYECTO>=<RUTA_REPO>` (`brain.exe` en Windows) para detectar obsolescencia respecto a commits recientes.

@@ -1,5 +1,7 @@
 # Proyecto Tungsteno — Documentación Técnica de `GengiSWAP`
 
+> **Nota de plataforma (2026-11-26):** las evidencias, rutas (`C:\...`) y comandos PowerShell de este documento se verificaron en Windows y se conservan como registro histórico. En macOS/Linux los binarios no llevan `.exe` (`gengis`, `brain`) y los comandos equivalentes están en el [`README.md`](../README.md#macos--linux) raíz.
+
 > **Última actualización verificada:** `2026-11-19` (inicialización Git en `main` apuntando a `https://github.com/blackpusch/Proyecto_Tungsteno`, incorporación de `README.md`, mejoras en `bridge.go` —`warnIfNoGit`, `printPlanSummary` / `collectAbsoluteScopePaths`, `autoVerifyQANote` y recordatorio G5 en `DecideChunk`—, recompilación local de `gengis.exe` y verificación de métricas/SHA256 contra disco)  
 > **Alcance del documento:** Documentación técnica del repositorio **Proyecto Tungsteno** (`https://github.com/blackpusch/Proyecto_Tungsteno`, raíz local `C:\Desarrollo\Proyecto Tungsteno`) y de su marco de orquestación **GengiSWAP** (`GengiSWAP\engine\` en Go 1.24, protocolos v2 unificados en `gengis_swap_common.md` y separación de tareas/respaldos en `C:\Desarrollo\GengiSWAP_data\`). No incluye inventarios ni código de repositorios externos gestionados como destino de tareas.
 
