@@ -31,3 +31,7 @@ Thumbs.db
 # Artefactos locales del plugin EGM (Elephant-Goldfish Model)
 egm_lite_*.md
 goldfish_review_report.md
+
+# 1_Intake: WorkItems con peticiones reales (privados) y binario local
+1_Intake/work_items/
+1_Intake/intake

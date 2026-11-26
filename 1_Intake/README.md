@@ -1,5 +1,61 @@
 # Equipo 1: `1_Intake` (Recepción y Triaje)
 
-Responsable de recibir solicitudes o incidencias desde distintas fuentes (CLI, GitHub Issues, monitoreo/Sentry, formularios o canales no técnicos), normalizarlas en un `WorkItem` tipado y asignar el carril metodológico (`ASDD`/`SDD` o `FTD`) consultando la clasificación base en `0_Brain`.
+Recibe peticiones, las normaliza en un `WorkItem` (Markdown con frontmatter OKF)
+y les asigna carril de forma determinista. Después pasan a
+[`2_Spec_Writer`](../2_Spec_Writer/README.md).
 
-**Estado:** Esqueleto creado; diseño e implementación pendientes tras completar `0_Brain`.
+**Estado:** v1 operativa. Las fuentes son CLI y archivo; GitHub Issues, Sentry
+y formularios quedan para versiones posteriores.
+
+## Estructura
+
+```text
+1_Intake/
+├── README.md
+├── schemas/workitem.template.md   (plantilla del WorkItem; coincide con intake.Template)
+├── skills/intake-triage/SKILL.md  (procedimiento del agente)
+├── engine/                        (módulo Go blackfactory/intake; usa 0_Brain/engine como librería)
+│   ├── workitem.go  (parseo y validación: esquema, valores permitidos, coherencia y G4)
+│   ├── triage.go    (regla de carril)
+│   ├── risk.go      (zonas de riesgo desde wiki/risk_zones.md de la bóveda)
+│   ├── store.go     (creación de WorkItems y escritura atómica del frontmatter)
+│   └── cmd/intake/  (CLI)
+├── intake                         (binario local; intake.exe en Windows; ignorado por .gitignore)
+└── work_items/                    (WorkItems reales; ignorado por .gitignore)
+```
+
+## Regla de carril
+
+El agente rellena los campos estructurados (skill
+[`intake-triage`](skills/intake-triage/SKILL.md)). El motor decide el carril
+y registra el motivo en `lane_reason`:
+
+| Condición | Carril | Qué sigue |
+| :--- | :--- | :--- |
+| `authorizes_change: no` | `CONSULTA` | Se responde; no pasa a construcción |
+| `authorizes_change: unclear` | `ACLARAR` | Se pregunta al usuario (`clarification_question`) |
+| `scope_size: large` o `decisions_interdependent: true` | `ASDD` | Especificación aprobada por el usuario antes del plan |
+| Cualquier otro caso (trabajo acotado) | `FTD` | Documento con alcance, tareas y evidencia |
+
+Fuente: regla de decisión de `ericrisco/rsc-harness`
+([`skills/suggest/SKILL.md`](https://github.com/ericrisco/rsc-harness/blob/main/skills/suggest/SKILL.md)).
+Si `affected_paths` coincide con alguna zona de `wiki/risk_zones.md`, el
+WorkItem la registra en `risk_zones` para `6_Filtro_de_Riesgo`. Las zonas de
+riesgo no cambian el carril.
+
+## Compilación y uso
+
+```bash
+cd 1_Intake/engine
+export CGO_ENABLED=0
+go vet ./... && go test -count=1 ./...
+go build -o ../intake ./cmd/intake        # Windows: go build -o ..\intake.exe .\cmd\intake
+
+cd ../..
+1_Intake/intake new --title "Total en CSV de pedidos" --request "Añade una columna al CSV de pedidos con el total"
+1_Intake/intake validate 1_Intake/work_items/WI-AAAAMMDD-001.md
+1_Intake/intake triage 1_Intake/work_items/WI-AAAAMMDD-001.md --vault 0_Brain/vault
+```
+
+Códigos de salida de `triage`: `0` FTD o ASDD, `1` inválido o error, `2` uso
+incorrecto, `3` CONSULTA, `4` ACLARAR.
