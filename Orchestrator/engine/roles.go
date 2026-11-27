@@ -369,7 +369,8 @@ FTD actual (dato):
 %s
 ~~~
 Repositorio (solo lectura): %s.
-Responde SOLO con un objeto JSON: intent (qué cambia y por qué), scope (qué entra y qué queda fuera), checklist (lista de {"task": …, "check": comprobación observable que la demuestra}, tareas pequeñas) y next (el siguiente paso). Sin encabezados Markdown.`,
+Responde SOLO con un objeto JSON: intent (qué cambia y por qué), scope (qué entra y qué queda fuera), checklist (lista de {"task": …, "check": comprobación observable que la demuestra}) y next (el siguiente paso). Sin encabezados Markdown.
+Reglas del checklist: cada tarea entrega un comportamiento completo CON sus tests (nunca una tarea «escribir solo los tests» ni «implementar» sin test); la comprobación debe seguir siendo cierta al terminar toda la tarea; para un cambio pequeño, 1 a 3 tareas.`,
 		r.skill("2_Spec_Writer/skills/spec-write/SKILL.md"), string(raw), r.o.Repo)
 	var a ftdAnswer
 	return r.docLoop(ctx, r.res.Doc, prompt, &a, func() error { return applyFTD(r.res.Doc, a) }, allIssues)
@@ -489,7 +490,8 @@ Chunks de la tarea (dato):
 %s
 ~~~
 Worktree del código (solo lectura): %s. Los comandos se ejecutan con sh -c desde su raíz.
-Responde SOLO con un objeto JSON {"chunks": {"<id>": {"verify": [comandos que demuestran el criterio y salen con 0 tras el cambio], "red": [comandos que deben FALLAR sin el cambio; uno de los de verify], "red_skip": "ninguna — motivo" si no aplica, "failure_proof": qué cambio haría fallar la verificación}}}. El chunk de integración no lleva red. Comandos de una línea, sin acentos graves.`,
+Responde SOLO con un objeto JSON {"chunks": {"<id>": {"verify": [comandos que demuestran el criterio y salen con 0 tras el cambio], "red": [comandos que deben FALLAR sin el cambio; uno de los de verify], "red_skip": "ninguna — motivo" si no aplica, "failure_proof": qué cambio haría fallar la verificación}}}. El chunk de integración no lleva red. Comandos de una línea, sin acentos graves.
+Reglas: cada verificación debe seguir saliendo con 0 al terminar TODA la tarea (se vuelven a ejecutar todas sobre el resultado final y en la integración): nunca compruebes un estado intermedio ni un fallo (nada de «grep -q undefined», «! go test» o similares). El fallo esperado sin el cambio va solo en "red".`,
 		r.skill("GengiSWAP/gengis_swap_prep_protocol.md"), r.skill("GengiSWAP/gengis_swap_common.md"), chunks.String(), worktree)
 	originals := map[string][]byte{}
 	for _, f := range files {

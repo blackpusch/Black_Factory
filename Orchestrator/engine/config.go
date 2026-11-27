@@ -13,6 +13,9 @@ type RoleConfig struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
 	Binary   string `json:"binary,omitempty"`
+	Effort   string `json:"effort,omitempty"` // low | medium | high | xhigh (codex, agy)
+	// Fallback se usa si el principal agota su cuota (y no rompe la regla de familias).
+	Fallback *RoleConfig `json:"fallback,omitempty"`
 }
 
 // Config es workflows/models.json.
@@ -37,6 +40,34 @@ func LoadConfig(path string) (Config, error) {
 	return c, nil
 }
 
+func cliAgent(rc RoleConfig) (Agent, error) {
+	bin := rc.Binary
+	if bin == "" {
+		p, err := LookPath(rc.Provider)
+		if err != nil {
+			return nil, err
+		}
+		bin = p
+	}
+	return CLIAgent{Provider: rc.Provider, Binary: bin, Model: rc.Model, Effort: rc.Effort}, nil
+}
+
+// BuildFallbacks crea los agentes de respaldo declarados en models.json.
+func BuildFallbacks(c Config) (map[string]Agent, error) {
+	fb := map[string]Agent{}
+	for role, rc := range c.Roles {
+		if rc.Fallback == nil || rc.Fallback.Provider == "" {
+			continue
+		}
+		a, err := cliAgent(*rc.Fallback)
+		if err != nil {
+			return nil, fmt.Errorf("respaldo de %s: %w", role, err)
+		}
+		fb[role] = a
+	}
+	return fb, nil
+}
+
 // BuildAgents crea los agentes de cada rol resolviendo las CLI instaladas.
 func BuildAgents(c Config) (map[string]Agent, error) {
 	agents := map[string]Agent{}
@@ -45,15 +76,11 @@ func BuildAgents(c Config) (map[string]Agent, error) {
 		if !ok || rc.Provider == "" {
 			return nil, fmt.Errorf("models.json no asigna proveedor al rol %q", role)
 		}
-		bin := rc.Binary
-		if bin == "" {
-			p, err := LookPath(rc.Provider)
-			if err != nil {
-				return nil, err
-			}
-			bin = p
+		a, err := cliAgent(rc)
+		if err != nil {
+			return nil, err
 		}
-		agents[role] = CLIAgent{Provider: rc.Provider, Binary: bin, Model: rc.Model}
+		agents[role] = a
 	}
 	if c.EnforceDistinctReviewerFamily {
 		if err := CheckDistinctFamilies(agents); err != nil {

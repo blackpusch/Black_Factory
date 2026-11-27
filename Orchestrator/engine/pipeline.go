@@ -36,6 +36,9 @@ const (
 	StageNeedsAction  = "needs-action"  // gate integrate requiere acción
 	StagePlanDraft    = "plan-draft"    // ASDD: plan creado, pendiente de redactar
 	StageBuilding     = "building"      // tarea creada: construcción en curso
+	StageIntake       = "intake"        // WorkItem creado, triaje pendiente
+	StageDocDraft     = "doc-draft"     // documento creado, contenido pendiente
+	StagePaused       = "paused-quota"  // un proveedor agotó su cuota: bf resume continúa
 )
 
 // Options configura una ejecución de bf.
@@ -56,6 +59,8 @@ type Options struct {
 	// EnforceDistinct exige que ningún revisor sea de la familia del chef.
 	EnforceDistinct bool
 	Agents          map[string]Agent
+	// Fallbacks: agente de respaldo por rol si el principal agota su cuota.
+	Fallbacks map[string]Agent
 	// Ask hace una pregunta a una persona (aprobación del plan o decisiones del
 	// Autor cuando no hay AutoDecide). nil = no hay persona disponible.
 	Ask func(question string) (string, error)
@@ -72,6 +77,8 @@ type Result struct {
 	Cycles   int      `json:"cycles"`
 	Message  string   `json:"message"`
 	Missing  []string `json:"missing,omitempty"`
+	// ResumeStage es la etapa desde la que continuar tras una pausa por cuota.
+	ResumeStage string `json:"resume_stage,omitempty"`
 }
 
 type run struct {
@@ -135,16 +142,62 @@ func (r *run) event(stage, actor, outcome string, d time.Duration, extra map[str
 }
 
 func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string, error) {
-	a := r.o.Agents[role]
 	req.Role = role
+	out, err := r.invoke(ctx, role, r.o.Agents[role], req)
+	if errors.Is(err, ErrQuota) {
+		if fb := r.o.Fallbacks[role]; fb != nil {
+			if ferr := r.fallbackAllowed(role, fb); ferr != nil {
+				r.logf("respaldo de %s descartado: %v", role, ferr)
+				return out, err
+			}
+			r.logf("%s: cuota agotada en %s; uso el respaldo %s", role, r.o.Agents[role].Name(), fb.Name())
+			return r.invoke(ctx, role, fb, req)
+		}
+	}
+	return out, err
+}
+
+func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest) (string, error) {
 	r.logf("%s → %s", role, a.Name())
 	res, err := a.Run(ctx, req)
 	outcome := "ok"
-	if err != nil {
+	switch {
+	case errors.Is(err, ErrQuota):
+		outcome = "quota"
+	case err != nil:
 		outcome = "error"
 	}
-	r.event(role, a.Name(), outcome, res.Duration, nil)
+	u := res.Usage
+	r.event(role, a.Name(), outcome, res.Duration, map[string]any{"role": role, "family": a.Family(), "model": u.Model,
+		"tokens_in": u.Input, "tokens_out": u.Output, "tokens_cache_read": u.CacheRead, "tokens_cache_write": u.CacheWrite,
+		"tokens_reasoning": u.Reasoning, "cost_usd": u.CostUSD})
 	return res.Output, err
+}
+
+// fallbackAllowed comprueba que el respaldo no rompa la regla de familias.
+func (r *run) fallbackAllowed(role string, fb Agent) error {
+	if !r.o.EnforceDistinct {
+		return nil
+	}
+	agents := map[string]Agent{}
+	for k, v := range r.o.Agents {
+		agents[k] = v
+	}
+	agents[role] = fb
+	return CheckDistinctFamilies(agents)
+}
+
+// finish convierte una cuota agotada en una pausa reanudable.
+func (r *run) finish(err error) (Result, error) {
+	if errors.Is(err, ErrQuota) {
+		if r.res.Stage != StagePaused {
+			r.res.ResumeStage = r.res.Stage
+		}
+		r.res.Stage = StagePaused
+		r.res.Message = err.Error() + " — cuando se restablezca la cuota (o con un fallback en models.json): bf resume " + r.recordPath()
+		return r.res, r.save()
+	}
+	return r.res, err
 }
 
 func (r *run) skill(rel string) string {
@@ -173,28 +226,48 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if err != nil {
 		return r.res, err
 	}
-	r.res.WorkItem = wi
+	r.res.WorkItem, r.res.Stage = wi, StageIntake
+	if err := r.save(); err != nil {
+		return r.res, err
+	}
+	return r.finish(r.fromIntake(ctx))
+}
+
+// fromIntake tría el WorkItem y crea el documento del carril.
+func (r *run) fromIntake(ctx context.Context) error {
 	if stop, err := r.triage(ctx); err != nil || stop {
-		return r.res, err
+		if err == nil {
+			err = r.save()
+		}
+		return err
 	}
-	doc, err := specwriter.New(specwriter.NewOptions{WorkItemPath: wi, Vault: o.Vault, Project: o.Project, Author: o.Author, Now: o.Now()})
+	doc, err := specwriter.New(specwriter.NewOptions{WorkItemPath: r.res.WorkItem, Vault: r.o.Vault, Project: r.o.Project, Author: r.o.Author, Now: r.o.Now()})
 	if err != nil {
-		return r.res, err
+		return err
 	}
-	r.res.Doc = doc
-	w, _ := intake.Load(wi)
+	r.res.Doc, r.res.Stage = doc, StageDocDraft
+	if err := r.save(); err != nil {
+		return err
+	}
+	return r.fromDoc(ctx)
+}
+
+// fromDoc redacta el documento y, en FTD, construye.
+func (r *run) fromDoc(ctx context.Context) error {
+	w, _ := intake.Load(r.res.WorkItem)
 	if w.Lane == intake.LaneASDD {
 		if err := r.writeSpec(ctx); err != nil {
-			return r.res, err
+			return err
 		}
 		r.res.Stage = StageSpecApproval
-		r.res.Message = "spec ASDD redactada: una persona debe aprobarla (2_Spec_Writer/spec approve " + doc + " --by \"…\") y después ejecutar bf resume " + r.recordPath()
-		return r.res, r.save()
+		r.res.Message = "spec ASDD redactada: una persona debe aprobarla (2_Spec_Writer/spec approve " + r.res.Doc + " --by \"…\") y después ejecutar bf resume " + r.recordPath()
+		return r.save()
 	}
 	if err := r.writeFTD(ctx); err != nil {
-		return r.res, err
+		return err
 	}
-	return r.build(ctx, doc)
+	_, err := r.build(ctx, r.res.Doc)
+	return err
 }
 
 func firstWords(s string, n int) string {
@@ -403,6 +476,24 @@ func (r *run) afterPlan(ctx context.Context) (Result, error) {
 		if _, err := builder.Evidence(r.res.TaskDir); err != nil {
 			return r.res, fmt.Errorf("build evidence: %w", err)
 		}
+		// Todas las verificaciones deben cumplirse sobre el HEAD final (un chunk
+		// pudo verificar un estado intermedio): se comprueba antes de gastar revisores.
+		rv, outputs, err := builder.Reverify(r.res.TaskDir, r.o.Now())
+		if err != nil {
+			return r.res, fmt.Errorf("build reverify: %w", err)
+		}
+		r.event("3_Builder", "reverify", fmt.Sprintf("passed=%v", rv.Passed), 0, nil)
+		if !rv.Passed {
+			var bad []string
+			for i, c := range rv.Results {
+				if c.ExitCode != 0 {
+					bad = append(bad, fmt.Sprintf("%s: `%s` → %d %s", c.Chunk, c.Command, c.ExitCode, oneLineNotes(outputs[i])))
+				}
+			}
+			r.res.Stage, r.res.Missing = StageIncomplete, bad
+			r.res.Message = "una verificación de la tarea ya no se cumple sobre el HEAD final (¿un chunk verificaba un estado intermedio?)"
+			return r.res, r.save()
+		}
 		d, err := r.reviewAndDecide(ctx)
 		if err != nil {
 			return r.res, err
@@ -565,7 +656,23 @@ func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
 		o.Project = rec.Project
 	}
 	r := &run{o: o, res: rec.Result}
+	if rec.Stage == StagePaused {
+		rec.Stage, r.res.Stage = rec.ResumeStage, rec.ResumeStage
+	}
+	res, err := r.resumeFrom(ctx, rec)
+	if err != nil {
+		return r.finish(err)
+	}
+	return res, nil
+}
+
+func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
+	o := r.o
 	switch rec.Stage {
+	case StageIntake:
+		return r.res, r.fromIntake(ctx)
+	case StageDocDraft:
+		return r.res, r.fromDoc(ctx)
 	case StageHITL:
 		st, err := riskgate.GetStatus(rec.TaskDir)
 		if err != nil {

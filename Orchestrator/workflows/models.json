@@ -1,14 +1,21 @@
 {
-  "_comentario": "Proveedor por rol: claude (Anthropic), codex (OpenAI/ChatGPT), agy (Google/Antigravity-Gemini). model vacío = el predeterminado de la CLI.",
+  "_comentario": "Modelo por segmento. Familias: claude-* Anthropic, gpt-* OpenAI, gemini-* Google (la familia la da el modelo, no la CLI). Ningún revisor puede ser de la familia del chef. fallback: se usa si el principal agota su cuota y no rompe esa regla. El chef no tiene respaldo: Anthropic y Google ya revisan.",
   "roles": {
-    "intake":            { "provider": "claude", "model": "" },
-    "spec":              { "provider": "claude", "model": "" },
-    "prep":              { "provider": "claude", "model": "" },
-    "chef":              { "provider": "codex",  "model": "" },
-    "reviewer:security": { "provider": "claude", "model": "" },
-    "reviewer:quality":  { "provider": "agy",    "model": "" },
-    "reviewer:ux":       { "provider": "agy",    "model": "" },
-    "reviewer:ui":       { "provider": "claude", "model": "" }
+    "intake":            { "provider": "claude", "model": "claude-sonnet-5-5",
+                           "fallback": { "provider": "agy", "model": "gemini-3.8-flash-high" } },
+    "spec":              { "provider": "claude", "model": "claude-opus-5-5",
+                           "fallback": { "provider": "codex", "model": "gpt-6.2-astra", "effort": "medium" } },
+    "prep":              { "provider": "claude", "model": "claude-opus-5-5",
+                           "fallback": { "provider": "codex", "model": "gpt-6.2-astra", "effort": "medium" } },
+    "chef":              { "provider": "codex",  "model": "gpt-6.2-astra", "effort": "medium" },
+    "reviewer:security": { "provider": "claude", "model": "claude-opus-5-5",
+                           "fallback": { "provider": "agy", "model": "gemini-3.8-flash-high" } },
+    "reviewer:quality":  { "provider": "agy",    "model": "gemini-3.8-flash-high",
+                           "fallback": { "provider": "claude", "model": "claude-sonnet-5-5" } },
+    "reviewer:ux":       { "provider": "agy",    "model": "gemini-3.8-flash-high",
+                           "fallback": { "provider": "claude", "model": "claude-sonnet-5-5" } },
+    "reviewer:ui":       { "provider": "claude", "model": "claude-opus-5-5",
+                           "fallback": { "provider": "agy", "model": "gemini-3.8-flash-high" } }
   },
   "enforce_distinct_reviewer_family": true
 }

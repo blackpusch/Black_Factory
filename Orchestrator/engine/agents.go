@@ -8,11 +8,13 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -35,10 +37,35 @@ type AgentRequest struct {
 	Timeout time.Duration // 0 = 30 min
 }
 
+// Usage es el consumo de una invocación, según lo informa cada CLI.
+type Usage struct {
+	Model      string  `json:"model,omitempty"`
+	Input      int     `json:"tokens_in"`
+	Output     int     `json:"tokens_out"`
+	CacheRead  int     `json:"tokens_cache_read,omitempty"`
+	CacheWrite int     `json:"tokens_cache_write,omitempty"`
+	Reasoning  int     `json:"tokens_reasoning,omitempty"`
+	CostUSD    float64 `json:"cost_usd,omitempty"` // solo si la CLI lo informa (claude)
+}
+
 // AgentResult es la respuesta de un agente.
 type AgentResult struct {
 	Output   string
 	Duration time.Duration
+	Usage    Usage
+}
+
+// ErrQuota indica que el proveedor rechazó la petición por cuota o límite de uso.
+var ErrQuota = errors.New("cuota o límite de uso agotado")
+
+var reQuota = regexp.MustCompile(`(?i)(quota|rate.?limit|usage limit|limit reached|too many requests|\b429\b|credit balance|insufficient.?credit|resets? in|out of credits|overloaded)`)
+
+// quotaErr envuelve un mensaje de error del proveedor como ErrQuota si lo es.
+func quotaErr(name, role, msg string) error {
+	if reQuota.MatchString(msg) {
+		return fmt.Errorf("%s (%s): %w: %s", name, role, ErrQuota, strings.TrimSpace(msg))
+	}
+	return nil
 }
 
 // Agent ejecuta una petición.
@@ -53,10 +80,22 @@ type CLIAgent struct {
 	Provider string // claude | codex | agy
 	Binary   string // ruta o nombre del ejecutable
 	Model    string // opcional
+	Effort   string // opcional: nivel de razonamiento (codex y agy)
 }
 
-// Family devuelve la familia del proveedor.
+// Family devuelve la familia del MODELO: un proveedor puede servir modelos de
+// otra familia (agy ofrece Claude), y lo que cuenta para la independencia del
+// revisor es el modelo.
 func (a CLIAgent) Family() string {
+	m := strings.ToLower(a.Model)
+	switch {
+	case strings.HasPrefix(m, "claude") || m == "opus" || m == "sonnet" || m == "haiku" || m == "fable":
+		return FamilyAnthropic
+	case strings.HasPrefix(m, "gpt") || strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4") || strings.HasPrefix(m, "codex"):
+		return FamilyOpenAI
+	case strings.HasPrefix(m, "gemini"):
+		return FamilyGoogle
+	}
 	switch a.Provider {
 	case "claude":
 		return FamilyAnthropic
@@ -89,7 +128,7 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 	case "claude":
 		// Nunca Bash ni red; solo la configuración del usuario (no la del
 		// proyecto o el directorio, que un agente anterior podría haber plantado).
-		args = []string{"-p", "--output-format", "text", "--setting-sources", "user", "--no-session-persistence"}
+		args = []string{"-p", "--output-format", "json", "--setting-sources", "user", "--no-session-persistence"}
 		if req.Edit {
 			args = append(args, "--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write,Grep,Glob",
 				"--disallowedTools", "Bash,WebFetch,WebSearch,NotebookEdit")
@@ -107,20 +146,28 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 		if req.Edit {
 			sandbox = "workspace-write" // escritura solo en -C (el worktree)
 		}
-		args = []string{"exec", "--skip-git-repo-check", "--sandbox", sandbox, "-C", req.WorkDir}
+		args = []string{"exec", "--json", "--skip-git-repo-check", "--sandbox", sandbox, "-C", req.WorkDir}
 		for _, d := range req.AddDirs {
 			args = append(args, "--add-dir", d)
 		}
 		if a.Model != "" {
 			args = append(args, "-m", a.Model)
 		}
+		if a.Effort != "" {
+			args = append(args, "-c", "model_reasoning_effort="+a.Effort)
+		}
 		args = append(args, "-")
 	case "agy":
-		mode := "plan"
+		// Sin --mode, el modo sin terminal deniega automáticamente cualquier
+		// escritura: es el modo de solo lectura. (--mode plan no responde: escribe
+		// un plan en un archivo aparte.)
+		args = []string{"-p", req.Prompt, "--output-format", "json"}
 		if req.Edit {
-			mode = "accept-edits"
+			args = append(args, "--mode", "accept-edits")
 		}
-		args = []string{"-p", req.Prompt, "--mode", mode}
+		if a.Effort != "" {
+			args = append(args, "--effort", a.Effort)
+		}
 		for _, d := range req.AddDirs {
 			args = append(args, "--add-dir", d)
 		}
@@ -140,7 +187,7 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 	return cmd, stdin, nil
 }
 
-// Run ejecuta la CLI y devuelve su salida estándar.
+// Run ejecuta la CLI y devuelve la respuesta del agente y su consumo.
 func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error) {
 	timeout := req.Timeout
 	if timeout <= 0 {
@@ -158,16 +205,133 @@ func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error
 		cmd.Stdin = strings.NewReader(stdin)
 	}
 	start := time.Now()
-	err = cmd.Run()
-	res := AgentResult{Output: out.String(), Duration: time.Since(start)}
-	if err != nil {
-		msg := strings.TrimSpace(errOut.String())
-		if len(msg) > 2000 {
-			msg = msg[len(msg)-2000:]
+	runErr := cmd.Run()
+	res := AgentResult{Duration: time.Since(start)}
+	text, usage, provErr := parseOutput(a.Provider, out.String())
+	res.Output, res.Usage = text, usage
+	stderr := tailStr(strings.TrimSpace(errOut.String()), 2000)
+	if provErr != "" {
+		if q := quotaErr(a.Name(), req.Role, provErr); q != nil {
+			return res, q
 		}
-		return res, fmt.Errorf("%s (%s): %w: %s", a.Name(), req.Role, err, msg)
+		return res, fmt.Errorf("%s (%s): %s", a.Name(), req.Role, provErr)
+	}
+	if runErr != nil {
+		if q := quotaErr(a.Name(), req.Role, stderr+" "+tailStr(out.String(), 1000)); q != nil {
+			return res, q
+		}
+		return res, fmt.Errorf("%s (%s): %w: %s", a.Name(), req.Role, runErr, stderr)
+	}
+	if strings.TrimSpace(res.Output) == "" && !req.Edit {
+		if q := quotaErr(a.Name(), req.Role, stderr); q != nil {
+			return res, q
+		}
+		return res, fmt.Errorf("%s (%s): respuesta vacía: %s", a.Name(), req.Role, tailStr(stderr, 500))
 	}
 	return res, nil
+}
+
+func tailStr(s string, n int) string {
+	if len(s) > n {
+		return s[len(s)-n:]
+	}
+	return s
+}
+
+// parseOutput extrae la respuesta, el consumo y el error del proveedor de la
+// salida JSON de cada CLI. Si la salida no es JSON, la devuelve tal cual.
+func parseOutput(provider, raw string) (text string, u Usage, provErr string) {
+	switch provider {
+	case "claude":
+		var d struct {
+			Result    string  `json:"result"`
+			IsError   bool    `json:"is_error"`
+			Subtype   string  `json:"subtype"`
+			TotalCost float64 `json:"total_cost_usd"`
+			Usage     struct {
+				Input      int `json:"input_tokens"`
+				Output     int `json:"output_tokens"`
+				CacheRead  int `json:"cache_read_input_tokens"`
+				CacheWrite int `json:"cache_creation_input_tokens"`
+			} `json:"usage"`
+			ModelUsage map[string]json.RawMessage `json:"modelUsage"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(raw)), &d) != nil {
+			return raw, u, ""
+		}
+		u = Usage{Input: d.Usage.Input, Output: d.Usage.Output, CacheRead: d.Usage.CacheRead, CacheWrite: d.Usage.CacheWrite, CostUSD: d.TotalCost}
+		for m := range d.ModelUsage {
+			u.Model = m
+		}
+		if d.IsError {
+			return d.Result, u, "error del proveedor (" + d.Subtype + "): " + d.Result
+		}
+		return d.Result, u, ""
+	case "codex":
+		var last, errMsg string
+		for _, line := range strings.Split(raw, "\n") {
+			var ev struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+				Error   *struct {
+					Message string `json:"message"`
+				} `json:"error"`
+				Item struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"item"`
+				Usage struct {
+					Input     int `json:"input_tokens"`
+					Cached    int `json:"cached_input_tokens"`
+					CacheW    int `json:"cache_write_input_tokens"`
+					Output    int `json:"output_tokens"`
+					Reasoning int `json:"reasoning_output_tokens"`
+				} `json:"usage"`
+			}
+			if json.Unmarshal([]byte(strings.TrimSpace(line)), &ev) != nil {
+				continue
+			}
+			switch ev.Type {
+			case "item.completed":
+				if ev.Item.Type == "agent_message" {
+					last = ev.Item.Text
+				}
+			case "turn.completed":
+				u.Input += ev.Usage.Input
+				u.CacheRead += ev.Usage.Cached
+				u.CacheWrite += ev.Usage.CacheW
+				u.Output += ev.Usage.Output
+				u.Reasoning += ev.Usage.Reasoning
+			case "error", "turn.failed":
+				errMsg = ev.Message
+				if ev.Error != nil {
+					errMsg = ev.Error.Message
+				}
+			}
+		}
+		return last, u, errMsg
+	case "agy":
+		var d struct {
+			Status   string `json:"status"`
+			Response string `json:"response"`
+			Error    string `json:"error"`
+			Usage    struct {
+				Input     int `json:"input_tokens"`
+				Output    int `json:"output_tokens"`
+				Thinking  int `json:"thinking_tokens"`
+				CacheRead int `json:"cache_read_tokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(raw)), &d) != nil {
+			return raw, u, ""
+		}
+		u = Usage{Input: d.Usage.Input, Output: d.Usage.Output, Reasoning: d.Usage.Thinking, CacheRead: d.Usage.CacheRead}
+		if d.Status == "ERROR" || d.Error != "" {
+			return d.Response, u, d.Error
+		}
+		return d.Response, u, ""
+	}
+	return raw, u, ""
 }
 
 // MockAgent es un agente simulado para tests: Fn recibe la petición y puede

@@ -3,6 +3,8 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -224,9 +226,9 @@ func TestCLIAgentCommands(t *testing.T) {
 	}{
 		{CLIAgent{Provider: "claude", Model: "opus"}, true, "--permission-mode acceptEdits --allowedTools Read,Edit,Write,Grep,Glob --disallowedTools Bash"},
 		{CLIAgent{Provider: "claude"}, false, "--setting-sources user --no-session-persistence --allowedTools Read,Grep,Glob --disallowedTools Bash,Edit,Write"},
-		{CLIAgent{Provider: "codex"}, true, "exec --skip-git-repo-check --sandbox workspace-write -C /w"},
+		{CLIAgent{Provider: "codex"}, true, "exec --json --skip-git-repo-check --sandbox workspace-write -C /w"},
 		{CLIAgent{Provider: "codex"}, false, "--sandbox read-only"},
-		{CLIAgent{Provider: "agy", Model: "gemini-pro"}, false, "--mode plan"},
+		{CLIAgent{Provider: "agy", Model: "gemini-pro"}, false, "-p hola --output-format json --add-dir /x --model gemini-pro"},
 		{CLIAgent{Provider: "agy"}, true, "--mode accept-edits"},
 	} {
 		req := AgentRequest{WorkDir: "/w", Prompt: "hola", Edit: c.edit}
@@ -296,5 +298,66 @@ func TestASDDStopsForApprovalThenResumes(t *testing.T) {
 	res2, err := Resume(context.Background(), o, rec)
 	if err != nil || res2.Stage != StageIntegrated || !strings.Contains(res2.Doc, "/plans/") {
 		t.Fatalf("resume: %+v %v\n%s", res2, err, log.String())
+	}
+}
+
+func TestParseOutputUsageAndQuota(t *testing.T) {
+	txt, u, perr := parseOutput("claude", `{"result":"hola","is_error":false,"total_cost_usd":0.08,"usage":{"input_tokens":2,"output_tokens":4,"cache_read_input_tokens":9,"cache_creation_input_tokens":10},"modelUsage":{"claude-opus-5-5":{}}}`)
+	if txt != "hola" || u.Output != 4 || u.CostUSD != 0.08 || u.Model != "claude-opus-5-5" || perr != "" {
+		t.Fatalf("claude: %q %+v %q", txt, u, perr)
+	}
+	txt, u, _ = parseOutput("codex", "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":100,\"cached_input_tokens\":80,\"output_tokens\":5,\"reasoning_output_tokens\":2}}")
+	if txt != "ok" || u.Input != 100 || u.CacheRead != 80 || u.Reasoning != 2 {
+		t.Fatalf("codex: %q %+v", txt, u)
+	}
+	_, _, perr = parseOutput("agy", `{"status":"ERROR","response":"","error":"Individual quota reached. Resets in 1h2m10s.","usage":{"input_tokens":0}}`)
+	if err := quotaErr("agy", "reviewer:quality", perr); !errors.Is(err, ErrQuota) {
+		t.Fatalf("la cuota agotada debe reconocerse: %v", err)
+	}
+}
+
+func TestQuotaPausesAndFallbackResumes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	ok := agents["reviewer:quality"]
+	agents["reviewer:quality"] = MockAgent{ID: "sin-cuota", Fam: "familia-b", Fn: func(AgentRequest) (string, error) {
+		return "", fmt.Errorf("agy: %w: Individual quota reached", ErrQuota)
+	}}
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StagePaused || res.ResumeStage != StageBuilding || !strings.Contains(res.Message, "bf resume") {
+		t.Fatalf("sin cuota y sin respaldo debe pausar: %+v %v", res, err)
+	}
+	// Un respaldo de la misma familia que el chef se descarta; uno válido continúa.
+	o.Fallbacks = map[string]Agent{"reviewer:quality": MockAgent{ID: "mala", Fam: "familia-a", Fn: func(AgentRequest) (string, error) { return "[✅ LGTM]", nil }}}
+	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	if res2, _ := Resume(context.Background(), o, rec); res2.Stage != StagePaused {
+		t.Fatalf("un respaldo de la familia del chef no debe usarse: %+v", res2)
+	}
+	o.Fallbacks = map[string]Agent{"reviewer:quality": ok}
+	res3, err := Resume(context.Background(), o, rec)
+	if err != nil || res3.Stage != StageIntegrated {
+		t.Fatalf("con un respaldo válido debe terminar: %+v %v\n%s", res3, err, log.String())
+	}
+	ev, _ := os.ReadFile(filepath.Join(work, "events.jsonl"))
+	if !strings.Contains(string(ev), `"outcome":"quota"`) || !strings.Contains(string(ev), `"tokens_in"`) {
+		t.Fatalf("events.jsonl debe registrar la cuota y los tokens:\n%s", ev)
+	}
+}
+
+func TestFamilyFollowsModel(t *testing.T) {
+	if (CLIAgent{Provider: "agy", Model: "claude-opus-5-5-high"}).Family() != FamilyAnthropic {
+		t.Fatal("agy con un modelo Claude es de la familia Anthropic")
+	}
+	if (CLIAgent{Provider: "agy", Model: "gemini-4-neon-high"}).Family() != FamilyGoogle || (CLIAgent{Provider: "codex"}).Family() != FamilyOpenAI {
+		t.Fatal("familias por defecto")
+	}
+	agents := map[string]Agent{"chef": CLIAgent{Provider: "agy", Model: "claude-sonnet-5-5-low"}, "reviewer:security": CLIAgent{Provider: "claude"}}
+	if CheckDistinctFamilies(agents) == nil {
+		t.Fatal("un revisor Claude no es independiente de un chef Claude servido por agy")
 	}
 }

@@ -14,23 +14,40 @@ Claude va siempre sin `Bash` y con `--setting-sources user`.
 todas las compuertas siguen siendo los motores (gates, comprobación roja,
 paquete con ID, ciclos, filtro de riesgo).
 
-## Agentes por rol (`workflows/models.json`)
+## Modelos por segmento (`workflows/models.json`)
 
-| Rol | Proveedor por defecto | Qué hace |
+| Segmento | Modelo | Respaldo si se agota la cuota |
 | :--- | :--- | :--- |
-| `intake` | `claude` | Rellena los campos del agente del WorkItem |
-| `spec` | `claude` | Redacta el FTD (o la spec ASDD y su plan) |
-| `prep` | `claude` | Completa verificación, comprobación roja y prueba de fallo de los chunks |
-| `chef` | `codex` (ChatGPT) | Implementa cada chunk en el worktree |
-| `reviewer:quality` / `reviewer:ux` | `agy` (Antigravity/Gemini) | Revisión sin contexto previo |
-| `reviewer:security` / `reviewer:ui` | `claude` | Revisión sin contexto previo |
+| `intake` (triaje) | Claude Sonnet 5.5 | Gemini 3.8 Flash (agy) |
+| `spec` (FTD, spec, plan) | Claude Opus 5.5 | gpt-6.2-astra (codex) |
+| `prep` (verificación y comprobación roja) | Claude Opus 5.5 | gpt-6.2-astra (codex) |
+| `chef` (código) | gpt-6.2-astra, razonamiento `medium` (codex) | — (ver abajo) |
+| `reviewer:security` / `reviewer:ui` | Claude Opus 5.5 | Gemini 3.8 Flash (agy) |
+| `reviewer:quality` / `reviewer:ux` | Gemini 3.8 Flash (agy) | Claude Sonnet 5.5 |
 
-Con `enforce_distinct_reviewer_family`, ningún revisor puede ser de la misma
-familia de modelos que el constructor (Anthropic, OpenAI, Google): `bf check`
-lo comprueba. Cada CLI se invoca en modo no interactivo:
-`claude -p` (`acceptEdits` o solo lectura), `codex exec` (`workspace-write` o
-`read-only`), `agy -p` (`accept-edits` o `plan`). Los revisores siempre van en
-solo lectura y en paralelo.
+- **La familia la da el modelo, no la CLI**: `agy` también sirve modelos Claude;
+  `claude-*` es Anthropic, `gpt-*` OpenAI y `gemini-*` Google. Con
+  `enforce_distinct_reviewer_family`, ningún revisor (ni su respaldo) puede ser
+  de la familia del `chef`: `bf check` lo comprueba y `bf` descarta un respaldo
+  que la rompa.
+- El `chef` no tiene respaldo: Anthropic y Google ya revisan.
+- `effort` (codex, agy) fija el nivel de razonamiento.
+
+## Consumo y cuota
+
+- Cada invocación usa el modo JSON de su CLI y registra en `events.jsonl` los
+  tokens (entrada, salida, caché, razonamiento) y el coste en USD cuando la CLI
+  lo informa (claude). `bf stats <workdir>` lo resume por agente y por rol.
+- **Cuota agotada a mitad de un paso:** `bf` reconoce el error («quota»,
+  «rate limit», «resets in»…). Si el rol tiene un respaldo válido, sigue con él;
+  si no, guarda la ejecución en `paused-quota` (con la etapa desde la que
+  continuar y el mensaje del proveedor, p. ej. «Resets in 1h2m») y termina con
+  el código 3. `bf resume` continúa desde ese punto. Los motores no avanzan con
+  una respuesta incompleta: un paso a medias se repite (el trabajo sin commit
+  del chef queda en el worktree y gengis lo verifica en el siguiente `check`).
+- Al cerrar el anillo, `bf` ejecuta `build reverify`: si alguna verificación de
+  un chunk ya no se cumple sobre el HEAD final, se detiene antes de gastar
+  revisores.
 
 ## Uso
 

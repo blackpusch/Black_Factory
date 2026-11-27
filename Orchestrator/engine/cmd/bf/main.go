@@ -4,6 +4,7 @@
 //	          [--target main --test "cmd"]... [--auto-decide] [--author A] [--title T]
 //	bf resume <runs/WI-….json> [mismas banderas de rutas]
 //	bf check  [--config models.json]   (comprueba CLIs y familias de modelos)
+//	bf stats  <workdir>                 (consumo por proveedor y rol)
 //
 // Códigos de salida: 0 integrada o lista, 3 detenida para una persona (spec,
 // HITL, escalada, aclarar), 4 consulta, 1 error, 2 uso incorrecto.
@@ -51,6 +52,7 @@ Subcomandos:
   run     Ejecuta la tubería 1_Intake → 6_Filtro_de_Riesgo para una petición
   resume  Continúa una ejecución detenida (runs/<WI>.json)
   check   Comprueba las CLI de agentes y que los revisores no sean de la familia del constructor
+  stats   Consumo por proveedor y por rol (tokens, coste, duración) a partir de events.jsonl
 
 Códigos de salida: 0 integrada o lista, 3 detenida para una persona, 4 consulta, 1 error, 2 uso incorrecto.
 `)
@@ -118,14 +120,38 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
 	}
+	if sub == "stats" {
+		dir := *workdir
+		if dir == "" && len(pos) == 1 {
+			dir = pos[0]
+		}
+		if dir == "" {
+			fmt.Fprintln(errOut, "uso: bf stats <workdir> (el directorio con events.jsonl)")
+			return exitUsage
+		}
+		if err := orchestrator.Stats(filepath.Join(dir, "events.jsonl"), out); err != nil {
+			fmt.Fprintln(errOut, "error:", err)
+			return exitError
+		}
+		return exitOK
+	}
 	agents, err := orchestrator.BuildAgents(cfg)
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	fallbacks, err := orchestrator.BuildFallbacks(cfg)
 	if err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
 	}
 	if sub == "check" {
 		for _, r := range orchestrator.RequiredRoles {
-			fmt.Fprintf(out, "%-18s %s (%s)\n", r, agents[r].Name(), agents[r].Family())
+			line := fmt.Sprintf("%-18s %s (%s)", r, agents[r].Name(), agents[r].Family())
+			if fb := fallbacks[r]; fb != nil {
+				line += fmt.Sprintf("  · respaldo: %s (%s)", fb.Name(), fb.Family())
+			}
+			fmt.Fprintln(out, line)
 		}
 		if cfg.EnforceDistinctReviewerFamily {
 			fmt.Fprintln(out, "OK: los revisores no comparten familia con el constructor")
@@ -146,7 +172,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	opts := orchestrator.Options{
 		FactoryRoot: root, Request: *request, Title: *title, Repo: *repo, Vault: *vault, Project: *project,
 		WorkDir: *workdir, Author: *author, Target: *target, Tests: tests, AutoDecide: *autoDecide, MaxCycles: *maxCycles,
-		Agents: agents, EnforceDistinct: cfg.EnforceDistinctReviewerFamily, Now: time.Now, Log: errOut,
+		Agents: agents, Fallbacks: fallbacks, EnforceDistinct: cfg.EnforceDistinctReviewerFamily, Now: time.Now, Log: errOut,
 		Ask: func(q string) (string, error) {
 			fmt.Fprintf(out, "%s: ", q)
 			line, err := reader.ReadString('\n')
@@ -177,6 +203,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		return exitError
 	}
 	switch res.Stage {
+	case orchestrator.StagePaused:
+		fmt.Fprintln(errOut, "pausa:", res.Message)
+		return exitHuman
 	case orchestrator.StageIntegrated, orchestrator.StageReady:
 		return exitOK
 	case orchestrator.StageConsulta:
