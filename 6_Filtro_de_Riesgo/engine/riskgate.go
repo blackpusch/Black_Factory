@@ -1,0 +1,350 @@
+// Package riskgate implementa el equipo 6_Filtro_de_Riesgo de Black Factory:
+// la compuerta final entre la vía rápida y la revisión humana (HITL).
+//
+// Las reglas deterministas solo pueden exigir HITL; la evaluación asistida
+// del agente (Forced) solo puede subir a HITL, nunca bajarlo. Una ruta HITL
+// necesita la aprobación de una persona, ligada al estado exacto del código.
+package riskgate
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	approver "blackfactory/approver"
+	brain "blackfactory/brain"
+	builder "blackfactory/builder"
+	reviewers "blackfactory/reviewers"
+)
+
+// Rutas.
+const (
+	RouteFast = "FAST_TRACK" // integración directa permitida
+	RouteHITL = "HITL"       // PR + aprobación de una persona
+)
+
+// MaxFastDiffBytes es el tamaño máximo de diff admitido en la vía rápida.
+const MaxFastDiffBytes = 100 * 1024
+
+// reDB detecta archivos de base de datos o esquemas (G3).
+var reDB = regexp.MustCompile(`(?i)(\.(sql|sqlite3?|db|mdb|accdb|ddl)$|(^|/)(migrations?|schemas?|seeds?|db|database|prisma|alembic)(/|\.|$))`)
+
+// Result es la decisión de la compuerta (gate/gate.json).
+type Result struct {
+	Route      string   `json:"route"`
+	Reasons    []string `json:"reasons"` // motivos de HITL (vacío en vía rápida)
+	Forced     []string `json:"forced,omitempty"`
+	Tier       int      `json:"tier"`
+	DocType    string   `json:"doc_type"`
+	Doc        string   `json:"doc"`
+	Branch     string   `json:"branch"`
+	Base       string   `json:"base"`
+	Head       string   `json:"head"`
+	Dirty      string   `json:"dirty"`
+	Cycle      int      `json:"cycle"`
+	OutOfScope []string `json:"out_of_scope,omitempty"`
+	Notes      int      `json:"notes"` // notas P2/P3 del panel (informativas)
+	CheckedAt  string   `json:"checked_at"`
+}
+
+// Approval es la aprobación humana de una ruta HITL (gate/approval.json).
+type Approval struct {
+	By         string `json:"by"`
+	ApprovedAt string `json:"approved_at"`
+	Head       string `json:"head"`
+	Dirty      string `json:"dirty"`
+	Cycle      int    `json:"cycle"`
+	Reasons    string `json:"reasons_hash"` // huella de los motivos que vio la persona
+}
+
+// reasonsHash resume la ruta y los motivos: si cambian, la aprobación no vale.
+func reasonsHash(r Result) string {
+	js, _ := json.Marshal(struct {
+		Route   string
+		Reasons []string
+	}{r.Route, r.Reasons})
+	h := sha256.Sum256(js)
+	return hex.EncodeToString(h[:])
+}
+
+// unboundedCover indica si un patrón de covers_paths abarca todo el repo
+// (todos sus segmentos son comodines: «*», «**», «**/*», «*/**»…).
+func unboundedCover(c string) bool {
+	n := brain.NormalizeCoverPath(c)
+	if n == "" {
+		return false
+	}
+	for _, seg := range strings.Split(n, "/") {
+		if strings.Trim(seg, "*") != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func readJSON(path string, v any) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, v)
+}
+
+func writeJSON(path string, v any) error {
+	js, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(js, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func appendUnique(s []string, x string) []string {
+	for _, v := range s {
+		if v == x {
+			return s
+		}
+	}
+	return append(s, x)
+}
+
+// Evaluate calcula la ruta sin escribir nada. Exige que 5_Cycle_Approver haya
+// aprobado (approver.Verify) el estado actual del worktree.
+func Evaluate(taskDir string, forced []string) (Result, error) {
+	d, err := approver.Verify(taskDir)
+	if err != nil {
+		return Result{}, fmt.Errorf("5_Cycle_Approver: %w", err)
+	}
+	if d.Verdict != approver.VerdictApprove {
+		return Result{}, fmt.Errorf("5_Cycle_Approver no aprobó la tarea (veredicto %s)", d.Verdict)
+	}
+	var p reviewers.PacketInfo
+	if err := readJSON(filepath.Join(taskDir, "review", "packet.json"), &p); err != nil {
+		return Result{}, fmt.Errorf("paquete de revisión ilegible: %w", err)
+	}
+	if p.Head != d.Head || p.DirtyHash != d.Dirty {
+		return Result{}, fmt.Errorf("el paquete de revisión no corresponde a la decisión de 5_Cycle_Approver")
+	}
+	// No se fía de packet.json: lo recalcula desde git y la bóveda actual.
+	c, err := reviewers.Compute(taskDir, p.Vault, time.Time{})
+	if err != nil {
+		return Result{}, fmt.Errorf("no se pudo recalcular el paquete: %w", err)
+	}
+	if !samePacket(p, c) {
+		return Result{}, fmt.Errorf("review/packet.json no coincide con el estado real (cambió el código, la bóveda o el archivo): repite review packet, el panel y cycle decide")
+	}
+	p = c
+	var man builder.Manifest
+	if err := readJSON(filepath.Join(taskDir, "build.json"), &man); err != nil {
+		return Result{}, fmt.Errorf("build.json ilegible: %w", err)
+	}
+	r := Result{Tier: p.Tier, DocType: man.DocType, Doc: man.Doc, Branch: man.Branch,
+		Base: d.Base, Head: d.Head, Dirty: d.Dirty, Cycle: d.Cycle, Notes: len(d.Notes)}
+
+	add := func(s string) { r.Reasons = appendUnique(r.Reasons, s) }
+	if p.Tier >= 2 {
+		add("nivel de riesgo 2: " + strings.Join(p.TierReasons, "; "))
+	}
+	if len(p.RiskZones) > 0 {
+		add("zonas de riesgo de 0_Brain: " + strings.Join(p.RiskZones, ", "))
+	}
+	if len(p.G4Warnings) > 0 {
+		add("posibles datos sensibles en el diff (G4)")
+	}
+	var db []string
+	for _, f := range p.ChangedFiles {
+		if reDB.MatchString(f) {
+			db = append(db, f)
+		}
+	}
+	if len(db) > 0 {
+		add("base de datos o esquema (G3): " + strings.Join(db, ", "))
+	}
+	if man.DocType != "ftd" {
+		add(fmt.Sprintf("cambio ASDD (%s): la vía rápida es solo para FTD", man.DocType))
+	}
+	if p.DiffTruncated || p.DiffBytes > MaxFastDiffBytes {
+		add(fmt.Sprintf("diff grande (%d bytes; máximo de la vía rápida %d)", p.DiffBytes, MaxFastDiffBytes))
+	}
+	covers, err := docCovers(man.Doc)
+	if err != nil {
+		add("alcance no comprobable: " + err.Error())
+	} else {
+		unbounded := len(covers) == 0
+		for _, c := range covers {
+			if unboundedCover(c) {
+				unbounded = true
+			}
+		}
+		if unbounded {
+			add("el documento no declara un alcance acotado (covers_paths)")
+		} else {
+			for _, f := range p.ChangedFiles {
+				in := false
+				for _, c := range covers {
+					if brain.MatchCoverPath(c, f) {
+						in = true
+						break
+					}
+				}
+				if !in {
+					r.OutOfScope = append(r.OutOfScope, f)
+				}
+			}
+			if len(r.OutOfScope) > 0 {
+				add("archivos fuera del alcance del documento: " + strings.Join(r.OutOfScope, ", "))
+			}
+		}
+	}
+	for _, f := range forced {
+		if f = strings.TrimSpace(f); f != "" {
+			r.Forced = appendUnique(r.Forced, f)
+			add("evaluación asistida: " + f)
+		}
+	}
+	r.Route = RouteFast
+	if len(r.Reasons) > 0 {
+		r.Route = RouteHITL
+	}
+	return r, nil
+}
+
+func samePacket(a, b reviewers.PacketInfo) bool {
+	key := func(p reviewers.PacketInfo) string {
+		js, _ := json.Marshal([]any{p.Base, p.Head, p.DirtyHash, p.Tier, p.TierReasons, p.UI, p.Required,
+			p.ChangedFiles, p.RiskZones, p.G4Warnings, p.DiffBytes, p.DiffTruncated})
+		return string(js)
+	}
+	return key(a) == key(b)
+}
+
+func docCovers(doc string) ([]string, error) {
+	if strings.TrimSpace(doc) == "" {
+		return nil, errors.New("build.json no indica el documento")
+	}
+	raw, err := os.ReadFile(doc)
+	if err != nil {
+		return nil, fmt.Errorf("no se puede leer el documento: %w", err)
+	}
+	d, err := brain.ParseDocument(filepath.Base(doc), string(raw))
+	if err != nil {
+		return nil, err
+	}
+	return d.Meta.CoversPaths, nil
+}
+
+// Check evalúa la ruta y la registra en gate/gate.json y gate/gate.md. Los
+// motivos forzados de una comprobación anterior sobre el mismo código se
+// conservan: la evaluación asistida no se puede retirar repitiendo check.
+// Un cambio de ruta o de motivos invalida una aprobación anterior.
+func Check(taskDir string, forced []string, now time.Time) (Result, error) {
+	var prev Result
+	err := readJSON(filepath.Join(taskDir, "gate", "gate.json"), &prev)
+	switch {
+	case err == nil:
+		forced = append(append([]string{}, prev.Forced...), forced...)
+	case !errors.Is(err, os.ErrNotExist):
+		return Result{}, fmt.Errorf("gate.json ilegible: no se puede conservar la evaluación asistida previa: %w", err)
+	}
+	r, err := Evaluate(taskDir, forced)
+	if err != nil {
+		return r, err
+	}
+	r.CheckedAt = now.Format(time.RFC3339)
+	dir := filepath.Join(taskDir, "gate")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return r, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "gate.md"), []byte(render(r)), 0o644); err != nil {
+		return r, err
+	}
+	return r, writeJSON(filepath.Join(dir, "gate.json"), r)
+}
+
+func render(r Result) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Filtro de riesgo: %s\n\n", r.Route)
+	fmt.Fprintf(&b, "- Documento: `%s` (%s)\n- Rama: `%s`\n- Commit: `%s` (base `%s`)\n- Nivel de riesgo: %d · ciclo %d · notas P2/P3: %d\n\n",
+		r.Doc, r.DocType, r.Branch, r.Head, r.Base, r.Tier, r.Cycle, r.Notes)
+	if r.Route == RouteFast {
+		b.WriteString("Ninguna regla exige revisión humana. La rama puede integrarse por la vía rápida.\n")
+		return b.String()
+	}
+	b.WriteString("## Motivos de revisión humana\n\n")
+	for _, m := range r.Reasons {
+		fmt.Fprintf(&b, "- %s\n", m)
+	}
+	b.WriteString("\nAbre un PR de la rama y espera a que una persona ejecute `gate approve` en una terminal. El agente no puede aprobar.\n")
+	return b.String()
+}
+
+// Approve registra la aprobación humana de una ruta HITL vigente. La
+// comprobación de que la hace una persona (terminal y «aprobar») es del CLI.
+func Approve(taskDir, by string, now time.Time) (Approval, error) {
+	if strings.TrimSpace(by) == "" {
+		return Approval{}, errors.New("falta quién aprueba")
+	}
+	r, err := current(taskDir)
+	if err != nil {
+		return Approval{}, err
+	}
+	if r.Route != RouteHITL {
+		return Approval{}, errors.New("la ruta es vía rápida: no necesita aprobación humana")
+	}
+	a := Approval{By: strings.TrimSpace(by), ApprovedAt: now.Format(time.RFC3339), Head: r.Head, Dirty: r.Dirty, Cycle: r.Cycle, Reasons: reasonsHash(r)}
+	return a, writeJSON(filepath.Join(taskDir, "gate", "approval.json"), a)
+}
+
+// current lee gate.json y comprueba que recalcular da la misma ruta, motivos
+// y estado del código.
+func current(taskDir string) (Result, error) {
+	var saved Result
+	if err := readJSON(filepath.Join(taskDir, "gate", "gate.json"), &saved); err != nil {
+		return saved, fmt.Errorf("no hay comprobación registrada (ejecuta gate check): %w", err)
+	}
+	r, err := Evaluate(taskDir, saved.Forced)
+	if err != nil {
+		return saved, fmt.Errorf("la comprobación ya no vale: %w", err)
+	}
+	r.CheckedAt = saved.CheckedAt
+	a, _ := json.Marshal(r)
+	b, _ := json.Marshal(saved)
+	if string(a) != string(b) {
+		return saved, errors.New("gate.json no coincide con el estado actual (código, decisión o reglas): ejecuta gate check")
+	}
+	return r, nil
+}
+
+// Status indica si la tarea puede integrarse.
+type Status struct {
+	Result   Result    `json:"result"`
+	Approval *Approval `json:"approval,omitempty"`
+	Cleared  bool      `json:"cleared"` // vía rápida, o HITL con aprobación vigente
+}
+
+// GetStatus recalcula la ruta y, si es HITL, comprueba la aprobación humana.
+func GetStatus(taskDir string) (Status, error) {
+	r, err := current(taskDir)
+	if err != nil {
+		return Status{}, err
+	}
+	st := Status{Result: r, Cleared: r.Route == RouteFast}
+	if r.Route == RouteHITL {
+		var a Approval
+		if readJSON(filepath.Join(taskDir, "gate", "approval.json"), &a) == nil {
+			st.Approval = &a
+			st.Cleared = a.Head == r.Head && a.Dirty == r.Dirty && a.Cycle == r.Cycle && a.Reasons == reasonsHash(r) && a.By != ""
+		}
+	}
+	return st, nil
+}

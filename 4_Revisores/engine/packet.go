@@ -217,23 +217,46 @@ func classify(files, zones []string, g4 []string) (tier int, reasons []string, u
 // Packet genera review/packet.md y review/packet.json de una tarea construida.
 // La bóveda es obligatoria y debe tener wiki/risk_zones.md.
 func Packet(taskDir, vault string, now time.Time) (PacketInfo, error) {
+	info, diff, err := compute(taskDir, vault, now)
+	if err != nil {
+		return info, err
+	}
+	dir := filepath.Join(taskDir, "review")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return info, err
+	}
+	js, _ := json.MarshalIndent(info, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, "packet.json"), append(js, '\n'), 0o644); err != nil {
+		return info, err
+	}
+	return info, os.WriteFile(filepath.Join(dir, "packet.md"), []byte(packetMD(info, taskDir, diff)), 0o644)
+}
+
+// Compute calcula el paquete desde git y la bóveda sin escribir nada. Sirve
+// para comprobar que review/packet.json corresponde al estado real.
+func Compute(taskDir, vault string, now time.Time) (PacketInfo, error) {
+	info, _, err := compute(taskDir, vault, now)
+	return info, err
+}
+
+func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 	if strings.TrimSpace(vault) == "" {
-		return PacketInfo{}, errors.New("--vault es obligatorio: el nivel de riesgo depende de las zonas de riesgo de 0_Brain")
+		return PacketInfo{}, "", errors.New("--vault es obligatorio: el nivel de riesgo depende de las zonas de riesgo de 0_Brain")
 	}
 	if _, err := os.Stat(filepath.Join(vault, "wiki", "risk_zones.md")); err != nil {
-		return PacketInfo{}, fmt.Errorf("%s no es una bóveda de 0_Brain con wiki/risk_zones.md", vault)
+		return PacketInfo{}, "", fmt.Errorf("%s no es una bóveda de 0_Brain con wiki/risk_zones.md", vault)
 	}
 	man, err := readManifest(taskDir)
 	if err != nil {
-		return PacketInfo{}, err
+		return PacketInfo{}, "", err
 	}
 	s, err := snapshot(man)
 	if err != nil {
-		return PacketInfo{}, err
+		return PacketInfo{}, "", err
 	}
 	rz, err := intake.LoadRiskZones(vault)
 	if err != nil {
-		return PacketInfo{}, err
+		return PacketInfo{}, "", err
 	}
 	zones := intake.MatchRiskZones(rz, s.files)
 	var g4 []string
@@ -248,15 +271,7 @@ func Packet(taskDir, vault string, now time.Time) (PacketInfo, error) {
 		Tier: tier, TierReasons: reasons, UI: ui, Required: required, ChangedFiles: s.files, RiskZones: zones, G4Warnings: g4,
 		DiffBytes: len(s.diff), DiffTruncated: len(s.diff) > MaxDiffBytes, CreatedAt: now.Format(time.RFC3339),
 	}
-	dir := filepath.Join(taskDir, "review")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return info, err
-	}
-	js, _ := json.MarshalIndent(info, "", "  ")
-	if err := os.WriteFile(filepath.Join(dir, "packet.json"), append(js, '\n'), 0o644); err != nil {
-		return info, err
-	}
-	return info, os.WriteFile(filepath.Join(dir, "packet.md"), []byte(packetMD(info, taskDir, s.diff)), 0o644)
+	return info, s.diff, nil
 }
 
 func packetMD(p PacketInfo, taskDir, diff string) string {
