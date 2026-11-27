@@ -346,3 +346,29 @@ func TestParseDecisionVariants(t *testing.T) {
 		}
 	}
 }
+
+func TestAffectedPathsWithCommasRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	paths := []string{"datos/ventas,2025.csv", "src/export/"}
+	wi := fill(t, mustNew(t, dir, "coma", "petición"), map[string]string{"authorizes_change": "yes", "scope_size": "bounded",
+		"decisions_interdependent": "false", "affected_paths": InlineList(paths)})
+	if strings.Join(wi.AffectedPaths, "|") != "datos/ventas,2025.csv|src/export/" {
+		t.Fatalf("una ruta con coma no debe dividirse: %q", wi.AffectedPaths)
+	}
+	zones := MatchRiskZones([]RiskZone{{ID: "RZ-1", Paths: []string{"datos/ventas,2025.csv"}}}, wi.AffectedPaths)
+	if strings.Join(zones, ",") != "RZ-1" {
+		t.Fatalf("la ruta debe coincidir con su zona: %v", zones)
+	}
+}
+
+func TestConditionalWordIsNotADependency(t *testing.T) {
+	dir := t.TempDir()
+	wi := fill(t, mustNew(t, dir, "condicional", "petición"), map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "false"},
+		"Formato condicional de las celdas negativas")
+	if issues := ValidateInput(wi); len(issues) > 0 {
+		t.Fatalf("«condicional» no es un marcador de dependencia: %v", issues)
+	}
+	if Classify(wi).Lane != LaneFTD {
+		t.Fatal("una decisión independiente sigue en FTD")
+	}
+}

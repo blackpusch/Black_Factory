@@ -28,6 +28,9 @@ type Frontmatter struct {
 	VerifiedHead string            `json:"verified_head"`
 	UpdatedAt    string            `json:"updated_at"`
 	Extra        map[string]string `json:"extra,omitempty"`
+	// ExtraLists conserva los elementos de las listas no estándar tal cual
+	// (Extra los une con «,», lo que rompe elementos que contienen comas).
+	ExtraLists map[string][]string `json:"extra_lists,omitempty"`
 }
 
 // Link representa un enlace Markdown relativo extraido fuera de bloques fenced y codigo inline.
@@ -388,6 +391,10 @@ func setFrontmatterList(fm *Frontmatter, key string, items []string) {
 			fm.Extra = make(map[string]string)
 		}
 		fm.Extra[key] = strings.Join(items, ",")
+		if fm.ExtraLists == nil {
+			fm.ExtraLists = make(map[string][]string)
+		}
+		fm.ExtraLists[key] = append([]string{}, items...)
 	}
 }
 
@@ -406,6 +413,10 @@ func appendFrontmatterListItem(fm *Frontmatter, key, val string) {
 		} else {
 			fm.Extra[key] = val
 		}
+		if fm.ExtraLists == nil {
+			fm.ExtraLists = make(map[string][]string)
+		}
+		fm.ExtraLists[key] = append(fm.ExtraLists[key], val)
 	}
 }
 

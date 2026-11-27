@@ -516,3 +516,46 @@ func TestPromoteFTDToSpecKeepsWork(t *testing.T) {
 		t.Fatalf("la bóveda debe seguir válida: %+v", rep.Issues)
 	}
 }
+
+func TestPromoteResumesAfterInterruptionAndKeepsAllEvidence(t *testing.T) {
+	vault := newVault(t)
+	wi := triagedWI(t, "Margen por rol", "Añade el margen al export",
+		map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "false", "affected_paths": "[src/export/]"})
+	ftd, err := New(NewOptions{WorkItemPath: wi, Vault: vault, Project: "pedidos", Author: "Ana", Branch: "bf/margen-por-rol", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaceSection(t, ftd, "## Intent", "Exponer el margen.")
+	replaceSection(t, ftd, "## Scope", "Dentro: margen.")
+	replaceSection(t, ftd, "## Checklist", "- [x] Añadir margen — test del CSV")
+	replaceSection(t, ftd, "## Evidence", "Se ejecutó la suite completa del export.\n\n1. go test ./export → 0\n2. revisión manual del CSV")
+	replaceSection(t, ftd, "## Next", "Seguir.")
+	before, _ := os.ReadFile(ftd)
+	o := PromoteOptions{FTDPath: ftd, WorkItemPath: wi, Decision: "Quién ve el margen — condiciona: el filtro por rol", Contradicts: "solo finanzas ve márgenes", Now: now}
+	res, err := Promote(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, _ := os.ReadFile(res.Spec)
+	for _, w := range []string{"Se ejecutó la suite completa del export.", "1. go test ./export → 0", "2. revisión manual del CSV"} {
+		if !strings.Contains(string(spec), w) {
+			t.Fatalf("falta evidencia %q:\n%s", w, spec)
+		}
+	}
+	// Interrupción simulada antes de marcar el FTD: el reintento reanuda.
+	os.WriteFile(ftd, before, 0o644)
+	res2, err := Promote(o)
+	if err != nil || res2.Spec != res.Spec {
+		t.Fatalf("el reintento debe reanudar con la misma spec: %+v %v", res2, err)
+	}
+	w, _ := intake.Load(wi)
+	if len(w.OpenDecisions) != 1 {
+		t.Fatalf("la decisión no se duplica al reanudar: %v", w.OpenDecisions)
+	}
+	if specs, _ := filepath.Glob(filepath.Join(vault, "projects", "pedidos", "specs", "*.md")); len(specs) != 1 {
+		t.Fatalf("una sola spec: %v", specs)
+	}
+	if r := mustGate(t, ftd, false); r.OK {
+		t.Fatal("el FTD debe quedar promovido")
+	}
+}

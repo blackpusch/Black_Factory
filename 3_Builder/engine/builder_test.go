@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -493,5 +494,15 @@ func TestTaskFromKeepsPriorWorkAndReviewBase(t *testing.T) {
 	runGit(t, repo, "checkout", "-q", "bf/previo")
 	if _, err := Task(TaskOptions{DocPath: doc, Repo: repo, TasksRoot: t.TempDir(), WorktreeRoot: t.TempDir(), Branch: "bf/x2", From: "bf/previo", Now: now}); err == nil || !strings.Contains(err.Error(), "rama principal") {
 		t.Fatalf("HEAD = --from: %v", err)
+	}
+}
+
+func TestIDWidthKeepsOrder(t *testing.T) {
+	if idWidth(9) != 2 || idWidth(99) != 2 || idWidth(100) != 3 {
+		t.Fatal("ancho de ID")
+	}
+	a, b := fmt.Sprintf("%0*d_x", idWidth(100), 10), fmt.Sprintf("%0*d_integracion", idWidth(100), 100)
+	if !(a < b) {
+		t.Fatalf("%s debe ordenarse antes que %s", a, b)
 	}
 }

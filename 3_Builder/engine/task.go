@@ -154,9 +154,9 @@ func Task(o TaskOptions) (TaskResult, error) {
 	cleanupTmp := func() { os.RemoveAll(tmp) }
 	docAbs, _ := filepath.Abs(o.DocPath)
 	for i := range chunks {
-		chunks[i].ID = fmt.Sprintf("%02d_%s", i+1, chunkSlug(chunks[i].TaskText))
+		chunks[i].ID = fmt.Sprintf("%0*d_%s", idWidth(len(chunks)+1), i+1, chunkSlug(chunks[i].TaskText))
 	}
-	chunks = append(chunks, ManifestChunk{ID: fmt.Sprintf("%02d_integracion", len(chunks)+1), Ordinal: -1})
+	chunks = append(chunks, ManifestChunk{ID: fmt.Sprintf("%0*d_integracion", idWidth(len(chunks)+1), len(chunks)+1), Ordinal: -1})
 	man := Manifest{Doc: docAbs, DocType: r.Type, Repo: top, Worktree: wt, Branch: branch, CreatedAt: o.Now.Format(time.RFC3339), Chunks: chunks}
 	if err := writeTask(tmp, man, slug, doc.Meta.Title, doc.Meta.ID, doc.Meta.CoversPaths); err != nil {
 		cleanupTmp()
@@ -369,6 +369,17 @@ func Ready(taskDir string) []string {
 		issues = append(issues, "gengis no puede parsear la tarea: "+err.Error())
 	} else {
 		issues = append(issues, validateChunks(chunks)...)
+		// Lo que de verdad ejecutará gengis, sea cual sea el formato de la línea.
+		seen := strings.Join(issues, "\n")
+		for _, c := range chunks {
+			for _, v := range append(append([]string{}, c.VerifyCommands...), c.FailureProof) {
+				for _, m := range rePlaceholder.FindAllString(v, -1) {
+					if msg := fmt.Sprintf("%s: marcador sin completar %s", c.ID, m); !strings.Contains(seen, "marcador sin completar "+m) {
+						issues = append(issues, msg)
+					}
+				}
+			}
+		}
 	}
 	return issues
 }
@@ -403,4 +414,15 @@ func validateChunks(chunks []ring.Chunk) []string {
 		seen[c.ID] = true
 	}
 	return out
+}
+
+// idWidth es el ancho de los números de chunk: al menos 2 dígitos y los
+// necesarios para n, de modo que el orden alfabético de los archivos coincide
+// con el de la tarea (100_integracion no queda antes de 10_…).
+func idWidth(n int) int {
+	w := len(fmt.Sprint(n))
+	if w < 2 {
+		w = 2
+	}
+	return w
 }

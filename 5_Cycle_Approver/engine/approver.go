@@ -333,6 +333,11 @@ func evaluate(taskDir string, maxCycles int) (Decision, Ledger, error) {
 // cycle/cycle-NN.md (con el feedback para 3_Builder si hay que corregir) y
 // cycle/history.json. Repetirlo sobre el mismo código no consume otro ciclo.
 func Decide(taskDir string, maxCycles int, now time.Time) (Decision, error) {
+	unlock, err := lockTask(taskDir)
+	if err != nil {
+		return Decision{}, err
+	}
+	defer unlock()
 	d, led, err := evaluate(taskDir, maxCycles)
 	if err != nil {
 		return d, err
@@ -383,11 +388,30 @@ func writeJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(js, '\n'), 0o644); err != nil {
+	// Temporal único en el mismo directorio: dos escritores no comparten archivo.
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	if _, err := f.Write(append(js, '\n')); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func renderItems(b *strings.Builder, items []Item, checkbox bool) {
@@ -514,4 +538,38 @@ func clearIDs(items []Item) {
 	for i := range items {
 		items[i].ID, items[i].Summary = "", ""
 	}
+}
+
+// ErrBusy indica que otro proceso está escribiendo el ciclo de la misma tarea.
+var ErrBusy = errors.New("otra decisión o resultado se está registrando en esta tarea: reintenta en unos segundos")
+
+// lockStale es la antigüedad a partir de la cual un bloqueo se considera
+// abandonado (proceso interrumpido).
+const lockStale = 10 * time.Minute
+
+// lockTask serializa las escrituras de cycle/ de una tarea (decisión,
+// historial y registro de hallazgos) entre procesos.
+func lockTask(taskDir string) (func(), error) {
+	dir := filepath.Join(taskDir, "cycle")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	lock := filepath.Join(dir, ".lock")
+	for attempt := 0; attempt < 2; attempt++ {
+		f, err := os.OpenFile(lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			fmt.Fprintf(f, "%d\n", os.Getpid())
+			f.Close()
+			return func() { os.Remove(lock) }, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		if info, serr := os.Stat(lock); serr == nil && time.Since(info.ModTime()) > lockStale {
+			os.Remove(lock)
+			continue
+		}
+		return nil, ErrBusy
+	}
+	return nil, ErrBusy
 }

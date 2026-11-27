@@ -12,8 +12,9 @@ Los formatos siguen `ericrisco/rsc-harness`
 [`skills/asdd`](https://github.com/ericrisco/rsc-harness/blob/main/skills/asdd/SKILL.md)),
 con los encabezados en inglés.
 
-**Estado:** v1 operativa (generación, gate determinista y aprobación humana).
-Las fases de plan y tareas de ASDD llegarán con `3_Builder`.
+**Estado:** v1 operativa (generación, gate determinista, aprobación humana y
+promoción de FTD a ASDD). El plan y las tareas de ASDD los genera
+[`3_Builder`](../3_Builder/README.md) (`build plan` y `build task`).
 
 ## Estructura
 

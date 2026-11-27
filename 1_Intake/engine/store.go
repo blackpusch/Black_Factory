@@ -194,7 +194,16 @@ func WriteAtomic(path, content string) error {
 func Quote(s string) string { return `"` + escapeQuoted(s) + `"` }
 
 // InlineList formatea una lista YAML inline.
-func InlineList(items []string) string { return "[" + strings.Join(items, ", ") + "]" }
+func InlineList(items []string) string {
+	out := make([]string, len(items))
+	for i, it := range items {
+		if strings.ContainsAny(it, ",[]{}\"'#:&*!|>%@`") || strings.TrimSpace(it) != it {
+			it = Quote(it)
+		}
+		out[i] = it
+	}
+	return "[" + strings.Join(out, ", ") + "]"
+}
 
 func escapeQuoted(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)

@@ -53,7 +53,10 @@ var reDecision = regexp.MustCompile(`(?i)^(.+?)\s*(?:—|–|--)\s*condiciona\s*
 
 // MentionsDependency indica si una decisión intenta declarar una dependencia
 // («condiciona»), bien o mal formada.
-func MentionsDependency(s string) bool { return strings.Contains(strings.ToLower(s), "condiciona") }
+// Busca la palabra completa: «formato condicional» no es una dependencia.
+func MentionsDependency(s string) bool { return reDependencyWord.MatchString(s) }
+
+var reDependencyWord = regexp.MustCompile(`(?i)\bcondiciona\b`)
 
 // ParseDecision separa una decisión abierta con dependencia explícita:
 // «<decisión> — condiciona: <implementación o criterio de aceptación>».

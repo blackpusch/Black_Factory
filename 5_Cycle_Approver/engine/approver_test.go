@@ -2,6 +2,7 @@ package approver
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -392,5 +393,24 @@ func TestEscalationIsTerminalWithinTheSameCycle(t *testing.T) {
 	}
 	if _, err := Verify(task); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTaskLockSerializesWriters(t *testing.T) {
+	task, _, vault := fixture(t, map[string]string{"src/a.go": "package a\n"})
+	panel(t, task, vault, map[string]string{"quality": "[✅ LGTM]"})
+	unlock, err := lockTask(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decide(task, 0, now); !errors.Is(err, ErrBusy) {
+		t.Fatalf("con otro escritor activo debe devolver ErrBusy: %v", err)
+	}
+	unlock()
+	if _, err := Decide(task, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if tmps, _ := filepath.Glob(filepath.Join(task, "cycle", "*.tmp")); len(tmps) != 0 {
+		t.Fatalf("no deben quedar temporales: %v", tmps)
 	}
 }

@@ -86,16 +86,76 @@ func Promote(o PromoteOptions) (PromoteResult, error) {
 	vault := filepath.Dir(filepath.Dir(filepath.Dir(ftdDir)))
 	slug := strings.TrimSuffix(filepath.Base(abs), ".md")
 	specSlug := Slugify(wi.Title)
-	if _, err := os.Stat(filepath.Join(vault, "projects", project, "specs", specSlug+".md")); err == nil {
-		return res, fmt.Errorf("ya existe la spec %s", filepath.Join("projects", project, "specs", specSlug+".md"))
+	specPath := filepath.Join(vault, "projects", project, "specs", specSlug+".md")
+	// Reanudación: una promoción interrumpida deja la spec de este mismo FTD.
+	resumeSpec := false
+	if raw, err := os.ReadFile(specPath); err == nil {
+		d, perr := brain.ParseDocument(filepath.Base(specPath), string(raw))
+		from := ""
+		if perr == nil {
+			from = strings.Trim(d.Meta.Extra["promoted_from"], `"`)
+		}
+		if from != filepath.ToSlash(filepath.Join("..", "ftd", filepath.Base(abs))) {
+			return res, fmt.Errorf("ya existe la spec %s y no procede de este FTD", filepath.Join("projects", project, "specs", specSlug+".md"))
+		}
+		resumeSpec = true
+	}
+	// Reanudación: el WorkItem ya tiene la decisión y está en ASDD.
+	resumeWI := false
+	if wi.Lane == intake.LaneASDD {
+		for _, d := range wi.OpenDecisions {
+			if w, _, ok := intake.ParseDecision(d); ok && w == what {
+				resumeWI = true
+			}
+		}
 	}
 
 	// 1) El mismo WorkItem, con la decisión, vuelto a triar.
+	restoreWI := func() {}
+	if !resumeWI {
+		var err error
+		if restoreWI, err = promoteWorkItem(o, wi, what, dep, project, slug); err != nil {
+			return res, err
+		}
+	}
+	prior := strings.TrimSpace(ftd.Meta.Extra["branch"])
+	spec := specPath
+	tasks := ListTasks(string(ftdRaw), "## Checklist")
+	for _, t := range tasks {
+		if t.Done {
+			res.DoneTasks++
+		}
+	}
+	if !resumeSpec {
+		var err error
+		if spec, err = createPromotedSpec(o, ftd, ftdRaw, vault, project, abs, prior, tasks); err != nil {
+			restoreWI()
+			return res, err
+		}
+	}
+
+	// 3) El FTD queda promovido.
+	f, err := intake.SetFrontmatter(string(ftdRaw), []string{"status", "promoted_to"}, map[string]string{
+		"status": StatusPromoted, "promoted_to": intake.Quote(filepath.ToSlash(filepath.Join("..", "specs", filepath.Base(spec))))})
+	if err == nil {
+		err = intake.WriteAtomic(o.FTDPath, f)
+	}
+	if err != nil {
+		// La spec y el WorkItem se conservan: un reintento reanuda desde aquí.
+		return res, err
+	}
+	res.Spec, res.FTD, res.WorkItem, res.PriorBranch = spec, o.FTDPath, o.WorkItemPath, prior
+	return res, nil
+}
+
+// promoteWorkItem añade la decisión y la nota al WorkItem y lo vuelve a triar.
+// Devuelve cómo restaurarlo si un paso posterior falla.
+func promoteWorkItem(o PromoteOptions, wi intake.WorkItem, what, dep, project, slug string) (func(), error) {
 	decLine := "- " + what + " — condiciona: " + dep
 	wiRaw := wi.Raw
 	i := strings.LastIndex(wiRaw, "\n"+intake.SectionDecision+"\n")
 	if i < 0 {
-		return res, fmt.Errorf("el WorkItem no tiene la sección «%s»", intake.SectionDecision)
+		return nil, fmt.Errorf("el WorkItem no tiene la sección «%s»", intake.SectionDecision)
 	}
 	after := i + len(intake.SectionDecision) + 2
 	next := strings.Index(wiRaw[after:], "\n## ")
@@ -110,48 +170,56 @@ func Promote(o PromoteOptions) (PromoteResult, error) {
 	wiRaw = appendToSection(wiRaw, "## Notas de triaje", note)
 	w2, err := intake.Parse(o.WorkItemPath, wiRaw)
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 	if issues := intake.ValidateInput(w2); len(issues) > 0 {
-		return res, fmt.Errorf("%w: %s", intake.ErrInvalid, issues[0])
+		return nil, fmt.Errorf("%w: %s", intake.ErrInvalid, issues[0])
 	}
 	dec := intake.Classify(w2)
 	if dec.Lane != intake.LaneASDD {
-		return res, fmt.Errorf("tras añadir la decisión el triaje da %s, no ASDD", dec.Lane)
+		return nil, fmt.Errorf("tras añadir la decisión el triaje da %s, no ASDD", dec.Lane)
 	}
 	wiRaw, err = intake.SetFrontmatter(wiRaw, []string{"lane", "lane_reason", "triaged_at"}, map[string]string{
 		"lane": dec.Lane, "lane_reason": intake.Quote(dec.Reason), "triaged_at": intake.Quote(o.Now.Format(time.RFC3339))})
 	if err != nil {
-		return res, err
+		return nil, err
 	}
 	origWI := wi.Raw
 	if err := intake.WriteAtomic(o.WorkItemPath, wiRaw); err != nil {
-		return res, err
+		return nil, err
 	}
-	restoreWI := func() { intake.WriteAtomic(o.WorkItemPath, origWI) }
+	return func() { intake.WriteAtomic(o.WorkItemPath, origWI) }, nil
+}
 
-	// 2) La spec, con el trabajo del FTD como base.
+// createPromotedSpec crea la spec con el WorkItem ya promovido y le añade,
+// citado, el material del FTD.
+func createPromotedSpec(o PromoteOptions, ftd brain.Document, ftdRaw []byte, vault, project, abs, prior string, tasks []Task) (string, error) {
 	spec, err := New(NewOptions{WorkItemPath: o.WorkItemPath, Vault: vault, Project: project,
 		Author: ftd.Meta.Extra["author"], Branch: ftd.Meta.Extra["branch"], Now: o.Now})
 	if err != nil {
-		restoreWI()
-		return res, err
+		return "", err
 	}
-	tasks := ListTasks(string(ftdRaw), "## Checklist")
 	var done []string
 	for _, t := range tasks {
 		if t.Done {
 			done = append(done, "- "+noLinks(t.Text)+" — "+noLinks(t.Check))
-			res.DoneTasks++
 		}
 	}
+	// Toda la sección de evidencia (párrafos, listas numeradas, viñetas de
+	// varias líneas), sin los comentarios de la plantilla.
 	var evidence []string
 	for _, l := range sectionLines(string(ftdRaw), "## Evidence") {
-		if strings.HasPrefix(strings.TrimSpace(l), "- ") {
-			evidence = append(evidence, "  "+noLinks(strings.TrimSpace(l)))
+		if t := strings.TrimSpace(l); strings.HasPrefix(t, "<!--") && strings.HasSuffix(t, "-->") {
+			continue
 		}
+		evidence = append(evidence, noLinks(strings.TrimRight(l, " \t")))
 	}
-	prior := strings.TrimSpace(ftd.Meta.Extra["branch"])
+	for len(evidence) > 0 && strings.TrimSpace(evidence[0]) == "" {
+		evidence = evidence[1:]
+	}
+	for len(evidence) > 0 && strings.TrimSpace(evidence[len(evidence)-1]) == "" {
+		evidence = evidence[:len(evidence)-1]
+	}
 	// El material del FTD va citado (fenced): es contexto, no cuenta como
 	// contenido propio de la spec; el autor sigue teniendo que escribirla.
 	respect := quoted("Decisión previa que el FTD contradecía (motivo de la promoción): " + noLinks(o.Contradicts))
@@ -183,23 +251,9 @@ func Promote(o PromoteOptions) (PromoteResult, error) {
 	}
 	if err != nil {
 		os.Remove(spec)
-		restoreWI()
-		return res, err
+		return "", err
 	}
-
-	// 3) El FTD queda promovido.
-	f, err := intake.SetFrontmatter(string(ftdRaw), []string{"status", "promoted_to"}, map[string]string{
-		"status": StatusPromoted, "promoted_to": intake.Quote(filepath.ToSlash(filepath.Join("..", "specs", filepath.Base(spec))))})
-	if err == nil {
-		err = intake.WriteAtomic(o.FTDPath, f)
-	}
-	if err != nil {
-		os.Remove(spec)
-		restoreWI()
-		return res, err
-	}
-	res.Spec, res.FTD, res.WorkItem, res.PriorBranch = spec, o.FTDPath, o.WorkItemPath, prior
-	return res, nil
+	return spec, nil
 }
 
 // sectionLines devuelve las líneas de una sección «## …» (hasta la

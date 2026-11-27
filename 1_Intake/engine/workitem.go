@@ -108,7 +108,7 @@ func Parse(path, content string) (WorkItem, error) {
 		ScopeSize:               strings.ToLower(get("scope_size")),
 		DecisionsInterdependent: strings.ToLower(get("decisions_interdependent")),
 		ClarificationQuestion:   get("clarification_question"),
-		AffectedPaths:           splitList(get("affected_paths")),
+		AffectedPaths:           listField(doc.Meta, "affected_paths"),
 		OpenDecisions:           sectionBullets(doc.Body, SectionDecision),
 		Request:                 sectionText(doc.Body, SectionRequest),
 		Lane:                    get("lane"),
@@ -219,6 +219,21 @@ func ValidateInput(wi WorkItem) []Issue {
 
 func isLane(l string) bool {
 	return l == LaneFTD || l == LaneASDD || l == LaneConsulta || l == LaneAclarar
+}
+
+// listField devuelve una lista del frontmatter con sus elementos intactos
+// (una ruta puede contener comas); si el valor no era una lista, lo separa.
+func listField(fm brain.Frontmatter, key string) []string {
+	if items, ok := fm.ExtraLists[key]; ok {
+		var out []string
+		for _, it := range items {
+			if it = strings.TrimSpace(it); it != "" {
+				out = append(out, it)
+			}
+		}
+		return out
+	}
+	return splitList(strings.TrimSpace(fm.Extra[key]))
 }
 
 // splitList separa la representación «a,b,c» que usa el parser OKF para listas.

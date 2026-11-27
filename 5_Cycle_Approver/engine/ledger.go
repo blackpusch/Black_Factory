@@ -266,6 +266,11 @@ func RecordOutcome(taskDir, id, outcome, evidence string, now time.Time) (Ledger
 	if g4 := brain.ScanG4("evidencia", evidence); len(g4) > 0 {
 		return LedgerItem{}, fmt.Errorf("la evidencia contiene datos sensibles (G4): %s", g4[0].Message)
 	}
+	unlock, err := lockTask(taskDir)
+	if err != nil {
+		return LedgerItem{}, err
+	}
+	defer unlock()
 	h, err := readHistory(taskDir)
 	if err != nil {
 		return LedgerItem{}, err
