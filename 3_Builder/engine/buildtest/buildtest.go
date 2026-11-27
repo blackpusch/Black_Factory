@@ -132,6 +132,8 @@ func New(t *testing.T, o Options) *Build {
 	for _, f := range files {
 		raw, _ := os.ReadFile(f)
 		s := strings.Replace(string(raw), "`<COMANDO_VERIFICACION>`", "`"+verify+"`", 1)
+		// Sin la entrega los archivos no existen: la verificación falla (rojo).
+		s = strings.Replace(s, "`<COMANDO_ROJO>`", "`"+verify+"`", 1)
 		s = strings.Replace(s, "<PRUEBA_DE_FALLO>", "sin los archivos, git ls-files sale con código distinto de 0", 1)
 		os.WriteFile(f, []byte(s), 0o644)
 	}
@@ -188,4 +190,20 @@ func Built(t *testing.T, o Options) *Build {
 	b := New(t, o)
 	b.Finish(t)
 	return b
+}
+
+// CloseActive aplica edit en el worktree y cierra el chunk activo del anillo
+// (check + GO_NEXT), sea cual sea: sirve para chunks añadidos después (REWORK).
+func (b *Build) CloseActive(t *testing.T, edit func(worktree string)) {
+	t.Helper()
+	if edit != nil {
+		edit(b.Worktree)
+	}
+	ctx := context.Background()
+	if err := ring.CheckChunk(ctx, b.cfg("")); err != nil {
+		t.Fatalf("gengis check: %v", err)
+	}
+	if err := ring.DecideChunk(ctx, b.cfg("GO_NEXT\nverificado\n"), ring.DecideOptions{}); err != nil {
+		t.Fatalf("gengis decide: %v", err)
+	}
 }

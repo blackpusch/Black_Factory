@@ -374,6 +374,8 @@ func parseChunkFile(chunkPath, targetRepo string) (Chunk, error) {
 	var acceptance []string
 	var verifyRaw []string
 	var failureParts []string
+	var redRaw []string
+	redSkip := ""
 	var scope Scope
 
 	field := ""
@@ -413,6 +415,12 @@ func parseChunkFile(chunkPath, targetRepo string) (Chunk, error) {
 			verifyRaw = append(verifyRaw, splitVerifyCommands(val)...)
 		case "failure":
 			failureParts = append(failureParts, val)
+		case "red":
+			if strings.HasPrefix(strings.ToLower(strings.Trim(val, "`* ")), "ninguna") {
+				redSkip = strings.Trim(val, "` ")
+			} else {
+				redRaw = append(redRaw, splitVerifyCommands(val)...)
+			}
 		case "forbidden":
 			scope.Forbidden = append(scope.Forbidden, cleanPathTokensOnly(val, targetRepo)...)
 		case "can_modify":
@@ -502,6 +510,8 @@ func parseChunkFile(chunkPath, targetRepo string) (Chunk, error) {
 		Acceptance:     nonEmptyStrings(acceptance),
 		VerifyCommands: nonEmptyStrings(verifyRaw),
 		FailureProof:   strings.TrimSpace(strings.Join(failureParts, "; ")),
+		RedChecks:      nonEmptyStrings(redRaw),
+		RedSkip:        redSkip,
 		Scope:          scope,
 		Status:         StatusPending,
 	}, nil
@@ -518,6 +528,8 @@ func classifyChunkField(label string, fromHeading bool) string {
 		return "verify"
 	case nk == "prueba de que puede fallar" || nk == "prueba que puede fallar" || nk == "prueba de fallo" || nk == "condicion de fallo":
 		return "failure"
+	case nk == "comprobacion roja" || nk == "comprobaciones rojas" || nk == "red check":
+		return "red"
 	case nk == "fuera de alcance" || nk == "no tocar" || nk == "prohibido":
 		return "forbidden"
 	case nk == "puede modificar":

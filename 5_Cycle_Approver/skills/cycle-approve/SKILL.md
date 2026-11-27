@@ -26,8 +26,9 @@ Códigos de salida: `0` APPROVE, `3` REWORK, `4` ESCALATE, `5` INCOMPLETE,
 2. Según el veredicto:
    - **APPROVE:** entrega la tarea a `6_Filtro_de_Riesgo`.
    - **REWORK:** entrega `<dir-tarea>/cycle/cycle-NN.md` a `3_Builder`. El
-     constructor corrige en el mismo worktree, hace commit, ejecuta
-     `build reverify` y se vuelve a `review packet`, al panel completo y a
+     constructor ejecuta `build rework` (chunk de corrección dentro del
+     anillo de gengis), corrige, cierra el chunk con `gengis check` y
+     `gengis decide`, ejecuta `build evidence` y se vuelve a `review packet`, al panel completo y a
      `cycle decide`.
      Tras corregir, registra el resultado de cada hallazgo bloqueante con
      `cycle outcome <dir-tarea> <F-NNN> --status fixed --evidence "<commit y

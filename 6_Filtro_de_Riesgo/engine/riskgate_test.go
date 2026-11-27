@@ -273,3 +273,35 @@ func TestApproveBindsToShownState(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestWidenedCoversForcesHITL(t *testing.T) {
+	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
+	if r, err := Check(task, nil, now); err != nil || r.Route != RouteFast {
+		t.Fatalf("%+v %v", r, err)
+	}
+	var man builder.Manifest
+	raw, _ := os.ReadFile(filepath.Join(task, "build.json"))
+	json.Unmarshal(raw, &man)
+	if strings.Join(man.CoversPaths, ",") != "src/" {
+		t.Fatalf("build.json debe guardar el alcance inicial: %v", man.CoversPaths)
+	}
+	doc, _ := os.ReadFile(man.Doc)
+	os.WriteFile(man.Doc, []byte(strings.Replace(string(doc), "covers_paths: [src/]", "covers_paths: [src/, \"**\"]", 1)), 0o644)
+	r, err := Evaluate(task, nil)
+	if err != nil || r.Route != RouteHITL || !strings.Contains(strings.Join(r.Reasons, "|"), "covers_paths ampliado") {
+		t.Fatalf("ampliar el alcance del FTD debe forzar HITL: %+v %v", r, err)
+	}
+}
+
+func TestNarrowedCoversCountsCurrentScope(t *testing.T) {
+	task, _ := pipeline(t, opts{files: map[string]string{"src/secrets/k.go": "package k\n", "src/a.go": "package a\n"}, covers: []string{"src/"}})
+	var man builder.Manifest
+	raw, _ := os.ReadFile(filepath.Join(task, "build.json"))
+	json.Unmarshal(raw, &man)
+	doc, _ := os.ReadFile(man.Doc)
+	os.WriteFile(man.Doc, []byte(strings.Replace(string(doc), "covers_paths: [src/]", "covers_paths: [src/a.go]", 1)), 0o644)
+	r, err := Evaluate(task, nil)
+	if err != nil || r.Route != RouteHITL || !strings.Contains(strings.Join(r.Reasons, "|"), "covers_paths reducido") {
+		t.Fatalf("reducir el alcance debe contar: %+v %v", r, err)
+	}
+}

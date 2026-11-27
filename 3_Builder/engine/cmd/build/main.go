@@ -45,6 +45,8 @@ func run(args []string, out, errOut io.Writer, now func() time.Time) int {
 		return cmdEvidence(args[1:], out, errOut)
 	case "reverify":
 		return cmdReverify(args[1:], out, errOut, now)
+	case "rework":
+		return cmdRework(args[1:], out, errOut, now)
 	case "-h", "--help", "help":
 		usage(out)
 		return exitOK
@@ -63,6 +65,7 @@ Subcomandos:
   ready     Comprueba que la tarea no tiene marcadores y que gengis la parsea y valida
   evidence  Lleva al documento la evidencia literal de gengis (.ring/state.json)
   reverify  Repite en el worktree los comandos de verificación sobre el HEAD actual (tras correcciones fuera de gengis)
+  rework    Abre un chunk de corrección dentro del anillo de gengis tras un REWORK de 5_Cycle_Approver
 
 Códigos de salida: 0 ok, 1 error o no listo, 2 uso incorrecto.
 `)
@@ -235,5 +238,22 @@ func cmdReverify(args []string, out, errOut io.Writer, now func() time.Time) int
 		return exitError
 	}
 	fmt.Fprintf(out, "reverificado %s: todas las comprobaciones en 0\n", rv.Head)
+	return exitOK
+}
+
+func cmdRework(args []string, out, errOut io.Writer, now func() time.Time) int {
+	flags, pos := splitArgs(args, nil)
+	fs := flag.NewFlagSet("rework", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	if err := fs.Parse(flags); err != nil || len(pos) != 1 {
+		fmt.Fprintln(errOut, "uso: build rework <dir-tarea>")
+		return exitUsage
+	}
+	id, err := builder.Rework(pos[0], now())
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	fmt.Fprintf(out, "chunk de corrección %s abierto en el anillo: el Chef corrige y siguen gengis check / gengis decide, build evidence y review packet\n", id)
 	return exitOK
 }

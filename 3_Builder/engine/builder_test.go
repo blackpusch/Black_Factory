@@ -118,6 +118,7 @@ func fillChunks(t *testing.T, taskDir string, cmds map[string]string) {
 		id := strings.TrimSuffix(filepath.Base(f), ".md")
 		raw, _ := os.ReadFile(f)
 		s := strings.Replace(string(raw), "`<COMANDO_VERIFICACION>`", "`"+cmds[id]+"`", 1)
+		s = strings.Replace(s, "`<COMANDO_ROJO>`", "ninguna — los tests de este paquete validan el motor, no la entrega", 1)
 		s = strings.Replace(s, "<PRUEBA_DE_FALLO>", "sin el cambio, el comando sale con código distinto de 0", 1)
 		os.WriteFile(f, []byte(s), 0o644)
 	}

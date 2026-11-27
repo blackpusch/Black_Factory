@@ -113,6 +113,9 @@ func Completion(taskDir string) (CompletionReport, error) {
 }
 
 func chunkLabel(mc ManifestChunk) string {
+	if mc.Kind == ChunkKindRework {
+		return "Corrección REWORK (" + mc.ID + ")"
+	}
 	if mc.TaskText == "" {
 		return "Integración (" + mc.ID + ")"
 	}

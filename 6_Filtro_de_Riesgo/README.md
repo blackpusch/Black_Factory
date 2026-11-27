@@ -21,6 +21,8 @@ integración:
 - Posibles datos sensibles en el diff (G4).
 - Base de datos o esquemas (G3): `.sql`, `.sqlite`, `.db`, `.ddl`, carpetas
   `migrations/`, `schema/`, `seeds/`, `db/`, `database/`, `prisma/`, `alembic/`.
+- `covers_paths` ampliado después de `build task` (se compara con el que
+  guardó `build.json`), o archivos fuera del alcance actual si se redujo.
 - Archivos fuera de `covers_paths` del documento aprobado, o un documento sin
   alcance acotado (vacío, o un patrón de solo comodines: `*`, `**`, `**/*`…).
 - Cambio extenso: más de 20 archivos cambiados.

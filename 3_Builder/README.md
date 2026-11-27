@@ -82,6 +82,16 @@ spec ASDD aprobada ── build plan ── plan ──┤
   exactamente lo que falta. `5_Cycle_Approver` no aprueba sin ella. También
   exige un worktree limpio y, si hay commits posteriores al último de `gengis`
   (correcciones de un `REWORK`), una reverificación de ese HEAD.
+- Los chunks de tarea llevan `*Comprobación roja:*` (`<COMANDO_ROJO>`): un
+  comando de verificación que debe fallar sin el cambio (lo ejecuta `gengis
+  check`), o `ninguna — motivo`. `build ready` la exige.
+- `build.json` guarda el `covers_paths` del documento al crear la tarea;
+  `6_Filtro_de_Riesgo` detecta si después se amplía o se reduce.
+- `build rework <dir-tarea>` lleva la corrección de un `REWORK` **dentro del
+  anillo**: añade un chunk con los hallazgos bloqueantes del ciclo (con sus
+  IDs `F-NNN`), cuya verificación son todos los comandos de la tarea, reabre
+  la tarea en `.ring/state.json` y lo registra en `build.json`. Es la vía
+  preferida; `build reverify` queda para correcciones hechas fuera de gengis.
 - `build reverify <dir-tarea>` ejecuta en el worktree, con el mismo intérprete
   que `gengis`, todos los comandos de verificación de la tarea sobre el HEAD
   actual y guarda el resultado (sin la salida) en `reverify.json`. Exige un

@@ -205,7 +205,10 @@ func Evidence(taskDir string) (EvidenceResult, error) {
 		if strings.Contains(string(docRaw), "(gengis "+g.chunks[0].ID+", intento ") {
 			continue // evidencia ya registrada (idempotencia)
 		}
-		label := "Integración (" + g.mc.ID + ")"
+		label := chunkLabel(g.mc)
+		if g.mc.TaskText == "" && g.mc.Kind == "" {
+			label = "Integración (" + g.mc.ID + ")"
+		}
 		if g.mc.TaskText != "" {
 			idx := matchTask(tasks, g.mc)
 			if idx < 0 {

@@ -476,8 +476,8 @@ func renderReport(taskDir string, d Decision, led Ledger) string {
 	case VerdictRework:
 		b.WriteString(`Para ` + "`3_Builder`" + `:
 
-1. Corrige en el mismo worktree **solo** los hallazgos bloqueantes, dentro del alcance del documento aprobado. Haz commit de cada corrección.
-2. Ejecuta ` + "`build reverify`" + ` (con el worktree limpio): repite todos los comandos de verificación de la tarea sobre el nuevo HEAD. Sin esa reverificación en 0, la tarea no se puede aprobar.
+1. Ejecuta ` + "`build rework`" + `: abre en el anillo de gengis un chunk de corrección con estos hallazgos. El Chef corrige **solo** los bloqueantes, dentro del alcance, y siguen ` + "`gengis check`" + `, ` + "`gengis decide`" + ` y ` + "`build evidence`" + `.
+2. (Si se corrigió fuera de gengis: commit y ` + "`build reverify`" + ` con el worktree limpio; sin esa reverificación en 0 no se aprueba.)
 3. Regenera el paquete (` + "`review packet`" + `), lanza de nuevo el panel completo y ejecuta ` + "`cycle decide`" + `.
 
 Si un hallazgo te parece incorrecto, no lo ignores: déjalo sin corregir y explícalo en el commit; el siguiente panel o la persona que reciba la escalada lo valorará.

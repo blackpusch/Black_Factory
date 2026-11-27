@@ -19,14 +19,17 @@ import (
 
 // Manifest enlaza una tarea de gengis con su documento origen (build.json).
 type Manifest struct {
-	Doc        string          `json:"doc"`
-	DocType    string          `json:"doc_type"`
-	Repo       string          `json:"repo"`
-	Worktree   string          `json:"worktree"`
-	Branch     string          `json:"branch"`
-	BaseCommit string          `json:"base_commit"` // commit del que parte la rama del build (base de la revisión)
-	CreatedAt  string          `json:"created_at"`
-	Chunks     []ManifestChunk `json:"chunks"`
+	Doc        string `json:"doc"`
+	DocType    string `json:"doc_type"`
+	Repo       string `json:"repo"`
+	Worktree   string `json:"worktree"`
+	Branch     string `json:"branch"`
+	BaseCommit string `json:"base_commit"` // commit del que parte la rama del build (base de la revisión)
+	// CoversPaths es el alcance del documento al crear la tarea: 6_Filtro_de_Riesgo
+	// detecta si se amplía después (un FTD no tiene approval_hash).
+	CoversPaths []string        `json:"covers_paths,omitempty"`
+	CreatedAt   string          `json:"created_at"`
+	Chunks      []ManifestChunk `json:"chunks"`
 }
 
 // ManifestChunk relaciona un chunk con la tarea del documento. Las tareas se
@@ -38,6 +41,7 @@ type ManifestChunk struct {
 	TaskText string `json:"task_text"`
 	Check    string `json:"check,omitempty"`
 	Ordinal  int    `json:"ordinal"`
+	Kind     string `json:"kind,omitempty"` // "" (tarea o integración) | rework
 }
 
 // TaskOptions describe la generación de una tarea gengis.
@@ -157,7 +161,8 @@ func Task(o TaskOptions) (TaskResult, error) {
 		chunks[i].ID = fmt.Sprintf("%0*d_%s", idWidth(len(chunks)+1), i+1, chunkSlug(chunks[i].TaskText))
 	}
 	chunks = append(chunks, ManifestChunk{ID: fmt.Sprintf("%0*d_integracion", idWidth(len(chunks)+1), len(chunks)+1), Ordinal: -1})
-	man := Manifest{Doc: docAbs, DocType: r.Type, Repo: top, Worktree: wt, Branch: branch, CreatedAt: o.Now.Format(time.RFC3339), Chunks: chunks}
+	man := Manifest{Doc: docAbs, DocType: r.Type, Repo: top, Worktree: wt, Branch: branch, CreatedAt: o.Now.Format(time.RFC3339), Chunks: chunks,
+		CoversPaths: append([]string{}, doc.Meta.CoversPaths...)}
 	if err := writeTask(tmp, man, slug, doc.Meta.Title, doc.Meta.ID, doc.Meta.CoversPaths); err != nil {
 		cleanupTmp()
 		return TaskResult{}, err
@@ -235,11 +240,13 @@ func writeTask(dir string, man Manifest, slug, title, docID string, covers []str
 	}
 	for i, c := range man.Chunks {
 		text, check := c.TaskText, c.Check
+		red := true
 		if text == "" {
 			text = "Integración: suite completa y revisión del alcance"
 			check = "Suite completa en verde y solo archivos de «Puede modificar» cambiados respecto a la rama base"
+			red = false // la integración no introduce comportamiento nuevo
 		}
-		if err := writeFile(filepath.Join(dir, "chunks", c.ID+".md"), chunkMD(i+1, text, check)); err != nil {
+		if err := writeFile(filepath.Join(dir, "chunks", c.ID+".md"), chunkMD(i+1, text, check, red)); err != nil {
 			return err
 		}
 	}
@@ -299,10 +306,17 @@ func chunkSlug(text string) string {
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
-func chunkMD(n int, text, check string) string {
+// chunkMD genera un chunk. En los de tarea, la «Comprobación roja» (comandos
+// que deben fallar sin la entrega, solo con sus tests) la ejecuta gengis; se
+// puede declarar «ninguna — motivo» si no aplica (p. ej. solo documentación).
+func chunkMD(n int, text, check string, red bool) string {
+	redLine := ""
+	if red {
+		redLine = "- *Comprobación roja:* `<COMANDO_ROJO>`\n"
+	}
 	return fmt.Sprintf("# Chunk %02d: %s\n\n- *Descripción:* %s\n- *Criterio de aceptación:* %s\n"+
-		"- *Verificación:* `<COMANDO_VERIFICACION>`\n- *Prueba de que puede fallar:* <PRUEBA_DE_FALLO>\n",
-		n, oneLine(text), oneLine(text), oneLine(check))
+		"- *Verificación:* `<COMANDO_VERIFICACION>`\n%s- *Prueba de que puede fallar:* <PRUEBA_DE_FALLO>\n",
+		n, oneLine(text), oneLine(text), oneLine(check), redLine)
 }
 
 func indexMD(slug, title, docID, docPath, wt, repo, branch string, covers []string, chunks []ManifestChunk) string {
@@ -338,7 +352,7 @@ var (
 	rePlaceholder = regexp.MustCompile(`<[A-Z][A-Z0-9_]{2,}>`)
 	// Solo los campos que completa el Preparador; la descripción y el criterio
 	// vienen del documento y pueden contener texto como <HTML>.
-	rePrepField = regexp.MustCompile(`^\s*-\s*\*(Verificación|Prueba de que puede fallar):\*`)
+	rePrepField = regexp.MustCompile(`^\s*-\s*\*(Verificación|Comprobación roja|Prueba de que puede fallar):\*`)
 )
 
 // Ready comprueba que la tarea no tiene marcadores pendientes en los campos del
@@ -369,10 +383,25 @@ func Ready(taskDir string) []string {
 		issues = append(issues, "gengis no puede parsear la tarea: "+err.Error())
 	} else {
 		issues = append(issues, validateChunks(chunks)...)
+		// Los chunks de tarea (no la integración ni las correcciones) deben
+		// declarar su comprobación roja o por qué no aplica.
+		if man, err := readManifestFile(taskDir); err == nil {
+			task := map[string]bool{}
+			for _, mc := range man.Chunks {
+				if mc.TaskText != "" && mc.Kind == "" {
+					task[mc.ID] = true
+				}
+			}
+			for _, c := range chunks {
+				if task[c.ID] && len(c.RedChecks) == 0 && c.RedSkip == "" {
+					issues = append(issues, fmt.Sprintf("%s: falta la «Comprobación roja» (comando que falla sin el cambio, o «ninguna — motivo»)", c.ID))
+				}
+			}
+		}
 		// Lo que de verdad ejecutará gengis, sea cual sea el formato de la línea.
 		seen := strings.Join(issues, "\n")
 		for _, c := range chunks {
-			for _, v := range append(append([]string{}, c.VerifyCommands...), c.FailureProof) {
+			for _, v := range append(append(append([]string{}, c.VerifyCommands...), c.RedChecks...), c.FailureProof, c.RedSkip) {
 				for _, m := range rePlaceholder.FindAllString(v, -1) {
 					if msg := fmt.Sprintf("%s: marcador sin completar %s", c.ID, m); !strings.Contains(seen, "marcador sin completar "+m) {
 						issues = append(issues, msg)

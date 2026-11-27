@@ -146,7 +146,37 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 		Base: d.Base, Head: d.Head, Dirty: d.Dirty, Cycle: d.Cycle, Notes: len(d.Notes)}
 
 	covers, cerr := docCovers(man.Doc)
+	var widened []string
+	current := covers
+	if cerr == nil && len(man.CoversPaths) > 0 {
+		// El alcance que cuenta es el registrado al crear la tarea.
+		widened = coversWidened(man.CoversPaths, covers)
+		covers = man.CoversPaths
+	}
 	r.Reasons, r.OutOfScope = rules(p, covers, cerr)
+	if len(widened) > 0 {
+		r.Reasons = appendUnique(r.Reasons, "covers_paths ampliado tras build task: "+strings.Join(widened, ", "))
+	}
+	// Si el documento redujo su alcance después, lo que quedó fuera también cuenta.
+	if cerr == nil && len(man.CoversPaths) > 0 && len(current) > 0 {
+		var outNow []string
+		for _, f := range p.ChangedFiles {
+			in := false
+			for _, c := range current {
+				if brain.MatchCoverPath(c, f) {
+					in = true
+					break
+				}
+			}
+			if !in && !containsStr(r.OutOfScope, f) {
+				outNow = append(outNow, f)
+			}
+		}
+		if len(outNow) > 0 {
+			r.OutOfScope = append(r.OutOfScope, outNow...)
+			r.Reasons = appendUnique(r.Reasons, "archivos fuera del alcance actual del documento (covers_paths reducido tras build task): "+strings.Join(outNow, ", "))
+		}
+	}
 	for _, f := range forced {
 		if f = strings.TrimSpace(f); f != "" {
 			r.Forced = appendUnique(r.Forced, f)
@@ -227,6 +257,30 @@ func samePacket(a, b reviewers.PacketInfo) bool {
 		return string(js)
 	}
 	return key(a) == key(b)
+}
+
+func containsStr(s []string, x string) bool {
+	for _, v := range s {
+		if v == x {
+			return true
+		}
+	}
+	return false
+}
+
+// coversWidened devuelve los patrones del documento que no estaban al crear la tarea.
+func coversWidened(initial, now []string) []string {
+	had := map[string]bool{}
+	for _, c := range initial {
+		had[brain.NormalizeCoverPath(c)] = true
+	}
+	var out []string
+	for _, c := range now {
+		if !had[brain.NormalizeCoverPath(c)] {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func docCovers(doc string) ([]string, error) {

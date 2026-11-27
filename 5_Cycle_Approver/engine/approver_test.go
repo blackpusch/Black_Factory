@@ -414,3 +414,37 @@ func TestTaskLockSerializesWriters(t *testing.T) {
 		t.Fatalf("no deben quedar temporales: %v", tmps)
 	}
 }
+
+func TestReworkRunsInsideTheRing(t *testing.T) {
+	b := buildtest.Built(t, buildtest.Options{Files: map[string]string{"src/a.txt": "uno\n"}, Covers: []string{"src/"}})
+	panel(t, b.TaskDir, b.Vault, map[string]string{"quality": "- [P1] src/a.txt:1 — falta la segunda línea — el consumidor espera dos líneas"})
+	if d, err := Decide(b.TaskDir, 0, now); err != nil || d.Verdict != VerdictRework {
+		t.Fatalf("%+v %v", d, err)
+	}
+	id, err := builder.Rework(b.TaskDir, now)
+	if err != nil || !strings.HasSuffix(id, "_rework_c01") {
+		t.Fatalf("rework: %q %v", id, err)
+	}
+	if id2, _ := builder.Rework(b.TaskDir, now); id2 != id {
+		t.Fatal("repetir build rework devuelve el mismo chunk")
+	}
+	md, _ := os.ReadFile(filepath.Join(b.TaskDir, "chunks", id+".md"))
+	if !strings.Contains(string(md), "F-001 [P1] src/a.txt:1") {
+		t.Fatalf("el chunk debe citar los hallazgos:\n%s", md)
+	}
+	if c, _ := builder.Completion(b.TaskDir); c.Complete {
+		t.Fatal("con el chunk de corrección abierto la construcción no está completa")
+	}
+	// El Chef corrige dentro del anillo: commit de gengis, verificación y GO_NEXT.
+	b.CloseActive(t, func(wt string) { os.WriteFile(filepath.Join(wt, "src", "a.txt"), []byte("uno\ndos\n"), 0o644) })
+	if _, err := builder.Evidence(b.TaskDir); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := builder.Completion(b.TaskDir); err != nil || !c.Complete {
+		t.Fatalf("tras cerrar la corrección y registrar evidencia debe estar completa (sin reverify): %+v %v", c, err)
+	}
+	panel(t, b.TaskDir, b.Vault, map[string]string{"quality": "[✅ LGTM]"})
+	if d, err := Decide(b.TaskDir, 0, now); err != nil || d.Verdict != VerdictApprove || d.Cycle != 2 {
+		t.Fatalf("ciclo 2: %+v %v", d, err)
+	}
+}
