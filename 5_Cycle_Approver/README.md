@@ -1,5 +1,72 @@
 # Equipo 5: `5_Cycle_Approver` (Consolidación y Rebote Controlado)
 
-Responsable de consolidar los dictámenes de `4_Revisores`, filtrar hallazgos duplicados y decidir entre aprobar la entrega hacia el filtro de riesgo o devolver feedback estructurado a `3_Builder` para corrección automática dentro de un límite máximo de ciclos.
+Consolida los informes del panel de [`4_Revisores`](../4_Revisores/README.md),
+agrupa los hallazgos duplicados y decide:
 
-**Estado:** Esqueleto creado; diseño e implementación pendientes tras `4_Revisores`.
+| Veredicto | Cuándo | Siguiente paso |
+| :--- | :--- | :--- |
+| `APPROVE` | Ningún hallazgo `P0`/`P1` (o nivel 0, sin revisores obligatorios) | [`6_Filtro_de_Riesgo`](../6_Filtro_de_Riesgo/README.md); las notas `P2`/`P3` viajan como información |
+| `REWORK` | Hay `P0`/`P1` y el ciclo actual es menor que el máximo | Vuelve a [`3_Builder`](../3_Builder/README.md) con `cycle/cycle-NN.md` |
+| `ESCALATE` | Hay `P0`/`P1` en el último ciclo permitido, o la tarea ya se escaló antes | Decide una persona; el agente no aprueba en su nombre |
+
+**Estado:** v1 operativa (decisión, feedback, historial de ciclos y verificación).
+
+## Estructura
+
+```text
+5_Cycle_Approver/
+├── README.md
+├── skills/cycle-approve/SKILL.md
+├── engine/                   (módulo Go blackfactory/approver)
+│   ├── approver.go           (Consolidate, Evaluate, Decide, Verify)
+│   └── cmd/cycle/            (CLI)
+└── cycle                     (binario local; cycle.exe en Windows; ignorado por .gitignore)
+```
+
+## Reglas del motor
+
+- Exige un panel **completo y vigente** (`review status`): si el worktree
+  cambió desde el paquete o falta un revisor obligatorio, no decide.
+- **Duplicados:** los hallazgos de varios revisores sobre el mismo
+  `archivo:línea` se agrupan en uno, con la severidad más alta y los textos de
+  todos.
+- **Ciclos:** un ciclo es un estado del código (commit + cambios sin commitear)
+  revisado por el panel. Repetir `cycle decide` sobre el mismo código no
+  consume otro ciclo. Con `--max-cycles 3` (por defecto) hay dos rondas de
+  corrección automática; si el tercer panel aún tiene bloqueantes, se escala.
+- **El máximo se fija** en la primera decisión de la tarea (queda en
+  `history.json`); pedir otro después es un error.
+- **La escalada es definitiva:** una vez escalada, el motor devuelve
+  `ESCALATE` en todos los ciclos siguientes, aunque el panel quede limpio. La
+  resolución es humana y queda fuera de este motor.
+- **Verificación:** `cycle status` recalcula la decisión completa (veredicto,
+  nivel, revisores, hallazgos y máximo) y falla si el worktree cambió o si
+  `decision.json` no coincide (por ejemplo, si se editó a mano). Devuelve la
+  decisión recalculada. `6_Filtro_de_Riesgo` debe usar `approver.Verify`, no
+  leer el JSON a ciegas.
+- El historial vive en archivos de la carpeta de la tarea. Borrarlo reinicia
+  el contador: no es un control de seguridad, igual que el resto de la
+  tubería.
+
+## Archivos que escribe (`<dir-tarea>/cycle/`)
+
+- `decision.json`: la última decisión, ligada a `base`, `head` y `dirty`.
+- `cycle-NN.md`: informe del ciclo. En `REWORK` incluye la lista de
+  bloqueantes como casillas y las instrucciones para `3_Builder`.
+- `history.json`: un registro por ciclo.
+
+## Compilación y uso
+
+```bash
+cd 5_Cycle_Approver/engine
+export CGO_ENABLED=0
+go vet ./... && go test -count=1 ./...
+go build -o ../cycle ./cmd/cycle      # Windows: go build -o ..\cycle.exe .\cmd\cycle
+
+cd ../..
+5_Cycle_Approver/cycle decide GengiSWAP/gengis_task/<slug>
+5_Cycle_Approver/cycle status GengiSWAP/gengis_task/<slug>
+```
+
+Códigos de salida: `0` APPROVE, `3` REWORK, `4` ESCALATE, `1` error (o
+decisión que ya no vale), `2` uso incorrecto.
