@@ -568,9 +568,14 @@ Puedes leer los archivos que cita el paquete (documento aprobado y worktree). No
 Tu respuesta final debe ser ÚNICAMENTE el informe, en el formato de _formato.md, sin texto antes ni después.`,
 		r.skill("4_Revisores/reviewers/"+role+".md"), r.skill("4_Revisores/reviewers/_formato.md"), p.ID,
 		filepath.Join(r.res.TaskDir, "review", "packet.md"), r.o.Vault)
+	if role == "quality" || role == "security" {
+		for i, pack := range langPacks(r.o.FactoryRoot, p.ChangedFiles) {
+			prompt += fmt.Sprintf("\n%d. Checklist del lenguaje del diff (aplica la sección de tu rol): %s", 5+i, pack)
+		}
+	}
 	feedback := ""
 	for attempt := 0; ; attempt++ {
-		out, err := r.readOnly(ctx, "reviewer:"+role, []string{man.Worktree, r.res.TaskDir, r.o.Vault, r.o.FactoryRoot, filepath.Dir(r.res.Doc)}, prompt+feedback)
+		out, err := r.readOnly(ctx, "reviewer:"+role, []string{man.Worktree, r.res.TaskDir, r.o.Vault, r.o.FactoryRoot, filepath.Dir(r.res.Doc)}, prompt+r.lessons("reviewer")+feedback)
 		if err != nil {
 			return err
 		}
@@ -587,6 +592,27 @@ Tu respuesta final debe ser ÚNICAMENTE el informe, en el formato de _formato.md
 		}
 		return nil
 	}
+}
+
+// langExt asocia extensiones con su checklist en 4_Revisores/reviewers/lang/.
+var langExt = map[string]string{".go": "go", ".py": "python", ".ts": "typescript", ".tsx": "typescript", ".js": "typescript", ".rs": "rust"}
+
+// langPacks devuelve los checklists de lenguaje existentes para los archivos cambiados.
+func langPacks(root string, files []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range files {
+		lang, ok := langExt[strings.ToLower(filepath.Ext(f))]
+		if !ok || seen[lang] {
+			continue
+		}
+		seen[lang] = true
+		if p := filepath.Join(root, "4_Revisores", "reviewers", "lang", lang+".md"); fileExists(p) {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (r *run) gate(ctx context.Context) (Result, error) {
@@ -727,3 +753,5 @@ func Stages() []string {
 	sort.Strings(s)
 	return s
 }
+
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }

@@ -109,3 +109,16 @@ func CheckDistinctFamilies(agents map[string]Agent) error {
 	}
 	return nil
 }
+
+// BuildRoleAgent crea el agente de un rol opcional (p. ej. retro); si
+// models.json no lo declara, usa el de def.
+func BuildRoleAgent(c Config, role, def string) (Agent, error) {
+	rc, ok := c.Roles[role]
+	if !ok || rc.Provider == "" {
+		rc, ok = c.Roles[def]
+		if !ok || rc.Provider == "" {
+			return nil, fmt.Errorf("models.json no asigna proveedor a %q ni a %q", role, def)
+		}
+	}
+	return cliAgent(rc)
+}

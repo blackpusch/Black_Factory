@@ -14,7 +14,8 @@ Tu postura es adversarial y no complaciente: busca cómo romper el cambio.
 - **Entrada no confiable:** inyección (SQL, comandos, plantillas), path
   traversal, deserialización, SSRF y XSS.
 - **Secretos y datos (G4):** credenciales, tokens o cadenas de conexión en el
-  código o en los logs; exposición de datos personales.
+  código o en los logs; exposición de datos personales; mensajes de error
+  que filtran rutas, consultas o datos internos al exterior.
 - **Mutación de datos (G3):** escrituras en BD o en ficheros reales no
   autorizadas por el alcance.
 - **Zonas de riesgo de 0_Brain que toca el diff:** respeto de sus compuertas.

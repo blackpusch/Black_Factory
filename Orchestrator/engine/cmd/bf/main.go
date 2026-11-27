@@ -5,6 +5,7 @@
 //	bf resume <runs/WI-….json> [mismas banderas de rutas]
 //	bf check  [--config models.json]   (comprueba CLIs y familias de modelos)
 //	bf stats  <workdir>                 (consumo por proveedor y rol)
+//	bf retro  <workdir> [--pin|--discard|--activate L-NNN]  (lecciones aprendidas)
 //
 // Códigos de salida: 0 integrada o lista, 3 detenida para una persona (spec,
 // HITL, escalada, aclarar), 4 consulta, 1 error, 2 uso incorrecto.
@@ -53,6 +54,7 @@ Subcomandos:
   resume  Continúa una ejecución detenida (runs/<WI>.json)
   check   Comprueba las CLI de agentes y que los revisores no sean de la familia del constructor
   stats   Consumo por proveedor y por rol (tokens, coste, duración) a partir de events.jsonl
+  retro   Destila lecciones de las tareas terminadas (--pin/--discard/--activate L-NNN para decidir sobre una)
 
 Códigos de salida: 0 integrada o lista, 3 detenida para una persona, 4 consulta, 1 error, 2 uso incorrecto.
 `)
@@ -102,6 +104,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	target := fs.String("target", "", "rama destino para integrar (vacío = no integrar)")
 	autoDecide := fs.Bool("auto-decide", false, "el Autor de GengiSWAP decide por política (QA PASS → GO_NEXT; si no, reintento)")
 	maxCycles := fs.Int("max-cycles", 0, "máximo de ciclos de revisión")
+	pin := fs.String("pin", "", "retro: fija una lección (confianza máxima)")
+	discard := fs.String("discard", "", "retro: descarta una lección (no se inyecta)")
+	activate := fs.String("activate", "", "retro: reactiva una lección")
 	var tests multi
 	fs.Var(&tests, "test", "prueba del proyecto para gate integrate (repetible)")
 	var pos []string
@@ -114,6 +119,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 			pos = append(pos, rest[0])
 			rest = rest[1:]
 		}
+	}
+	if sub == "retro" && *pin+*discard+*activate != "" {
+		return lessonStatus(*workdir, pos, *pin, *discard, *activate, out, errOut)
 	}
 	cfg, err := orchestrator.LoadConfig(*cfgPath)
 	if err != nil {
@@ -134,6 +142,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 			return exitError
 		}
 		return exitOK
+	}
+	if sub == "retro" {
+		return retro(ctx, cfg, *workdir, pos, out, errOut)
 	}
 	agents, err := orchestrator.BuildAgents(cfg)
 	if err != nil {
@@ -212,4 +223,53 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		return exitConsulta
 	}
 	return exitHuman
+}
+
+// lessonStatus aplica --pin/--discard/--activate (sin models.json ni agente).
+func lessonStatus(dir string, pos []string, pin, discard, activate string, out, errOut io.Writer) int {
+	if dir == "" && len(pos) == 1 {
+		dir = pos[0]
+	}
+	var id, status string
+	n := 0
+	for _, c := range []struct{ id, status string }{{pin, orchestrator.LessonPinned}, {discard, orchestrator.LessonDiscarded}, {activate, orchestrator.LessonActive}} {
+		if c.id != "" {
+			id, status = c.id, c.status
+			n++
+		}
+	}
+	if dir == "" || n != 1 {
+		fmt.Fprintln(errOut, "uso: bf retro <workdir> --pin|--discard|--activate L-NNN (solo una)")
+		return exitUsage
+	}
+	if err := orchestrator.SetLessonStatus(dir, id, status); err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	fmt.Fprintf(out, "%s → %s\n", id, status)
+	return exitOK
+}
+
+func retro(ctx context.Context, cfg orchestrator.Config, dir string, pos []string, out, errOut io.Writer) int {
+	if dir == "" && len(pos) == 1 {
+		dir = pos[0]
+	}
+	if dir == "" {
+		fmt.Fprintln(errOut, "uso: bf retro <workdir> [--pin|--discard|--activate L-NNN]")
+		return exitUsage
+	}
+	agent, err := orchestrator.BuildRoleAgent(cfg, "retro", "intake")
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	res, err := orchestrator.Retro(ctx, orchestrator.RetroOptions{WorkDir: dir, Agent: agent, Log: errOut})
+	js, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Fprintln(out, string(js))
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	fmt.Fprintln(errOut, "vista:", filepath.Join(dir, "lecciones.md"))
+	return exitOK
 }

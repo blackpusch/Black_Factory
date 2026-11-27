@@ -17,6 +17,11 @@ los archivos del worktree. **No modifiques nada.**
 - **Arquitectura y convenciones:** coherencia con 0_Brain (constitution,
   decisiones previas) y con el código existente; abstracciones innecesarias
   (YAGNI).
+- **Arreglo de síntoma:** si el diff corrige un fallo con una guarda en un
+  llamador, ¿tienen el mismo fallo los demás llamadores de la función? Una
+  guarda en la función compartida es mejor que una por llamador.
+- **Crecimiento sin límite:** consultas sin paginar ni limitar, colecciones o
+  colas que crecen sin tope, N+1 en bucles.
 - **Rigor G5:** cada afirmación del documento o del código, comprobada contra
   el código real. Cita `archivo:línea`.
 
