@@ -39,7 +39,8 @@ func asddSpecReady(t *testing.T) string {
 	raw, _ := os.ReadFile(wi)
 	s, _ := intake.SetFrontmatter(string(raw), []string{"authorizes_change", "scope_size", "decisions_interdependent", "status", "lane", "lane_reason", "triaged_at"},
 		map[string]string{"authorizes_change": "yes", "scope_size": "large", "decisions_interdependent": "false",
-			"status": "triaged", "lane": "ASDD", "lane_reason": `"cambio grande"`, "triaged_at": `"t"`})
+			"status": "triaged", "lane": "ASDD", "lane_reason": `"decisión abierta"`, "triaged_at": `"t"`})
+	s = strings.Replace(s, intake.SectionDecision+"\n", intake.SectionDecision+"\n- Qué pedidos ve cada rol — condiciona: la consulta del export\n", 1)
 	os.WriteFile(wi, []byte(s), 0o644)
 
 	e, out, errOut := testEnv("", false)
@@ -59,6 +60,7 @@ func asddSpecReady(t *testing.T) string {
 	for h, c := range fill {
 		body = strings.Replace(body, h, h+"\n"+c, 1)
 	}
+	body = strings.Replace(body, "- [ ] Qué pedidos ve cada rol (condiciona: la consulta del export)", "- [x] Qué pedidos ve cada rol (condiciona: la consulta del export) — solo los de su organización", 1)
 	if !strings.Contains(body, `author: "Ana"`) || !strings.Contains(body, `branch: "feat/x"`) {
 		t.Fatalf("author/branch por defecto de git no aplicados:\n%s", body)
 	}

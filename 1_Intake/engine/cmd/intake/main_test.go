@@ -64,7 +64,7 @@ func TestCLI_NewValidateTriageLifecycle(t *testing.T) {
 	setFields(t, path, map[string]string{
 		"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "true",
 		"affected_paths": "[src/export/orders.go, src/ui/menu.go]",
-	}, "Qué pedidos ve cada rol", "Columnas del archivo según el rol")
+	}, "Qué pedidos ve cada rol — condiciona: la consulta del export", "Columnas del archivo según el rol — condiciona: las pruebas de aceptación")
 
 	if code, out, _ := runCLI(t, "validate", path, "--json"); code != exitOK || !strings.Contains(out, `"ok": true`) {
 		t.Fatalf("validate: code=%d out=%s", code, out)

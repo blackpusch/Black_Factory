@@ -230,7 +230,7 @@ func TestFTD_TaskReadyGengisEvidence_EndToEnd(t *testing.T) {
 func TestASDD_PlanRequiresApprovedSpecAndStaysBound(t *testing.T) {
 	vault, repo := newVault(t), newRepo(t)
 	wi := triagedWI(t, map[string]string{"authorizes_change": "yes", "scope_size": "large",
-		"decisions_interdependent": "false", "affected_paths": "[src/export/]"})
+		"decisions_interdependent": "false", "affected_paths": "[src/export/]"}, "Formato del total — condiciona: el test del CSV")
 	spec, err := specwriter.New(specwriter.NewOptions{WorkItemPath: wi, Vault: vault, Project: "pedidos", Now: now})
 	if err != nil {
 		t.Fatal(err)
@@ -243,6 +243,7 @@ func TestASDD_PlanRequiresApprovedSpecAndStaysBound(t *testing.T) {
 	replaceSection(t, spec, "## What it must respect", "Formato actual.")
 	replaceSection(t, spec, "## How it proves it", "Test del CSV.")
 	replaceSection(t, spec, "## Out of scope", "Excel.")
+	replaceSection(t, spec, "## Open decisions", "- [x] Formato del total — condiciona: el test del CSV — dos decimales")
 	if _, err := Plan(spec, now); err == nil {
 		t.Fatal("una spec no aprobada no debe generar plan")
 	}
@@ -429,9 +430,9 @@ func TestEvidenceReportsUnmatchedAndHandlesResplit(t *testing.T) {
 
 func TestPlanSpecPathMustMatchSpecID(t *testing.T) {
 	vault := newVault(t)
-	wi := triagedWI(t, map[string]string{"authorizes_change": "yes", "scope_size": "large", "decisions_interdependent": "false", "affected_paths": "[src/]"})
+	wi := triagedWI(t, map[string]string{"authorizes_change": "yes", "scope_size": "large", "decisions_interdependent": "false", "affected_paths": "[src/]"}, "Formato — condiciona: el test")
 	spec, _ := specwriter.New(specwriter.NewOptions{WorkItemPath: wi, Vault: vault, Project: "pedidos", Now: now})
-	for h, c := range map[string]string{"## What the user can do": "x", "## Expected result": "y\nReference: z", "## What it must respect": "x", "## How it proves it": "x", "## Out of scope": "x"} {
+	for h, c := range map[string]string{"## What the user can do": "x", "## Expected result": "y\nReference: z", "## What it must respect": "x", "## How it proves it": "x", "## Out of scope": "x", "## Open decisions": "- [x] Formato — condiciona: el test — CSV"} {
 		replaceSection(t, spec, h, c)
 	}
 	specwriter.Approve(spec, "Ana", now)

@@ -2,6 +2,7 @@ package riskgate
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,6 +109,20 @@ func TestRoutes(t *testing.T) {
 	}
 }
 
+func TestRulesExtensiveChange(t *testing.T) {
+	var files []string
+	for i := 0; i < MaxFastFiles+1; i++ {
+		files = append(files, fmt.Sprintf("src/pantalla%02d.tsx", i))
+	}
+	reasons, _ := rules(reviewers.PacketInfo{ChangedFiles: files}, []string{"src/"}, nil)
+	if !strings.Contains(strings.Join(reasons, " | "), "cambio extenso") {
+		t.Fatalf("un FTD de %d archivos debe ir a HITL: %v", len(files), reasons)
+	}
+	if reasons, _ := rules(reviewers.PacketInfo{ChangedFiles: files[:MaxFastFiles]}, []string{"src/"}, nil); len(reasons) != 0 {
+		t.Fatalf("en el límite sigue en vía rápida: %v", reasons)
+	}
+}
+
 func TestRulesScopeAndDocType(t *testing.T) {
 	p := reviewers.PacketInfo{ChangedFiles: []string{"src/a.go"}}
 	cases := []struct {
@@ -117,14 +132,14 @@ func TestRulesScopeAndDocType(t *testing.T) {
 		reason  string
 	}{
 		{"acotado", "ftd", []string{"src/"}, ""},
-		{"ASDD", "plan", []string{"src/"}, "ASDD"},
+		{"ASDD acotado no fuerza HITL", "plan", []string{"src/"}, ""},
 		{"sin alcance", "ftd", nil, "alcance acotado"},
 		{"comodín", "ftd", []string{"**"}, "alcance acotado"},
 		{"comodín compuesto", "ftd", []string{"**/*"}, "alcance acotado"},
 		{"fuera", "ftd", []string{"docs/"}, "fuera del alcance"},
 	}
 	for _, c := range cases {
-		reasons, _ := rules(p, c.docType, c.covers, nil)
+		reasons, _ := rules(p, c.covers, nil)
 		got := strings.Join(reasons, " | ")
 		if (c.reason == "" && got != "") || !strings.Contains(got, c.reason) {
 			t.Fatalf("%s: motivos %q, esperado %q", c.name, got, c.reason)

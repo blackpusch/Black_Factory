@@ -133,9 +133,16 @@ func quoteRequest(wi intake.WorkItem) string {
 }
 
 func ftdBody(wi intake.WorkItem) string {
+	var dec strings.Builder
+	for _, d := range wi.OpenDecisions {
+		dec.WriteString("- [ ] Decisión: " + noLinks(d) + "\n")
+	}
+	if dec.Len() > 0 {
+		dec.WriteString("\n<!-- Decisiones independientes heredadas del WorkItem: resuélvelas antes de construir, «- [x] Decisión: … — resolución». -->\n")
+	}
 	return "## Intent\n\n" + quoteRequest(wi) +
 		"\n<!-- Qué cambia y por qué merece la pena hacerlo. -->\n\n" +
-		"## Scope\n\n<!-- Qué entra y qué queda explícitamente fuera. -->\n\n" +
+		"## Scope\n\n<!-- Qué entra y qué queda explícitamente fuera. -->\n\n" + dec.String() +
 		"## Checklist\n\n<!-- Una línea por tarea: «- [ ] tarea — comprobación que la demuestra». Marca [x] solo con la comprobación observada. -->\n\n" +
 		"## Evidence\n\n<!-- Salida observada de cada tarea completada; lo no ejecutado se escribe como «not executed». -->\n\n" +
 		"## Next\n\n<!-- El siguiente paso único. -->\n"
@@ -144,6 +151,11 @@ func ftdBody(wi intake.WorkItem) string {
 func specBody(wi intake.WorkItem) string {
 	var dec strings.Builder
 	for _, d := range wi.OpenDecisions {
+		// La dependencia va entre paréntesis: así la línea sembrada no tiene
+		// «— …» y no pasa por resuelta hasta que se añade «— resolución».
+		if what, dep, ok := intake.ParseDecision(d); ok {
+			d = what + " (condiciona: " + dep + ")"
+		}
 		dec.WriteString("- [ ] " + noLinks(d) + "\n")
 	}
 	if dec.Len() == 0 {

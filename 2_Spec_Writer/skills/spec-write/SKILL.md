@@ -36,7 +36,10 @@ Códigos de salida: `0` ok, `1` error o gate fallido, `2` uso incorrecto. Sin
 
    **FTD** (*Fast-Track Development*):
    - `## Intent`: qué cambia y por qué merece la pena.
-   - `## Scope`: qué entra y qué queda explícitamente fuera.
+   - `## Scope`: qué entra y qué queda explícitamente fuera. Si el WorkItem
+     dejó decisiones independientes, aparecen aquí como `- [ ] Decisión: …`:
+     resuélvelas con el usuario (`- [x] Decisión: … — resolución`) antes de
+     construir.
    - `## Checklist`: una línea por tarea,
      `- [ ] tarea — comprobación que la demuestra`.
    - `## Evidence`: se rellena durante la construcción. Una tarea solo se marca

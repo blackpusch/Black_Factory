@@ -63,7 +63,7 @@ func ftdWI(t *testing.T) string {
 func asddWI(t *testing.T) string {
 	return triagedWI(t, "Exportar pedidos por organización", "Permite exportar pedidos por organización",
 		map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "true"},
-		"Qué pedidos puede ver cada rol", "Columnas del archivo según el rol")
+		"Qué pedidos puede ver cada rol — condiciona: la consulta del export", "Columnas del archivo según el rol — condiciona: las pruebas de aceptación")
 }
 
 func replaceSection(t *testing.T, path, heading, content string) {
@@ -357,7 +357,7 @@ func TestLinksInTitleAndDecisionsKeepVaultValid(t *testing.T) {
 	vault := newVault(t)
 	wi := triagedWI(t, "Ver [guía](guia.md) de export", "Permite exportar",
 		map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "true"},
-		"Formato según [rfc](rfc.md)", "Columnas")
+		"Formato según [rfc](rfc.md) — condiciona: el parser", "Columnas — condiciona: las pruebas")
 	p, err := New(NewOptions{WorkItemPath: wi, Vault: vault, Project: "p", Now: now})
 	if err != nil {
 		t.Fatal(err)
@@ -372,5 +372,60 @@ func TestLinksInTitleAndDecisionsKeepVaultValid(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("el gate debe detectar enlaces relativos rotos")
+	}
+}
+
+func TestDecisionWithDependencyNeedsResolution(t *testing.T) {
+	vault := newVault(t)
+	wi := triagedWI(t, "Export", "Permite exportar",
+		map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "false"},
+		"Qué pedidos ve cada rol — condiciona: la consulta del export")
+	p, err := New(NewOptions{WorkItemPath: wi, Vault: vault, Project: "p", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(p)
+	if !strings.Contains(string(raw), "- [ ] Qué pedidos ve cada rol (condiciona: la consulta del export)\n") {
+		t.Fatalf("siembra:\n%s", raw)
+	}
+	// Marcar [x] sin resolución no basta, ni con el formato sembrado ni con el del WorkItem.
+	for _, line := range []string{"- [x] Qué pedidos ve cada rol (condiciona: la consulta del export)", "- [x] Qué pedidos ve cada rol — condiciona: la consulta del export"} {
+		replaceSection(t, p, "## Open decisions", line)
+		if r := mustGate(t, p, true); r.OK || !hasIssue(r, "## Open decisions") {
+			t.Fatalf("%q no está resuelta: %+v", line, r)
+		}
+	}
+	replaceSection(t, p, "## Open decisions", "- [x] Qué pedidos ve cada rol — condiciona: la consulta del export — solo los de su organización")
+	if r := mustGate(t, p, true); hasIssue(r, "## Open decisions") {
+		t.Fatalf("resuelta: %+v", r.Issues)
+	}
+}
+
+func TestFTDCarriesIndependentDecisions(t *testing.T) {
+	vault := newVault(t)
+	wi := triagedWI(t, "Botón", "Cambia el botón",
+		map[string]string{"authorizes_change": "yes", "scope_size": "large", "decisions_interdependent": "false", "affected_paths": "[src/]"},
+		"Color del botón primario")
+	p, err := New(NewOptions{WorkItemPath: wi, Vault: vault, Project: "p", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p, "/ftd/") {
+		t.Fatalf("una decisión independiente no abre ASDD: %s", p)
+	}
+	raw, _ := os.ReadFile(p)
+	if !strings.Contains(string(raw), "- [ ] Decisión: Color del botón primario") {
+		t.Fatalf("la decisión debe viajar al FTD:\n%s", raw)
+	}
+	replaceSection(t, p, "## Intent", "x")
+	replaceSection(t, p, "## Scope", "Dentro: botón.\n\n- [ ] Decisión: Color del botón primario")
+	replaceSection(t, p, "## Checklist", "- [ ] Cambiar color — captura")
+	replaceSection(t, p, "## Next", "Construir.")
+	if r := mustGate(t, p, false); r.OK || !hasIssue(r, "## Scope") {
+		t.Fatalf("decisión sin resolver debe bloquear: %+v", r)
+	}
+	replaceSection(t, p, "## Scope", "Dentro: botón.\n\n- [x] Decisión: Color del botón primario — azul corporativo")
+	if r := mustGate(t, p, false); !r.OK {
+		t.Fatalf("resuelta: %+v", r.Issues)
 	}
 }

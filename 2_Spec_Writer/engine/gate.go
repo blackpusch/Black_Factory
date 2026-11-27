@@ -93,6 +93,9 @@ func Gate(path string, contentOnly bool) (Report, error) {
 		if open+done == 0 {
 			add("## Checklist", "sin tareas («- [ ] tarea — comprobación»)")
 		}
+		if dOpen, _, dBad := s(secs, "## Scope").tasks(); dOpen > 0 || dBad > 0 {
+			add("## Scope", fmt.Sprintf("%d decisión(es) heredadas sin resolver («- [x] Decisión: … — resolución»)", dOpen+dBad))
+		}
 		if bad > 0 {
 			add("## Checklist", fmt.Sprintf("%d tarea(s) sin «— comprobación que la demuestra»", bad))
 		}
@@ -113,6 +116,10 @@ func Gate(path string, contentOnly bool) (Report, error) {
 			add("## Expected result", "falta la línea «Reference: …» con la referencia aprobada por el humano")
 		}
 		open, resolved, bad := s(secs, "## Open decisions").tasks()
+		if n := s(secs, "## Open decisions").unresolvedDependencies(); n > 0 {
+			bad += n
+			resolved -= n
+		}
 		if open > 0 {
 			add("## Open decisions", fmt.Sprintf("%d decisión(es) sin resolver", open))
 		}
@@ -327,6 +334,31 @@ func (sec section) tasks() (open, done, malformed int) {
 		}
 	}
 	return open, done, malformed
+}
+
+var reDependency = regexp.MustCompile(`(?i)(—|–|--)\s*condiciona\s*:`)
+var reResolution = regexp.MustCompile(`\s(—|--)\s+\S`)
+
+// unresolvedDependencies cuenta decisiones marcadas [x] cuyo único «— …» es
+// la dependencia («— condiciona: …»): falta la resolución.
+func (sec section) unresolvedDependencies() int {
+	n := 0
+	for i, l := range sec.lines {
+		if sec.fenced[i] {
+			continue
+		}
+		if m := reTask.FindStringSubmatch(l); m == nil || m[1] == " " {
+			continue
+		}
+		loc := reDependency.FindStringIndex(l)
+		if loc == nil {
+			continue
+		}
+		if !reResolution.MatchString(l[loc[1]:]) {
+			n++
+		}
+	}
+	return n
 }
 
 // Task es una línea de tarea («- [ ] texto — comprobación») de un documento.

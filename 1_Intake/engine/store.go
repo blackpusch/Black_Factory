@@ -40,7 +40,7 @@ triaged_at: ""
 
 ## Decisiones abiertas
 
-<!-- Una viñeta por decisión que el usuario todavía debe tomar. Vacío si no hay ninguna. -->
+<!-- Una viñeta por decisión que el usuario todavía debe tomar. Si de ella depende la implementación o un criterio de aceptación: «- <decisión> — condiciona: <qué depende de ella>» (abre ASDD). Vacío si no hay ninguna. -->
 
 ## Notas de triaje
 

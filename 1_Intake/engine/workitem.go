@@ -187,8 +187,20 @@ func ValidateInput(wi WorkItem) []Issue {
 		if wi.DecisionsInterdependent == "" {
 			out = append(out, Issue{Field: "decisions_interdependent", Message: "obligatorio con authorizes_change=yes (true | false)"})
 		}
-		if wi.DecisionsInterdependent == "true" && len(wi.OpenDecisions) < 2 {
-			out = append(out, Issue{Field: "decisions_interdependent", Message: "true exige al menos 2 decisiones en «" + SectionDecision + "»"})
+		for _, d := range wi.OpenDecisions {
+			if _, _, ok := ParseDecision(d); !ok && MentionsDependency(d) {
+				out = append(out, Issue{Field: "open_decisions", Message: "decisión con «condiciona» mal formada (se espera «<decisión> — condiciona: <qué depende de ella>»): " + d})
+			}
+		}
+		if wi.DecisionsInterdependent == "true" {
+			if len(wi.OpenDecisions) < 2 {
+				out = append(out, Issue{Field: "decisions_interdependent", Message: "true exige al menos 2 decisiones en «" + SectionDecision + "»"})
+			}
+			for _, d := range wi.OpenDecisions {
+				if _, _, ok := ParseDecision(d); !ok {
+					out = append(out, Issue{Field: "decisions_interdependent", Message: "con true, cada decisión debe decir qué condiciona («<decisión> — condiciona: <implementación o criterio de aceptación>»): " + d})
+				}
+			}
 		}
 	case AuthUnclear:
 		if wi.ClarificationQuestion == "" {

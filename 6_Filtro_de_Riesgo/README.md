@@ -22,8 +22,12 @@ integración:
   `migrations/`, `schema/`, `seeds/`, `db/`, `database/`, `prisma/`, `alembic/`.
 - Archivos fuera de `covers_paths` del documento aprobado, o un documento sin
   alcance acotado (vacío, o un patrón de solo comodines: `*`, `**`, `**/*`…).
-- Cambios ASDD (spec + plan): la vía rápida es solo para FTD.
+- Cambio extenso: más de 20 archivos cambiados.
 - Diff de más de 100 KB (o no incluido en el paquete).
+
+El carril del triaje (FTD o ASDD) **no** decide la ruta: un ASDD ya tiene la
+spec aprobada por una persona, y un FTD grande (por ejemplo, el mismo cambio en
+cuarenta pantallas) va a `HITL` por su diff, no por cómo se planificó.
 
 ## Evaluación asistida
 

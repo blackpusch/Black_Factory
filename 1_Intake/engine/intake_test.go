@@ -91,15 +91,22 @@ func TestClassify_ExamplesFromMethodology(t *testing.T) {
 			name:    "exportar por organización con roles sin decidir → ASDD",
 			request: "Permite exportar pedidos por organización",
 			fields:  map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "true"},
-			decisions: []string{"Qué pedidos puede ver cada rol",
-				"Contenido del archivo exportado según el rol", "Pruebas de aceptación por rol"},
+			decisions: []string{"Qué pedidos puede ver cada rol — condiciona: la consulta y el contenido del archivo",
+				"Contenido del archivo exportado según el rol — condiciona: las pruebas de aceptación", "Pruebas de aceptación por rol — condiciona: el criterio de cierre"},
 			lane: LaneASDD,
 		},
 		{
-			name:    "cambio grande → ASDD",
-			request: "Migrar la autenticación a OIDC",
+			name:    "cambio grande sin decisiones → FTD",
+			request: "Aplicar el nuevo estilo de botón en cuarenta pantallas",
 			fields:  map[string]string{"authorizes_change": "yes", "scope_size": "large", "decisions_interdependent": "false"},
-			lane:    LaneASDD,
+			lane:    LaneFTD,
+		},
+		{
+			name:      "una decisión que condiciona la implementación → ASDD",
+			request:   "Migrar la autenticación a OIDC",
+			fields:    map[string]string{"authorizes_change": "yes", "scope_size": "large", "decisions_interdependent": "false"},
+			decisions: []string{"Proveedor OIDC — condiciona: el flujo de login y los tests de aceptación"},
+			lane:      LaneASDD,
 		},
 		{
 			name:      "decisiones abiertas independientes y acotado → FTD",
@@ -146,7 +153,9 @@ func TestValidate_RejectsInvalidWorkItems(t *testing.T) {
 		{"authorizes_change no permitido", map[string]string{"authorizes_change": "quizas"}, nil, "authorizes_change"},
 		{"yes sin scope_size", map[string]string{"authorizes_change": "yes", "decisions_interdependent": "false"}, nil, "scope_size"},
 		{"yes sin decisions_interdependent", map[string]string{"authorizes_change": "yes", "scope_size": "bounded"}, nil, "decisions_interdependent"},
-		{"interdependientes con una sola decisión", map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "true"}, []string{"solo una"}, "decisions_interdependent"},
+		{"interdependientes con una sola decisión", map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "true"}, []string{"solo una — condiciona: x"}, "decisions_interdependent"},
+		{"interdependientes sin dependencia explícita", map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "true"}, []string{"a — condiciona: b", "c sin dependencia"}, "decisions_interdependent"},
+		{"condiciona mal formado", map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "false"}, []string{"Proveedor condiciona el login"}, "open_decisions"},
 		{"unclear sin pregunta", map[string]string{"authorizes_change": "unclear"}, nil, "clarification_question"},
 	}
 	for _, c := range cases {
@@ -322,5 +331,18 @@ func TestInlineTripleBackticksAreNotFences(t *testing.T) {
 	}
 	if len(wi.OpenDecisions) != 2 {
 		t.Fatalf("```json``` inline no debe ocultar decisiones: %v", wi.OpenDecisions)
+	}
+}
+
+func TestParseDecisionVariants(t *testing.T) {
+	for _, d := range []string{"Proveedor OIDC — condiciona: el login", "Proveedor OIDC – condiciona: el login", "Proveedor OIDC -- Condiciona : el login", "Proveedor OIDC—condiciona: el login"} {
+		if what, dep, ok := ParseDecision(d); !ok || what != "Proveedor OIDC" || dep != "el login" {
+			t.Fatalf("%q → %q %q %v", d, what, dep, ok)
+		}
+	}
+	for _, d := range []string{"Color del botón", "— condiciona: x", "Proveedor — condiciona:"} {
+		if _, _, ok := ParseDecision(d); ok {
+			t.Fatalf("%q no es una decisión con dependencia", d)
+		}
 	}
 }

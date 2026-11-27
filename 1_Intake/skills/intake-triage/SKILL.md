@@ -38,10 +38,15 @@ debe existir: si no, `triage` falla en lugar de omitir las zonas de riesgo.
      - `unclear` si dudas si autoriza implementar. En ese caso escribe en
        `clarification_question` la pregunta para el usuario.
    - `scope_size`: `bounded` si el trabajo es acotado; `large` si el cambio es
-     grande.
-   - `decisions_interdependent`: `true` si quedan **varias** decisiones abiertas
-     que se condicionan entre sí. Lista cada una en «Decisiones abiertas»; el
-     motor exige al menos 2. En otro caso, `false`.
+     grande. Solo sirve para estimar y dividir el trabajo: **no** abre ASDD.
+   - «Decisiones abiertas»: una viñeta por decisión que el usuario aún debe
+     tomar. Si de ella depende la implementación o un criterio de aceptación,
+     escríbelo: `- <decisión> — condiciona: <qué depende de ella>`. Esa es la
+     razón concreta que abre ASDD. Una decisión sin «condiciona» es
+     independiente y se queda en FTD.
+   - `decisions_interdependent`: `true` si quedan **varias** decisiones
+     abiertas que se condicionan entre sí. El motor exige al menos 2, cada una
+     con «condiciona». En otro caso, `false`.
    - `affected_paths`: lista inline (`[src/a/, src/b.go]`) con las rutas que
      probablemente se tocarán. El motor las cruza con `wiki/risk_zones.md`.
 4. **Ejecutar `intake triage`** con `--vault`. El motor asigna el carril y
@@ -61,9 +66,11 @@ debe existir: si no, `triage` falla en lugar de omitir las zonas de riesgo.
 - «Añade una columna al CSV de pedidos con el total que ya muestra la
   pantalla»: `yes`, `bounded`, `false` → **FTD**.
 - «Permite exportar pedidos por organización», cuando aún hay que decidir qué
-  pedidos ve cada rol (eso condiciona la consulta, el archivo y las pruebas):
-  `yes`, `decisions_interdependent: true` con esas decisiones listadas →
-  **ASDD**.
+  pedidos ve cada rol: `yes`, con «- Qué pedidos ve cada rol — condiciona: la
+  consulta, el archivo exportado y las pruebas de aceptación» → **ASDD**.
+- «Aplica el nuevo estilo de botón en las cuarenta pantallas»: `yes`,
+  `large`, sin decisiones abiertas → **FTD** dividido en tareas. El filtro de
+  riesgo pedirá revisión humana si el diff lo justifica.
 
 ## Reglas
 

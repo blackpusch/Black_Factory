@@ -34,8 +34,20 @@ y registra el motivo en `lane_reason`:
 | :--- | :--- | :--- |
 | `authorizes_change: no` | `CONSULTA` | Se responde; no pasa a construcción |
 | `authorizes_change: unclear` | `ACLARAR` | Se pregunta al usuario (`clarification_question`) |
-| `scope_size: large` o `decisions_interdependent: true` | `ASDD` | Especificación aprobada por el usuario antes del plan |
-| Cualquier otro caso (trabajo acotado) | `FTD` | Documento con alcance, tareas y evidencia |
+| Una decisión abierta con `— condiciona: …`, o `decisions_interdependent: true` | `ASDD` | Especificación aprobada por el usuario antes del plan |
+| Cualquier otro caso, **también `scope_size: large`** | `FTD` | Documento con alcance, tareas y evidencia; si es grande, dividido en tareas pequeñas |
+
+ASDD necesita una **razón concreta**: qué decisión queda por tomar y qué
+implementación o criterio de aceptación depende de ella. Se escribe en
+«Decisiones abiertas» como `- <decisión> — condiciona: <qué depende de
+ella>`, y el motivo del carril la cita. Una decisión sin «condiciona» es
+independiente y no abre una especificación. Con `decisions_interdependent:
+true`, cada decisión (al menos 2) debe decir qué condiciona.
+
+El tamaño (`scope_size`) sirve para estimar y dividir el trabajo, no para
+elegir carril: un cambio repetitivo en cuarenta pantallas sigue en FTD, y es
+[`6_Filtro_de_Riesgo`](../6_Filtro_de_Riesgo/README.md) quien exige revisión
+humana si el diff final lo justifica.
 
 Fuente: regla de decisión de `ericrisco/rsc-harness`
 ([`skills/suggest/SKILL.md`](https://github.com/ericrisco/rsc-harness/blob/main/skills/suggest/SKILL.md)).

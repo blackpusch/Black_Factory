@@ -37,8 +37,8 @@ Documentos generados (bóveda privada, fuera de Git):
 
 | Documento | Requisitos |
 | :--- | :--- |
-| FTD | `## Intent`, `## Scope` y `## Next` con contenido propio; al menos una tarea en `## Checklist`, cada una con «— comprobación»; las tareas `[x]` exigen `## Evidence`; `status: done` exige todas las tareas completadas |
-| Spec ASDD | Las 4 respuestas (`What the user can do`, `Expected result` con `Reference: …`, `What it must respect`, `How it proves it`) y `Out of scope`. En `Open decisions`, todas resueltas con «— resolución» y sin borrar las heredadas del WorkItem (`decisions_seeded`). Sin `--content-only`, además `status: approved` con `approved_by`, `approved_at` y un `approval_hash` que coincide con el contenido actual |
+| FTD | `## Intent`, `## Scope` y `## Next` con contenido propio; al menos una tarea en `## Checklist`, cada una con «— comprobación»; las tareas `[x]` exigen `## Evidence`; `status: done` exige todas las tareas completadas. Las decisiones independientes heredadas del WorkItem viajan a `## Scope` como `- [ ] Decisión: …` y deben quedar resueltas (`- [x] Decisión: … — resolución`) |
+| Spec ASDD | Las 4 respuestas (`What the user can do`, `Expected result` con `Reference: …`, `What it must respect`, `How it proves it`) y `Out of scope`. En `Open decisions`, todas resueltas con «— resolución» y sin borrar las heredadas del WorkItem (`decisions_seeded`). Las que condicionan algo se siembran como `- [ ] decisión (condiciona: …)`; el «— condiciona: …» del WorkItem no cuenta como resolución. Sin `--content-only`, además `status: approved` con `approved_by`, `approved_at` y un `approval_hash` que coincide con el contenido actual |
 | Ambos | Frontmatter OKF válido para `brain verify`, sin enlaces relativos rotos y sin violaciones G4 |
 
 La petición original citada (en un bloque fenced) no cuenta como contenido

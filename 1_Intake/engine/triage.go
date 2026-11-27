@@ -1,5 +1,11 @@
 package intake
 
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
 // Carriles posibles tras el triaje.
 const (
 	LaneFTD      = "FTD"      // trabajo acotado: alcance, tareas y evidencia.
@@ -15,10 +21,13 @@ type Decision struct {
 }
 
 // Classify aplica la regla de carril de Black Factory (derivada de
-// rsc-harness, skills/suggest): FTD por defecto si el trabajo es acotado;
-// ASDD si el cambio es grande o varias decisiones se condicionan entre sí;
-// CONSULTA si no se autoriza cambio; ACLARAR si la autorización es dudosa.
-// Presupone un WorkItem que ya superó Validate.
+// rsc-harness, skills/suggest). ASDD exige una razón concreta: una decisión
+// abierta que condiciona la implementación o un criterio de aceptación
+// («— condiciona: …»), o varias decisiones que se condicionan entre sí. El
+// tamaño no basta: un cambio grande sin decisiones abiertas es FTD y se
+// divide en tareas; la revisión humana la decide el diff final
+// (6_Filtro_de_Riesgo). CONSULTA si no se autoriza cambio; ACLARAR si la
+// autorización es dudosa. Presupone un WorkItem que ya superó Validate.
 func Classify(wi WorkItem) Decision {
 	switch wi.AuthorizesChange {
 	case AuthNo:
@@ -26,15 +35,32 @@ func Classify(wi WorkItem) Decision {
 	case AuthUnclear:
 		return Decision{LaneAclarar, "no está claro que el usuario autorice el cambio: " + wi.ClarificationQuestion}
 	}
-	large := wi.ScopeSize == ScopeLarge
-	inter := wi.DecisionsInterdependent == "true"
-	switch {
-	case large && inter:
-		return Decision{LaneASDD, "cambio grande con decisiones abiertas que se condicionan entre sí"}
-	case large:
-		return Decision{LaneASDD, "cambio grande"}
-	case inter:
-		return Decision{LaneASDD, "varias decisiones abiertas se condicionan entre sí"}
+	if wi.DecisionsInterdependent == "true" {
+		return Decision{LaneASDD, fmt.Sprintf("%d decisiones abiertas se condicionan entre sí (la primera: %s)", len(wi.OpenDecisions), wi.OpenDecisions[0])}
 	}
-	return Decision{LaneFTD, "trabajo acotado sin decisiones interdependientes"}
+	for _, d := range wi.OpenDecisions {
+		if what, dep, ok := ParseDecision(d); ok {
+			return Decision{LaneASDD, fmt.Sprintf("decisión abierta «%s» que condiciona: %s", what, dep)}
+		}
+	}
+	if wi.ScopeSize == ScopeLarge {
+		return Decision{LaneFTD, "cambio grande sin decisiones abiertas que condicionen la implementación: FTD dividido en tareas pequeñas; el filtro de riesgo decidirá la revisión humana según el diff"}
+	}
+	return Decision{LaneFTD, "trabajo acotado sin decisiones abiertas que condicionen la implementación"}
+}
+
+var reDecision = regexp.MustCompile(`(?i)^(.+?)\s*(?:—|–|--)\s*condiciona\s*:\s*(.+)$`)
+
+// MentionsDependency indica si una decisión intenta declarar una dependencia
+// («condiciona»), bien o mal formada.
+func MentionsDependency(s string) bool { return strings.Contains(strings.ToLower(s), "condiciona") }
+
+// ParseDecision separa una decisión abierta con dependencia explícita:
+// «<decisión> — condiciona: <implementación o criterio de aceptación>».
+func ParseDecision(s string) (what, dependsOn string, ok bool) {
+	m := reDecision.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil || strings.TrimSpace(m[1]) == "" || strings.TrimSpace(m[2]) == "" {
+		return "", "", false
+	}
+	return strings.TrimSpace(m[1]), strings.TrimSpace(m[2]), true
 }

@@ -30,8 +30,12 @@ const (
 	RouteHITL = "HITL"       // PR + aprobación de una persona
 )
 
-// MaxFastDiffBytes es el tamaño máximo de diff admitido en la vía rápida.
-const MaxFastDiffBytes = 100 * 1024
+// Límites de la vía rápida: el tamaño del cambio lo mide el diff final, no
+// el carril del triaje (FTD o ASDD).
+const (
+	MaxFastDiffBytes = 100 * 1024
+	MaxFastFiles     = 20
+)
 
 // reDB detecta archivos de base de datos o esquemas (G3).
 var reDB = regexp.MustCompile(`(?i)(\.(sql|sqlite3?|db|mdb|accdb|ddl)$|(^|/)(migrations?|schemas?|seeds?|db|database|prisma|alembic)(/|\.|$))`)
@@ -152,7 +156,7 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 		Base: d.Base, Head: d.Head, Dirty: d.Dirty, Cycle: d.Cycle, Notes: len(d.Notes)}
 
 	covers, cerr := docCovers(man.Doc)
-	r.Reasons, r.OutOfScope = rules(p, man.DocType, covers, cerr)
+	r.Reasons, r.OutOfScope = rules(p, covers, cerr)
 	for _, f := range forced {
 		if f = strings.TrimSpace(f); f != "" {
 			r.Forced = appendUnique(r.Forced, f)
@@ -168,7 +172,7 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 
 // rules aplica las reglas deterministas: devuelve los motivos de HITL y los
 // archivos fuera del alcance del documento.
-func rules(p reviewers.PacketInfo, docType string, covers []string, coversErr error) (reasons, outOfScope []string) {
+func rules(p reviewers.PacketInfo, covers []string, coversErr error) (reasons, outOfScope []string) {
 	add := func(s string) { reasons = appendUnique(reasons, s) }
 	if p.Tier >= 2 {
 		add("nivel de riesgo 2: " + strings.Join(p.TierReasons, "; "))
@@ -188,8 +192,8 @@ func rules(p reviewers.PacketInfo, docType string, covers []string, coversErr er
 	if len(db) > 0 {
 		add("base de datos o esquema (G3): " + strings.Join(db, ", "))
 	}
-	if docType != "ftd" {
-		add(fmt.Sprintf("cambio ASDD (%s): la vía rápida es solo para FTD", docType))
+	if n := len(p.ChangedFiles); n > MaxFastFiles {
+		add(fmt.Sprintf("cambio extenso (%d archivos; máximo de la vía rápida %d)", n, MaxFastFiles))
 	}
 	if p.DiffTruncated || p.DiffBytes > MaxFastDiffBytes {
 		add(fmt.Sprintf("diff grande (%d bytes; máximo de la vía rápida %d)", p.DiffBytes, MaxFastDiffBytes))
