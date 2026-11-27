@@ -99,7 +99,7 @@ go build -o ../build ./cmd/build        # Windows: go build -o ..\build.exe .\cm
 
 cd ../..
 3_Builder/build plan 0_Brain/vault/projects/<p>/specs/<slug>.md                    # solo ASDD
-3_Builder/build task 0_Brain/vault/projects/<p>/ftd/<slug>.md --repo /ruta/al/repo [--branch bf/otra]
+3_Builder/build task 0_Brain/vault/projects/<p>/ftd/<slug>.md --repo /ruta/al/repo [--branch bf/otra] [--from <rama>]   # --from: partir del trabajo de un FTD promovido
 3_Builder/build ready GengiSWAP/gengis_task/<slug>
 GengiSWAP/gengis plan GengiSWAP/gengis_task/<slug> --root "$PWD/GengiSWAP"
 3_Builder/build evidence GengiSWAP/gengis_task/<slug>

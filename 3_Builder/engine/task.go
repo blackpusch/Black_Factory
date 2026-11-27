@@ -47,6 +47,7 @@ type TaskOptions struct {
 	TasksRoot    string // carpeta donde se crea <slug>/ (p. ej. GengiSWAP/gengis_task)
 	WorktreeRoot string // carpeta de worktrees (por defecto <repo>/../<repo>.worktrees)
 	Branch       string // rama nueva del build (por defecto bf/<slug>); no debe existir
+	From         string // opcional: la rama nueva parte de este ref (p. ej. la rama de un FTD promovido); la base de revisión sigue siendo su merge-base con HEAD
 	Now          time.Time
 }
 
@@ -109,6 +110,10 @@ func Task(o TaskOptions) (TaskResult, error) {
 	}
 
 	slug := strings.TrimSuffix(filepath.Base(o.DocPath), ".md")
+	if strings.TrimSpace(o.From) != "" {
+		// Tras una promoción, el FTD ya ocupa bf/<slug>, su worktree y su tarea.
+		slug += "-asdd"
+	}
 	branch := strings.TrimSpace(o.Branch)
 	if branch == "" {
 		branch = "bf/" + slug
@@ -168,7 +173,28 @@ func Task(o TaskOptions) (TaskResult, error) {
 		cleanupTmp()
 		return TaskResult{}, err
 	}
-	if _, err := git(top, "worktree", "add", "-b", branch, wt, baseCommit); err != nil {
+	start := baseCommit
+	if from := strings.TrimSpace(o.From); from != "" {
+		// Conserva el trabajo de from, pero la revisión cubre todo lo que
+		// añade respecto a la rama principal (incluido ese trabajo previo).
+		if start, err = git(top, "rev-parse", "--verify", from+"^{commit}"); err != nil {
+			cleanupTmp()
+			return TaskResult{}, fmt.Errorf("--from %q no es un commit o rama válidos", from)
+		}
+		switch {
+		case start == baseCommit:
+			cleanupTmp()
+			return TaskResult{}, fmt.Errorf("HEAD del repo es la propia rama --from %q: haz checkout de la rama principal para que la revisión incluya el trabajo previo", from)
+		case func() bool { _, err := git(top, "merge-base", "--is-ancestor", start, baseCommit); return err == nil }():
+			start = baseCommit // el trabajo previo ya está integrado en HEAD
+		default:
+			if baseCommit, err = git(top, "merge-base", start, baseCommit); err != nil {
+				cleanupTmp()
+				return TaskResult{}, fmt.Errorf("--from %q no comparte historia con HEAD", from)
+			}
+		}
+	}
+	if _, err := git(top, "worktree", "add", "-b", branch, wt, start); err != nil {
 		cleanupTmp()
 		return TaskResult{}, err
 	}

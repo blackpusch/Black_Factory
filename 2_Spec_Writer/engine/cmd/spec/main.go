@@ -66,6 +66,8 @@ func run(args []string, e env) int {
 		return cmdGate(args[1:], e)
 	case "approve":
 		return cmdApprove(args[1:], e)
+	case "promote":
+		return cmdPromote(args[1:], e)
 	case "-h", "--help", "help":
 		usage(e.out)
 		return exitOK
@@ -82,6 +84,7 @@ Subcomandos:
   new      Genera el documento FTD o la spec ASDD de un WorkItem triado en la bóveda de 0_Brain
   gate     Comprueba un documento (secciones, evidencia, 4 respuestas, decisiones, aprobación, G4)
   approve  Registra la aprobación humana de una spec ASDD (solo en terminal interactiva)
+  promote  Promueve un FTD en curso a spec ASDD (mismo WorkItem; conserva el trabajo hecho)
 
 Códigos de salida: 0 ok, 1 error o gate fallido, 2 uso incorrecto.
 `)
@@ -209,5 +212,29 @@ func cmdApprove(args []string, e env) int {
 		return exitError
 	}
 	fmt.Fprintf(e.out, "%s: aprobada por %s\n", pos[0], *by)
+	return exitOK
+}
+
+func cmdPromote(args []string, e env) int {
+	flags, pos := splitArgs(args, map[string]bool{"workitem": true, "decision": true, "contradicts": true})
+	fs := flag.NewFlagSet("promote", flag.ContinueOnError)
+	fs.SetOutput(e.errOut)
+	wi := fs.String("workitem", "", "WorkItem del FTD")
+	decision := fs.String("decision", "", "«<decisión> — condiciona: <qué depende de ella>»")
+	contradicts := fs.String("contradicts", "", "decisión previa que el cambio contradice")
+	if err := fs.Parse(flags); err != nil || len(pos) != 1 || *wi == "" || *decision == "" || *contradicts == "" {
+		fmt.Fprintln(e.errOut, `uso: spec promote <ftd.md> --workitem <WI.md> --decision "<decisión> — condiciona: <qué depende>" --contradicts "<decisión previa>"`)
+		return exitUsage
+	}
+	res, err := specwriter.Promote(specwriter.PromoteOptions{FTDPath: pos[0], WorkItemPath: *wi, Decision: *decision, Contradicts: *contradicts, Now: e.now()})
+	if err != nil {
+		fmt.Fprintln(e.errOut, "error:", err)
+		return exitError
+	}
+	fmt.Fprintf(e.out, "Spec: %s\nFTD promovido: %s (%d tarea(s) hechas conservadas", res.Spec, res.FTD, res.DoneTasks)
+	if res.PriorBranch != "" {
+		fmt.Fprintf(e.out, "; rama %s", res.PriorBranch)
+	}
+	fmt.Fprintln(e.out, ")\nSiguiente: completa la spec, resuelve la decisión con el autor y aprueba con spec approve; después build plan y build task --from <rama>.")
 	return exitOK
 }

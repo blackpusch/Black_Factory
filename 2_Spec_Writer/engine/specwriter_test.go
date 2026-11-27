@@ -429,3 +429,90 @@ func TestFTDCarriesIndependentDecisions(t *testing.T) {
 		t.Fatalf("resuelta: %+v", r.Issues)
 	}
 }
+
+func TestPromoteFTDToSpecKeepsWork(t *testing.T) {
+	vault := newVault(t)
+	wi := triagedWI(t, "Columna margen en el export", "Añade la columna margen al export de pedidos",
+		map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "false", "affected_paths": "[src/export/]"})
+	ftd, err := New(NewOptions{WorkItemPath: wi, Vault: vault, Project: "pedidos", Author: "Ana", Branch: "bf/columna-margen-en-el-export", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaceSection(t, ftd, "## Intent", "Exponer el margen.")
+	replaceSection(t, ftd, "## Scope", "Dentro: columna margen.")
+	replaceSection(t, ftd, "## Checklist", "- [x] Añadir columna margen — el CSV tiene la cabecera margen\n- [ ] Documentar columna — README actualizado")
+	replaceSection(t, ftd, "## Evidence", "- Añadir columna margen: `grep -q margen out.csv` → código de salida 0 (gengis 01, intento 1, commit abc)")
+	replaceSection(t, ftd, "## Next", "Documentar.")
+	dec := "Quién puede ver el margen — condiciona: el filtro de la consulta y las pruebas de aceptación por rol"
+	bad := []PromoteOptions{
+		{FTDPath: ftd, WorkItemPath: wi, Decision: "Quién ve el margen", Contradicts: "x"},
+		{FTDPath: ftd, WorkItemPath: wi, Decision: dec},
+	}
+	for _, o := range bad {
+		o.Now = now
+		if _, err := Promote(o); err == nil {
+			t.Fatalf("debía fallar: %+v", o)
+		}
+	}
+	res, err := Promote(PromoteOptions{FTDPath: ftd, WorkItemPath: wi, Decision: dec, Contradicts: "wiki/decisiones.md: solo finanzas ve márgenes", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.DoneTasks != 1 || res.PriorBranch != "bf/columna-margen-en-el-export" || !strings.HasSuffix(res.Spec, filepath.Join("pedidos", "specs", "columna-margen-en-el-export.md")) {
+		t.Fatalf("%+v", res)
+	}
+	// Mismo WorkItem, ahora ASDD, con la decisión y la nota.
+	w, err := intake.Load(wi)
+	if err != nil || w.Lane != intake.LaneASDD || len(w.OpenDecisions) != 1 || !strings.Contains(w.Raw, "Promovido de FTD a ASDD") {
+		t.Fatalf("WorkItem: %+v %v", w, err)
+	}
+	if issues := intake.Validate(w); len(issues) > 0 {
+		t.Fatalf("el WorkItem debe seguir válido: %v", issues)
+	}
+	// La spec trae la decisión, la decisión contradicha y el trabajo hecho.
+	raw, _ := os.ReadFile(res.Spec)
+	s := string(raw)
+	for _, want := range []string{"- [ ] Quién puede ver el margen (condiciona: el filtro de la consulta", "decisions_seeded: 1", "Exponer el margen.",
+		"solo finanzas ve márgenes", "- Añadir columna margen — el CSV tiene la cabecera margen", "grep -q margen out.csv",
+		`prior_branch: "bf/columna-margen-en-el-export"`, "build task --from"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("falta %q en la spec:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "Documentar columna") {
+		t.Fatal("las tareas pendientes no son trabajo hecho")
+	}
+	// El FTD queda promovido y ya no pasa su gate.
+	if r := mustGate(t, ftd, false); r.OK || !hasIssue(r, "status") {
+		t.Fatalf("FTD promovido: %+v", r)
+	}
+	if _, err := Promote(PromoteOptions{FTDPath: ftd, WorkItemPath: wi, Decision: dec, Contradicts: "x", Now: now}); err == nil {
+		t.Fatal("no se promueve dos veces")
+	}
+	// La spec solo se aprueba resolviendo la decisión.
+	for h, c := range map[string]string{"## Expected result": "CSV con margen.\nReference: ejemplo aprobado.", "## Out of scope": "Excel."} {
+		replaceSection(t, res.Spec, h, c)
+	}
+	// El material del FTD va citado: no basta, el autor escribe su contenido.
+	if r := mustGate(t, res.Spec, true); !hasIssue(r, "## How it proves it") || !hasIssue(r, "## What it must respect") {
+		t.Fatalf("el material citado no cuenta como contenido propio: %+v", r.Issues)
+	}
+	raw, _ = os.ReadFile(res.Spec)
+	s = string(raw)
+	for h, c := range map[string]string{"## What the user can do": "Finanzas descarga el margen.", "## What it must respect": "La restricción de márgenes por rol.", "## How it proves it": "Test de acceso por rol."} {
+		s = strings.Replace(s, h+"\n", h+"\n\n"+c+"\n", 1)
+	}
+	os.WriteFile(res.Spec, []byte(s), 0o644)
+	if r := mustGate(t, res.Spec, true); r.OK || !hasIssue(r, "## Open decisions") {
+		t.Fatalf("decisión sin resolver: %+v", r)
+	}
+	raw, _ = os.ReadFile(res.Spec)
+	os.WriteFile(res.Spec, []byte(strings.Replace(string(raw), "- [ ] Quién puede ver el margen (condiciona: el filtro de la consulta y las pruebas de aceptación por rol)",
+		"- [x] Quién puede ver el margen (condiciona: el filtro de la consulta y las pruebas de aceptación por rol) — solo finanzas", 1)), 0o644)
+	if r := mustGate(t, res.Spec, true); !r.OK {
+		t.Fatalf("spec promovida completa: %+v", r.Issues)
+	}
+	if rep, _ := brain.ValidateVault(vault); !rep.OK {
+		t.Fatalf("la bóveda debe seguir válida: %+v", rep.Issues)
+	}
+}

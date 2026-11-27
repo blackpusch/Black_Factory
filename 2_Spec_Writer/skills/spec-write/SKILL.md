@@ -69,6 +69,14 @@ Códigos de salida: `0` ok, `1` error o gate fallido, `2` uso incorrecto. Sin
 5. **Entregar a `3_Builder`** solo si `spec gate <doc>` (sin `--content-only`)
    da OK.
 
+## Promoción durante la construcción
+
+Si `3_Builder` descubre que el FTD contradice una decisión registrada en
+0_Brain, detén la construcción y ejecuta `spec promote` (ver README) con la
+decisión concreta («— condiciona: …») y la referencia a la decisión previa.
+Después completa la spec, pregunta al autor solo esa decisión y sigue el
+carril ASDD (`spec approve`, `build plan`, `build task --from <prior_branch>`).
+
 ## Reglas
 
 - **Nunca ejecutes `spec approve`**, ni lo simules con una pseudo-terminal, ni

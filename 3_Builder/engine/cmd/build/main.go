@@ -125,16 +125,17 @@ func findRepoRoot() (string, error) {
 }
 
 func cmdTask(args []string, out, errOut io.Writer, now func() time.Time) int {
-	flags, pos := splitArgs(args, map[string]bool{"repo": true, "tasks-root": true, "worktree-root": true, "branch": true})
+	flags, pos := splitArgs(args, map[string]bool{"repo": true, "tasks-root": true, "worktree-root": true, "branch": true, "from": true})
 	fs := flag.NewFlagSet("task", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	repo := fs.String("repo", "", "repositorio destino")
 	tasksRoot := fs.String("tasks-root", "", "carpeta de tareas gengis (por defecto <raíz>/GengiSWAP/gengis_task)")
 	wtRoot := fs.String("worktree-root", "", "carpeta de worktrees (por defecto <repo>/../<repo>.worktrees)")
 	branch := fs.String("branch", "", "rama nueva del build (por defecto bf/<slug>; no debe existir)")
+	from := fs.String("from", "", "la rama nueva parte de este ref (p. ej. la rama de un FTD promovido)")
 	asJSON := fs.Bool("json", false, "salida JSON")
 	if err := fs.Parse(flags); err != nil || len(pos) != 1 || *repo == "" {
-		fmt.Fprintln(errOut, "uso: build task <ftd.md|plan.md> --repo R [--branch B] [--tasks-root D] [--worktree-root W] [--json]")
+		fmt.Fprintln(errOut, "uso: build task <ftd.md|plan.md> --repo R [--branch B] [--from REF] [--tasks-root D] [--worktree-root W] [--json]")
 		return exitUsage
 	}
 	if *tasksRoot == "" {
@@ -145,7 +146,7 @@ func cmdTask(args []string, out, errOut io.Writer, now func() time.Time) int {
 		}
 		*tasksRoot = filepath.Join(root, "GengiSWAP", "gengis_task")
 	}
-	res, err := builder.Task(builder.TaskOptions{DocPath: pos[0], Repo: *repo, TasksRoot: *tasksRoot, WorktreeRoot: *wtRoot, Branch: *branch, Now: now()})
+	res, err := builder.Task(builder.TaskOptions{DocPath: pos[0], Repo: *repo, TasksRoot: *tasksRoot, WorktreeRoot: *wtRoot, Branch: *branch, From: *from, Now: now()})
 	if err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError

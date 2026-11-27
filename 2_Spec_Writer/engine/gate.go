@@ -81,7 +81,9 @@ func Gate(path string, contentOnly bool) (Report, error) {
 	switch doc.Meta.Type {
 	case TypeFTD:
 		requireSections(secs, FTDSections, add)
-		if doc.Meta.Status != StatusInProgress && doc.Meta.Status != StatusDone {
+		if doc.Meta.Status == StatusPromoted {
+			add("status", "FTD promovido a spec ASDD ("+strings.Trim(doc.Meta.Extra["promoted_to"], `"`)+"): se construye desde la spec y su plan")
+		} else if doc.Meta.Status != StatusInProgress && doc.Meta.Status != StatusDone {
 			add("status", "valor no permitido (in-progress | done): "+doc.Meta.Status)
 		}
 		for _, h := range []string{"## Intent", "## Scope", "## Next"} {

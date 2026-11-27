@@ -458,3 +458,40 @@ func TestReadyIgnoresAngleTextInDescriptionAndChecksDuplicateIDs(t *testing.T) {
 		t.Fatalf("IDs duplicados: %v", out)
 	}
 }
+
+func TestTaskFromKeepsPriorWorkAndReviewBase(t *testing.T) {
+	vault, repo := newVault(t), newRepo(t)
+	main, _ := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	// Trabajo previo en otra rama (p. ej. la de un FTD promovido).
+	runGit(t, repo, "checkout", "-q", "-b", "bf/previo")
+	os.WriteFile(filepath.Join(repo, "src", "export", "orders.txt"), []byte("id,margen\n"), 0o644)
+	runGit(t, repo, "commit", "-qam", "trabajo previo")
+	prev, _ := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	runGit(t, repo, "checkout", "-q", "-")
+	doc := readyFTD(t, vault)
+	res, err := Task(TaskOptions{DocPath: doc, Repo: repo, TasksRoot: filepath.Join(t.TempDir(), "gt"), WorktreeRoot: filepath.Join(t.TempDir(), "wt"), From: "bf/previo", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, _ := exec.Command("git", "-C", res.Worktree, "rev-parse", "HEAD").Output()
+	if string(head) != string(prev) {
+		t.Fatal("el worktree debe partir del trabajo previo")
+	}
+	var man Manifest
+	raw, _ := os.ReadFile(filepath.Join(res.TaskDir, "build.json"))
+	json.Unmarshal(raw, &man)
+	if man.BaseCommit != strings.TrimSpace(string(main)) {
+		t.Fatalf("la base de revisión debe ser el merge-base con HEAD (incluye el trabajo previo en la revisión): %s", man.BaseCommit)
+	}
+	if _, err := Task(TaskOptions{DocPath: doc, Repo: repo, TasksRoot: t.TempDir(), WorktreeRoot: t.TempDir(), Branch: "bf/otra", From: "no-existe", Now: now}); err == nil {
+		t.Fatal("--from inexistente")
+	}
+	if res.Branch != "bf/total-en-el-csv-de-pedidos-asdd" || !strings.HasSuffix(res.TaskDir, "-asdd") {
+		t.Fatalf("con --from los nombres por defecto no chocan con los del FTD: %+v", res)
+	}
+	// HEAD en la propia rama --from: la revisión excluiría el trabajo previo.
+	runGit(t, repo, "checkout", "-q", "bf/previo")
+	if _, err := Task(TaskOptions{DocPath: doc, Repo: repo, TasksRoot: t.TempDir(), WorktreeRoot: t.TempDir(), Branch: "bf/x2", From: "bf/previo", Now: now}); err == nil || !strings.Contains(err.Error(), "rama principal") {
+		t.Fatalf("HEAD = --from: %v", err)
+	}
+}

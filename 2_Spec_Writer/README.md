@@ -54,6 +54,37 @@ ligada al contenido aprobado (`approval_hash`, SHA-256 del cuerpo):
 
 La autoría real de la aprobación se audita en la revisión humana del PR.
 
+## Promoción de FTD a ASDD (`spec promote`)
+
+Un FTD puede descubrir durante la construcción que el cambio contradice una
+decisión ya registrada en 0_Brain (por ejemplo, añadir una columna que el Brain
+restringe a ciertos roles). Entonces no se reinicia: se **promueve**.
+
+```text
+2_Spec_Writer/spec promote <ftd.md> --workitem <WI.md> \
+  --decision "Quién puede ver el margen — condiciona: el filtro de la consulta y las pruebas por rol" \
+  --contradicts "wiki/decisiones.md: solo finanzas ve márgenes"
+```
+
+- Conserva el **mismo WorkItem**: le añade la decisión y una nota de triaje, y
+  lo vuelve a triar con el motor de `1_Intake` (debe dar ASDD).
+- Crea la spec con ese WorkItem y lleva a ella, **citados** (en bloques
+  fenced), el Intent del FTD, la decisión contradicha («What it must
+  respect») y las tareas hechas con su evidencia («How it proves it»), además
+  de la rama con el trabajo previo (`prior_branch`). Lo citado es contexto:
+  el autor sigue teniendo que escribir el contenido de cada sección.
+- El autor recibe una pregunta concreta: la decisión sembrada en «Open
+  decisions», que debe resolverse antes de `spec approve`.
+- El FTD queda con `status: promoted` y `promoted_to`; su gate falla, así que
+  ya no se construye desde él.
+- El plan de la spec se construye con `build task <plan> --from
+  <prior_branch>` desde la rama principal: la rama nueva parte del trabajo
+  previo y la revisión cubre también ese trabajo. Con `--from`, la rama, el
+  worktree y la tarea llevan el sufijo `-asdd` para no chocar con los del FTD
+  (cuyo worktree y tarea se pueden retirar; su rama se conserva).
+
+El tamaño nunca justifica una promoción; solo una decisión que condiciona algo.
+
 ## Compilación y uso
 
 ```bash

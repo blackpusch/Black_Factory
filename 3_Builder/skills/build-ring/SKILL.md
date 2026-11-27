@@ -63,6 +63,16 @@ Códigos de salida: `0` ok, `1` error o no listo, `2` uso incorrecto.
 6. Comprueba que el documento sigue pasando `spec gate` y entrega a
    `4_Revisores`.
 
+## Si el código contradice una decisión previa
+
+Si al leer el código o 0_Brain descubres que el FTD contradice una decisión ya
+registrada (permisos, contratos, datos restringidos…), **detente**: no lo
+resuelvas por tu cuenta ni amplíes el alcance. Promueve el FTD con `spec
+promote` (skill `spec-write`): conserva el WorkItem y el trabajo hecho, y el
+autor recibe una pregunta concreta. Tras aprobar la spec y generar el plan,
+construye con `build task <plan> --repo R --from <prior_branch>` desde la
+rama principal (la tarea nueva lleva el sufijo `-asdd`).
+
 ## Reglas
 
 - No marques tareas `[x]` a mano ni escribas evidencia que no venga del motor
