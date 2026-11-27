@@ -131,9 +131,9 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 		args = []string{"-p", "--output-format", "json", "--setting-sources", "user", "--no-session-persistence"}
 		if req.Edit {
 			args = append(args, "--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write,Grep,Glob",
-				"--disallowedTools", "Bash,WebFetch,WebSearch,NotebookEdit")
+				"--disallowedTools", "Bash,WebFetch,WebSearch,NotebookEdit,Agent,Task")
 		} else {
-			args = append(args, "--allowedTools", "Read,Grep,Glob", "--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch")
+			args = append(args, "--allowedTools", "Read,Grep,Glob", "--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Agent,Task")
 		}
 		for _, d := range req.AddDirs {
 			args = append(args, "--add-dir", d)
@@ -141,6 +141,10 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 		if a.Model != "" {
 			args = append(args, "--model", a.Model)
 		}
+		// Aislamiento de la configuración del usuario sin perder el OAuth de la
+		// suscripción (--bare lo perdería): sin MCP, sin hooks (de settings ni de
+		// plugins) y sin skills ni comandos de plugins.
+		args = append(args, ClaudeIsolationFlags...)
 	case "codex":
 		sandbox := "read-only"
 		if req.Edit {
@@ -156,12 +160,13 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 		if a.Effort != "" {
 			args = append(args, "-c", "model_reasoning_effort="+a.Effort)
 		}
-		args = append(args, "-")
+		// Sin $CODEX_HOME/config.toml (MCP, notify, perfiles); la autenticación se mantiene.
+		args = append(args, "--ignore-user-config", "-")
 	case "agy":
 		// Sin --mode, el modo sin terminal deniega automáticamente cualquier
 		// escritura: es el modo de solo lectura. (--mode plan no responde: escribe
 		// un plan en un archivo aparte.)
-		args = []string{"-p", req.Prompt, "--output-format", "json"}
+		args = []string{"-p", req.Prompt, "--output-format", "json", "--settings", AgyIsolationSettings}
 		if req.Edit {
 			args = append(args, "--mode", "accept-edits")
 		}
@@ -186,6 +191,9 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 	cmd.Dir = req.WorkDir
 	return cmd, stdin, nil
 }
+
+// ClaudeIsolationFlags aísla a claude -p de los MCP, hooks y skills del usuario.
+var ClaudeIsolationFlags = []string{"--strict-mcp-config", "--settings", `{"disableAllHooks":true}`, "--disable-slash-commands"}
 
 // Run ejecuta la CLI y devuelve la respuesta del agente y su consumo.
 func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error) {

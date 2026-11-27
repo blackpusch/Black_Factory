@@ -107,6 +107,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	pin := fs.String("pin", "", "retro: fija una lección (confianza máxima)")
 	discard := fs.String("discard", "", "retro: descarta una lección (no se inyecta)")
 	activate := fs.String("activate", "", "retro: reactiva una lección")
+	strict := fs.Bool("strict", false, "check: falla si la configuración de usuario tiene avisos o riesgos")
+	allowUserConfig := fs.Bool("allow-user-config", false, "run/resume: continúa aunque la configuración de usuario tenga riesgos")
 	var tests multi
 	fs.Var(&tests, "test", "prueba del proyecto para gate integrate (repetible)")
 	var pos []string
@@ -144,7 +146,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		return exitOK
 	}
 	if sub == "retro" {
-		return retro(ctx, cfg, *workdir, pos, out, errOut)
+		return retro(ctx, cfg, *workdir, pos, *allowUserConfig, out, errOut)
 	}
 	agents, err := orchestrator.BuildAgents(cfg)
 	if err != nil {
@@ -169,11 +171,24 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		} else {
 			fmt.Fprintln(out, "AVISO: enforce_distinct_reviewer_family está desactivado; no se comprueban las familias")
 		}
+		provs := orchestrator.Providers(agents, fallbacks)
+		if ra, err := orchestrator.BuildRoleAgent(cfg, "retro", "intake"); err == nil {
+			provs = orchestrator.Providers(map[string]orchestrator.Agent{"retro": ra}, agents, fallbacks)
+		}
+		findings := append(orchestrator.AuditEnv(os.Environ()), orchestrator.AuditUserConfig("", provs)...)
+		warn, risk := orchestrator.PrintAudit(out, findings)
+		if *strict && warn+risk > 0 {
+			fmt.Fprintf(errOut, "--strict: %d aviso(s) y %d riesgo(s) en la configuración de usuario\n", warn, risk)
+			return exitError
+		}
 		return exitOK
 	}
 	if *repo == "" {
 		fmt.Fprintln(errOut, "falta --repo")
 		return exitUsage
+	}
+	if !auditGate(orchestrator.Providers(agents, fallbacks), *allowUserConfig, errOut) {
+		return exitError
 	}
 	if *workdir == "" {
 		abs, _ := filepath.Abs(*repo)
@@ -250,7 +265,7 @@ func lessonStatus(dir string, pos []string, pin, discard, activate string, out, 
 	return exitOK
 }
 
-func retro(ctx context.Context, cfg orchestrator.Config, dir string, pos []string, out, errOut io.Writer) int {
+func retro(ctx context.Context, cfg orchestrator.Config, dir string, pos []string, allowUserConfig bool, out, errOut io.Writer) int {
 	if dir == "" && len(pos) == 1 {
 		dir = pos[0]
 	}
@@ -263,6 +278,9 @@ func retro(ctx context.Context, cfg orchestrator.Config, dir string, pos []strin
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
 	}
+	if !auditGate(orchestrator.Providers(map[string]orchestrator.Agent{"retro": agent}), allowUserConfig, errOut) {
+		return exitError
+	}
 	res, err := orchestrator.Retro(ctx, orchestrator.RetroOptions{WorkDir: dir, Agent: agent, Log: errOut})
 	js, _ := json.MarshalIndent(res, "", "  ")
 	fmt.Fprintln(out, string(js))
@@ -272,4 +290,23 @@ func retro(ctx context.Context, cfg orchestrator.Config, dir string, pos []strin
 	}
 	fmt.Fprintln(errOut, "vista:", filepath.Join(dir, "lecciones.md"))
 	return exitOK
+}
+
+// auditGate muestra los avisos y riesgos de la configuración heredada por los
+// agentes (lo neutralizado no se repite) y se niega a seguir si hay riesgos.
+func auditGate(providers []string, allow bool, errOut io.Writer) bool {
+	var notable []orchestrator.AuditFinding
+	for _, f := range append(orchestrator.AuditEnv(os.Environ()), orchestrator.AuditUserConfig("", providers)...) {
+		if f.Level != orchestrator.AuditInfo {
+			notable = append(notable, f)
+		}
+	}
+	if len(notable) == 0 {
+		return true
+	}
+	if _, risk := orchestrator.PrintAudit(errOut, notable); risk > 0 && !allow {
+		fmt.Fprintln(errOut, "error: la configuración heredada por los agentes tiene riesgos (revísala con bf check, o usa --allow-user-config)")
+		return false
+	}
+	return true
 }

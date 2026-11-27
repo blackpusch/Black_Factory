@@ -228,8 +228,11 @@ func TestCLIAgentCommands(t *testing.T) {
 		{CLIAgent{Provider: "claude"}, false, "--setting-sources user --no-session-persistence --allowedTools Read,Grep,Glob --disallowedTools Bash,Edit,Write"},
 		{CLIAgent{Provider: "codex"}, true, "exec --json --skip-git-repo-check --sandbox workspace-write -C /w"},
 		{CLIAgent{Provider: "codex"}, false, "--sandbox read-only"},
-		{CLIAgent{Provider: "agy", Model: "gemini-pro"}, false, "-p hola --output-format json --add-dir /x --model gemini-pro"},
+		{CLIAgent{Provider: "codex"}, false, "--ignore-user-config -"},
+		{CLIAgent{Provider: "claude"}, false, `--strict-mcp-config --settings {"disableAllHooks":true} --disable-slash-commands`},
+		{CLIAgent{Provider: "agy", Model: "gemini-pro"}, false, "-p hola --output-format json --settings {\"permissions\":{\"allow\":[]}} --add-dir /x --model gemini-pro"},
 		{CLIAgent{Provider: "agy"}, true, "--mode accept-edits"},
+		{CLIAgent{Provider: "agy"}, false, `--settings {"permissions":{"allow":[]}}`},
 	} {
 		req := AgentRequest{WorkDir: "/w", Prompt: "hola", Edit: c.edit}
 		if !c.edit {
