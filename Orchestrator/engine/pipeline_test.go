@@ -310,6 +310,10 @@ func TestParseOutputUsageAndQuota(t *testing.T) {
 	if txt != "ok" || u.Input != 100 || u.CacheRead != 80 || u.Reasoning != 2 {
 		t.Fatalf("codex: %q %+v", txt, u)
 	}
+	_, _, perr = parseOutput("claude", `{"result":"You've hit your 5-hour limit · resets 11am (America/Bogota)","is_error":true,"subtype":"success"}`)
+	if !errors.Is(quotaErr("claude", "spec", perr), ErrQuota) {
+		t.Fatalf("el límite de 5 horas de Claude es cuota: %q", perr)
+	}
 	_, _, perr = parseOutput("agy", `{"status":"ERROR","response":"","error":"Individual quota reached. Resets in 1h2m10s.","usage":{"input_tokens":0}}`)
 	if err := quotaErr("agy", "reviewer:quality", perr); !errors.Is(err, ErrQuota) {
 		t.Fatalf("la cuota agotada debe reconocerse: %v", err)

@@ -58,7 +58,7 @@ type AgentResult struct {
 // ErrQuota indica que el proveedor rechazó la petición por cuota o límite de uso.
 var ErrQuota = errors.New("cuota o límite de uso agotado")
 
-var reQuota = regexp.MustCompile(`(?i)(quota|rate.?limit|usage limit|limit reached|too many requests|\b429\b|credit balance|insufficient.?credit|resets? in|out of credits|overloaded)`)
+var reQuota = regexp.MustCompile(`(?i)(quota|rate.?limit|usage limit|limit reached|too many requests|\b429\b|credit balance|insufficient.?credit|resets? in|resets? \d|hit your .{0,30}limit|out of credits|overloaded)`)
 
 // quotaErr envuelve un mensaje de error del proveedor como ErrQuota si lo es.
 func quotaErr(name, role, msg string) error {
