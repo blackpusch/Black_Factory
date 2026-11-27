@@ -1,0 +1,295 @@
+package reviewers
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	builder "blackfactory/builder"
+)
+
+var now = time.Date(2026, 11, 26, 18, 0, 0, 0, time.UTC)
+
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+// fixture crea repo + worktree en rama nueva + carpeta de tarea con build.json,
+// y aplica `files` (ruta → contenido) como commit del build en el worktree.
+func fixture(t *testing.T, files map[string]string) (taskDir, wt string) {
+	t.Helper()
+	base := t.TempDir()
+	repo := filepath.Join(base, "app")
+	os.MkdirAll(repo, 0o755)
+	os.WriteFile(filepath.Join(repo, "README.md"), []byte("app\n"), 0o644)
+	runGit(t, repo, "init", "-q")
+	runGit(t, repo, "config", "user.email", "t@t")
+	runGit(t, repo, "config", "user.name", "t")
+	runGit(t, repo, "config", "commit.gpgsign", "false")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-qm", "init")
+	wt = filepath.Join(base, "wt")
+	runGit(t, repo, "worktree", "add", "-q", "-b", "bf/x", wt)
+	for p, c := range files {
+		os.MkdirAll(filepath.Dir(filepath.Join(wt, p)), 0o755)
+		os.WriteFile(filepath.Join(wt, p), []byte(c), 0o644)
+	}
+	if len(files) > 0 {
+		runGit(t, wt, "add", "-A")
+		runGit(t, wt, "commit", "-qm", "gengis: x/01 intento 1")
+	}
+	taskDir = filepath.Join(base, "task")
+	os.MkdirAll(taskDir, 0o755)
+	baseCommit, _ := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	js, _ := json.Marshal(builder.Manifest{Doc: "/vault/projects/p/ftd/x.md", DocType: "ftd", Repo: repo, Worktree: wt, Branch: "bf/x", BaseCommit: strings.TrimSpace(string(baseCommit))})
+	os.WriteFile(filepath.Join(taskDir, "build.json"), js, 0o644)
+	return taskDir, wt
+}
+
+// emptyVault crea una bóveda mínima con un catálogo de zonas de riesgo (sin zonas).
+func emptyVault(t *testing.T) string {
+	t.Helper()
+	v := t.TempDir()
+	os.MkdirAll(filepath.Join(v, "wiki"), 0o755)
+	os.WriteFile(filepath.Join(v, "wiki", "risk_zones.md"), []byte("| ID | P | Rutas | Nivel |\n"), 0o644)
+	return v
+}
+
+func TestPacketTiersAndRequiredReviewers(t *testing.T) {
+	cases := []struct {
+		name     string
+		files    map[string]string
+		tier     int
+		required string
+	}{
+		{"sin cambios", nil, 0, ""},
+		{"solo documentación", map[string]string{"docs/guia.md": "x"}, 0, ""},
+		{"código ordinario", map[string]string{"src/export.go": "package x"}, 1, "quality"},
+		{"ruta de auth", map[string]string{"src/auth/login.go": "package auth"}, 2, "security,quality"},
+		{"migración", map[string]string{"db/migrations/001.sql": "create table x();"}, 2, "security,quality"},
+		{"CI", map[string]string{".github/workflows/ci.yml": "on: push"}, 2, "security,quality"},
+		{"interfaz", map[string]string{"web/components/Boton.tsx": "export {}"}, 1, "quality,ux,ui"},
+		{"secreto en el diff", map[string]string{"src/conf.go": `var dsn = "postgres://admin:hunter2@db:5432/app"`}, 2, "security,quality"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			task, _ := fixture(t, c.files)
+			p, err := Packet(task, emptyVault(t), now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.Tier != c.tier || strings.Join(p.Required, ",") != c.required {
+				t.Fatalf("tier=%d required=%v (motivos %v); esperado %d %q", p.Tier, p.Required, p.TierReasons, c.tier, c.required)
+			}
+			md, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+			for f := range c.files {
+				if !strings.Contains(string(md), f) {
+					t.Fatalf("el paquete no menciona %s", f)
+				}
+			}
+		})
+	}
+}
+
+func TestPacketRiskZonesFromVault(t *testing.T) {
+	task, _ := fixture(t, map[string]string{"src/export/orders.go": "package export"})
+	vault := t.TempDir()
+	os.MkdirAll(filepath.Join(vault, "wiki"), 0o755)
+	os.WriteFile(filepath.Join(vault, "wiki", "risk_zones.md"), []byte("| `RZ-020` | `p` | `src/export/` | `ALTO` | PR | x |\n"), 0o644)
+	p, err := Packet(task, vault, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Tier != 2 || strings.Join(p.RiskZones, ",") != "RZ-020" {
+		t.Fatalf("zona de riesgo no aplicada: %+v", p)
+	}
+	if _, err := Packet(task, filepath.Join(vault, "no"), now); err == nil {
+		t.Fatal("una bóveda inexistente debe fallar")
+	}
+	if _, err := Packet(task, "", now); err == nil {
+		t.Fatal("sin --vault debe fallar")
+	}
+	if _, err := Packet(task, t.TempDir(), now); err == nil {
+		t.Fatal("un directorio sin wiki/risk_zones.md no es una bóveda válida")
+	}
+}
+
+func TestParseReport(t *testing.T) {
+	if v, f, err := ParseReport("\n[✅ LGTM]\n"); err != nil || v != VerdictLGTM || len(f) != 0 {
+		t.Fatalf("LGTM: %v %v %v", v, f, err)
+	}
+	ok := "- [P1] src/a.go:12 — no valida la entrada — una petición vacía provoca panic\n  detalle adicional\n- [P3] src/a.go:3 -- nombre confuso -- dificulta el mantenimiento\n"
+	v, f, err := ParseReport(ok)
+	if err != nil || v != VerdictFindings || len(f) != 2 || f[0].Severity != "P1" || f[0].Line != 12 || f[1].Severity != "P3" {
+		t.Fatalf("hallazgos: %v %+v %v", v, f, err)
+	}
+	for _, bad := range []string{
+		"",
+		"Todo bien, LGTM",
+		"- [P1] src/a.go:12 — falta escenario",
+		"- [P5] src/a.go:1 — x — y",
+		"- [P1] src/a.go:0 — x — y",
+		"- [P1] src/a.go:1 — x — y\n[✅ LGTM]",
+		"Resumen previo\n- [P1] src/a.go:1 — x — y",
+	} {
+		if _, _, err := ParseReport(bad); err == nil {
+			t.Fatalf("debía rechazar %q", bad)
+		}
+	}
+}
+
+func writeReport(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "informe.md")
+	os.WriteFile(p, []byte(content), 0o644)
+	return p
+}
+
+func TestSubmitAndStatus(t *testing.T) {
+	task, wt := fixture(t, map[string]string{"src/auth/login.go": "package auth\n"})
+	v := emptyVault(t)
+	if _, err := Submit(task, RoleQuality, writeReport(t, lgtmLine), now); err == nil {
+		t.Fatal("sin paquete no se puede entregar")
+	}
+	if _, err := Packet(task, v, now); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := GetStatus(task); st.Complete || strings.Join(st.Missing, ",") != "security,quality" {
+		t.Fatalf("estado inicial: %+v", st)
+	}
+	if _, err := Submit(task, "legal", writeReport(t, lgtmLine), now); err == nil {
+		t.Fatal("revisor desconocido debe fallar")
+	}
+	if _, err := Submit(task, RoleSecurity, writeReport(t, "- [P1] src/otro.go:1 — x — y"), now); err == nil || !strings.Contains(err.Error(), "archivos cambiados") {
+		t.Fatalf("un hallazgo fuera del diff debe fallar: %v", err)
+	}
+	if _, err := Submit(task, RoleSecurity, writeReport(t, "- [P1] src/auth/login.go:1 — token expuesto — ghp_abcdefghijklmnopqrstuvwxyz0123 queda en logs"), now); err == nil || !strings.Contains(err.Error(), "G4") {
+		t.Fatalf("un informe con un token debe bloquearse por G4: %v", err)
+	}
+	rep, err := Submit(task, RoleSecurity, writeReport(t, "- [P0] src/auth/login.go:1 — no comprueba la contraseña — cualquier usuario entra"), now)
+	if err != nil || rep.Verdict != VerdictFindings {
+		t.Fatalf("%+v %v", rep, err)
+	}
+	if _, err := Submit(task, RoleQuality, writeReport(t, lgtmLine), now); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := GetStatus(task)
+	if !st.Complete || st.Counts["P0"] != 1 {
+		t.Fatalf("panel completo con un P0: %+v", st)
+	}
+	// Un cambio en el worktree invalida paquete e informes.
+	os.WriteFile(filepath.Join(wt, "src", "auth", "login.go"), []byte("package auth // cambio\n"), 0o644)
+	if st, _ := GetStatus(task); st.Complete || st.Current {
+		t.Fatalf("tras cambiar el worktree el panel no puede estar completo: %+v", st)
+	}
+	if _, err := Submit(task, RoleQuality, writeReport(t, lgtmLine), now); err == nil || !strings.Contains(err.Error(), "cambió") {
+		t.Fatalf("entregar contra un paquete desactualizado debe fallar: %v", err)
+	}
+	if _, err := Packet(task, v, now); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := GetStatus(task); st.Complete || strings.Join(st.Stale, ",") != "quality,security" {
+		t.Fatalf("los informes previos deben quedar desactualizados: %+v", st)
+	}
+}
+
+func TestUntrackedContentEntersDiffG4AndStaleness(t *testing.T) {
+	task, wt := fixture(t, nil)
+	v := emptyVault(t)
+	os.WriteFile(filepath.Join(wt, "conf.go"), []byte(`var dsn = "postgres://admin:hunter2@db:5432/app"`+"\n"), 0o644)
+	p, err := Packet(task, v, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	if p.Tier != 2 || len(p.G4Warnings) == 0 || !strings.Contains(string(md), "hunter2") {
+		t.Fatalf("el contenido de un archivo nuevo debe entrar en el diff y en G4: tier=%d g4=%v", p.Tier, p.G4Warnings)
+	}
+	Submit(task, RoleQuality, writeReport(t, lgtmLine), now)
+	Submit(task, RoleSecurity, writeReport(t, lgtmLine), now)
+	if st, _ := GetStatus(task); !st.Complete {
+		t.Fatalf("panel debía estar completo: %+v", st)
+	}
+	os.WriteFile(filepath.Join(wt, "conf.go"), []byte("os.RemoveAll(\"/\")\n"), 0o644)
+	if st, _ := GetStatus(task); st.Complete {
+		t.Fatal("editar un archivo sin seguimiento debe invalidar el panel")
+	}
+}
+
+func TestBaseIsFixedEvenIfMainRepoMergesTheBranch(t *testing.T) {
+	task, _ := fixture(t, map[string]string{"src/auth/m.go": "package auth\n"})
+	man, _ := readManifest(task)
+	runGit(t, man.Repo, "merge", "-q", "--ff-only", "bf/x")
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Tier != 2 || len(p.ChangedFiles) != 1 {
+		t.Fatalf("con el repo principal adelantado, el diff debe seguir siendo el del build: %+v", p)
+	}
+}
+
+func TestClassifyPathsGaps(t *testing.T) {
+	tier2 := []string{"src/oauth.go", "src/user_auth.go", "src/reset_password.go", "src/jwt.go", "internal/crypto/aes.go",
+		"src/csrf.go", "src/permissions.go", "db/migrate/001.rb", "alembic/versions/a.py", "Dockerfile", ".circleci/config.yml",
+		".github/actions/x/action.yml", "requirements.txt", "package.json", "go.sum", "CLAUDE.md", "0_Brain/skills/x/SKILL.md", ".claude/settings.json"}
+	for _, f := range tier2 {
+		if tier, _, _, _ := classify([]string{f}, nil, nil); tier != 2 {
+			t.Errorf("%s debía ser nivel 2", f)
+		}
+	}
+	for _, f := range []string{"CMakeLists.txt", "docs/conf.py", "notes.txt", "src/export.go"} {
+		if tier, _, _, _ := classify([]string{f}, nil, nil); tier != 1 {
+			t.Errorf("%s debía ser nivel 1 (código)", f)
+		}
+	}
+	if tier, _, _, _ := classify([]string{"docs/guia.md", "README.rst"}, nil, nil); tier != 0 {
+		t.Error("solo .md/.rst es documentación")
+	}
+}
+
+func TestRenameCountsSourceAndNonASCIIPaths(t *testing.T) {
+	task, wt := fixture(t, map[string]string{"src/auth/middleware.go": "package auth\n// check\n"})
+	man, _ := readManifest(task)
+	// La rama base del revisión es la del build: rehace la base para que el archivo esté en ella.
+	runGit(t, man.Repo, "merge", "-q", "--ff-only", "bf/x")
+	newBase, _ := exec.Command("git", "-C", wt, "rev-parse", "HEAD").Output()
+	man.BaseCommit = strings.TrimSpace(string(newBase))
+	js, _ := json.Marshal(man)
+	os.WriteFile(filepath.Join(task, "build.json"), js, 0o644)
+	runGit(t, wt, "mv", "src/auth/middleware.go", "util_mw.go")
+	os.MkdirAll(filepath.Join(wt, "auth"), 0o755)
+	os.WriteFile(filepath.Join(wt, "auth", "ñ.go"), []byte("package auth\n"), 0o644)
+	runGit(t, wt, "add", "-A")
+	runGit(t, wt, "commit", "-qm", "rename")
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(p.ChangedFiles, ",")
+	if p.Tier != 2 || !strings.Contains(got, "src/auth/middleware.go") || !strings.Contains(got, "util_mw.go") || !strings.Contains(got, "auth/ñ.go") {
+		t.Fatalf("renombrado y ruta no ASCII: tier=%d files=%v", p.Tier, p.ChangedFiles)
+	}
+	if _, err := Submit(task, RoleSecurity, writeReport(t, "- [P2] auth/ñ.go:1 — x — y"), now); err != nil {
+		t.Fatalf("un revisor debe poder citar una ruta no ASCII: %v", err)
+	}
+}
+
+func TestHugeDiffIsNotInlined(t *testing.T) {
+	task, _ := fixture(t, map[string]string{"data/big.csv": strings.Repeat("a,b,c,d,e,f,g,h\n", 40000)})
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	if !p.DiffTruncated || len(md) > MaxDiffBytes || !strings.Contains(string(md), "supera el límite") {
+		t.Fatalf("diff grande: truncated=%v tamaño=%d", p.DiffTruncated, len(md))
+	}
+}

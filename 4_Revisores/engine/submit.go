@@ -1,0 +1,208 @@
+package reviewers
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	brain "blackfactory/brain"
+)
+
+// Finding es un hallazgo de un revisor.
+type Finding struct {
+	Severity string `json:"severity"` // P0 | P1 | P2 | P3
+	File     string `json:"file"`
+	Line     int    `json:"line"`
+	Summary  string `json:"summary"`
+	Scenario string `json:"scenario"`
+}
+
+// Report es el informe validado de un revisor (review/<rol>.json).
+type Report struct {
+	Reviewer    string    `json:"reviewer"`
+	Verdict     string    `json:"verdict"` // LGTM | FINDINGS
+	Findings    []Finding `json:"findings"`
+	PacketHead  string    `json:"packet_head"`
+	PacketDirty string    `json:"packet_dirty"`
+	SubmittedAt string    `json:"submitted_at"`
+}
+
+const (
+	VerdictLGTM     = "LGTM"
+	VerdictFindings = "FINDINGS"
+	lgtmLine        = "[✅ LGTM]"
+)
+
+var reFinding = regexp.MustCompile(`^- \[(P[0-3])\] (\S+?):(\d+) (?:—|--) (.+?) (?:—|--) (.+)$`)
+
+// ParseReport valida el formato de un informe (contrato binario de EGM):
+// exactamente «[✅ LGTM]», o solo hallazgos «- [Pn] archivo:línea — resumen —
+// escenario de fallo» (con líneas de detalle sangradas opcionales).
+func ParseReport(content string) (verdict string, findings []Finding, err error) {
+	var lines []string
+	for _, l := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(l) != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) == 0 {
+		return "", nil, fmt.Errorf("informe vacío")
+	}
+	if len(lines) == 1 && strings.TrimSpace(lines[0]) == lgtmLine {
+		return VerdictLGTM, nil, nil
+	}
+	for i, l := range lines {
+		if strings.Contains(l, "LGTM") {
+			return "", nil, fmt.Errorf("un informe con hallazgos no puede incluir LGTM (línea %d)", i+1)
+		}
+		if strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t") {
+			if len(findings) == 0 {
+				return "", nil, fmt.Errorf("línea de detalle sin hallazgo previo: %q", strings.TrimSpace(l))
+			}
+			continue
+		}
+		m := reFinding.FindStringSubmatch(strings.TrimRight(l, " "))
+		if m == nil {
+			return "", nil, fmt.Errorf("línea con formato no válido (se espera «- [Pn] archivo:línea — resumen — escenario de fallo»): %q", l)
+		}
+		n, _ := strconv.Atoi(m[3])
+		if n < 1 {
+			return "", nil, fmt.Errorf("número de línea no válido en %q", l)
+		}
+		findings = append(findings, Finding{Severity: m[1], File: m[2], Line: n, Summary: m[4], Scenario: m[5]})
+	}
+	return VerdictFindings, findings, nil
+}
+
+func readPacket(taskDir string) (PacketInfo, error) {
+	var p PacketInfo
+	raw, err := os.ReadFile(filepath.Join(taskDir, "review", "packet.json"))
+	if err != nil {
+		return p, fmt.Errorf("no hay paquete de revisión (ejecuta review packet): %w", err)
+	}
+	return p, json.Unmarshal(raw, &p)
+}
+
+// current comprueba que el worktree no cambió desde que se generó el paquete.
+func current(taskDir string, p PacketInfo) error {
+	man, err := readManifest(taskDir)
+	if err != nil {
+		return err
+	}
+	sn, err := snapshot(man)
+	if err != nil {
+		return err
+	}
+	if sn.base != p.Base || sn.head != p.Head || sn.dirty != p.DirtyHash {
+		return fmt.Errorf("el worktree cambió desde que se generó el paquete: regenera con review packet y vuelve a revisar")
+	}
+	return nil
+}
+
+func validRole(r string) bool {
+	for _, x := range Roles {
+		if x == r {
+			return true
+		}
+	}
+	return false
+}
+
+// Submit valida el informe de un revisor contra el paquete vigente y lo registra.
+func Submit(taskDir, reviewer, reportPath string, now time.Time) (Report, error) {
+	if !validRole(reviewer) {
+		return Report{}, fmt.Errorf("revisor desconocido %q (%s)", reviewer, strings.Join(Roles, " | "))
+	}
+	p, err := readPacket(taskDir)
+	if err != nil {
+		return Report{}, err
+	}
+	if err := current(taskDir, p); err != nil {
+		return Report{}, err
+	}
+	raw, err := os.ReadFile(reportPath)
+	if err != nil {
+		return Report{}, err
+	}
+	if g4 := brain.ScanG4(filepath.Base(reportPath), string(raw)); len(g4) > 0 {
+		return Report{}, fmt.Errorf("el informe contiene datos sensibles (G4, línea %d): %s", g4[0].Line, g4[0].Message)
+	}
+	verdict, findings, err := ParseReport(string(raw))
+	if err != nil {
+		return Report{}, err
+	}
+	changed := map[string]bool{}
+	for _, f := range p.ChangedFiles {
+		changed[f] = true
+	}
+	for _, f := range findings {
+		if !changed[f.File] {
+			return Report{}, fmt.Errorf("el hallazgo cita %s, que no está entre los archivos cambiados del paquete", f.File)
+		}
+	}
+	rep := Report{Reviewer: reviewer, Verdict: verdict, Findings: findings, PacketHead: p.Head, PacketDirty: p.DirtyHash, SubmittedAt: now.Format(time.RFC3339)}
+	dir := filepath.Join(taskDir, "review")
+	js, _ := json.MarshalIndent(rep, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, reviewer+".json"), append(js, '\n'), 0o644); err != nil {
+		return rep, err
+	}
+	return rep, os.WriteFile(filepath.Join(dir, reviewer+".md"), raw, 0o644)
+}
+
+// Status resume el estado del panel de revisión.
+type Status struct {
+	Tier      int            `json:"tier"`
+	Required  []string       `json:"required"`
+	Submitted []string       `json:"submitted"`
+	Missing   []string       `json:"missing"`
+	Stale     []string       `json:"stale"` // informes de un paquete anterior
+	Counts    map[string]int `json:"counts"`
+	Complete  bool           `json:"complete"`
+	Current   bool           `json:"current"` // el worktree no cambió desde el paquete
+}
+
+// GetStatus indica qué revisores obligatorios faltan y si los informes son del paquete vigente.
+func GetStatus(taskDir string) (Status, error) {
+	p, err := readPacket(taskDir)
+	if err != nil {
+		return Status{}, err
+	}
+	st := Status{Tier: p.Tier, Required: p.Required, Counts: map[string]int{"P0": 0, "P1": 0, "P2": 0, "P3": 0}}
+	st.Current = current(taskDir, p) == nil
+	for _, r := range Roles {
+		raw, err := os.ReadFile(filepath.Join(taskDir, "review", r+".json"))
+		if err != nil {
+			continue
+		}
+		var rep Report
+		if json.Unmarshal(raw, &rep) != nil {
+			continue
+		}
+		if rep.PacketHead != p.Head || rep.PacketDirty != p.DirtyHash {
+			st.Stale = append(st.Stale, r)
+			continue
+		}
+		st.Submitted = append(st.Submitted, r)
+		for _, f := range rep.Findings {
+			st.Counts[f.Severity]++
+		}
+	}
+	sub := map[string]bool{}
+	for _, r := range st.Submitted {
+		sub[r] = true
+	}
+	for _, r := range p.Required {
+		if !sub[r] {
+			st.Missing = append(st.Missing, r)
+		}
+	}
+	sort.Strings(st.Stale)
+	st.Complete = st.Current && len(st.Missing) == 0
+	return st, nil
+}

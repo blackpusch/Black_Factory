@@ -41,3 +41,6 @@ goldfish_review_report.md
 
 # 3_Builder: binario local (las tareas viven en GengiSWAP/gengis_task/, ya ignorado)
 3_Builder/build
+
+# 4_Revisores: binario local (los informes viven en <tarea>/review/)
+4_Revisores/review

@@ -19,13 +19,14 @@ import (
 
 // Manifest enlaza una tarea de gengis con su documento origen (build.json).
 type Manifest struct {
-	Doc       string          `json:"doc"`
-	DocType   string          `json:"doc_type"`
-	Repo      string          `json:"repo"`
-	Worktree  string          `json:"worktree"`
-	Branch    string          `json:"branch"`
-	CreatedAt string          `json:"created_at"`
-	Chunks    []ManifestChunk `json:"chunks"`
+	Doc        string          `json:"doc"`
+	DocType    string          `json:"doc_type"`
+	Repo       string          `json:"repo"`
+	Worktree   string          `json:"worktree"`
+	Branch     string          `json:"branch"`
+	BaseCommit string          `json:"base_commit"` // commit del que parte la rama del build (base de la revisión)
+	CreatedAt  string          `json:"created_at"`
+	Chunks     []ManifestChunk `json:"chunks"`
 }
 
 // ManifestChunk relaciona un chunk con la tarea del documento. Las tareas se
@@ -162,7 +163,12 @@ func Task(o TaskOptions) (TaskResult, error) {
 		cleanupTmp()
 		return TaskResult{}, err
 	}
-	if _, err := git(top, "worktree", "add", "-b", branch, wt); err != nil {
+	baseCommit, err := git(top, "rev-parse", "HEAD")
+	if err != nil {
+		cleanupTmp()
+		return TaskResult{}, err
+	}
+	if _, err := git(top, "worktree", "add", "-b", branch, wt, baseCommit); err != nil {
 		cleanupTmp()
 		return TaskResult{}, err
 	}
@@ -170,6 +176,11 @@ func Task(o TaskOptions) (TaskResult, error) {
 		git(top, "worktree", "remove", "--force", wt)
 		git(top, "branch", "-D", branch)
 		cleanupTmp()
+	}
+	man.BaseCommit = baseCommit
+	if js, err := json.MarshalIndent(man, "", "  "); err != nil || writeFile(filepath.Join(tmp, "build.json"), string(js)+"\n") != nil {
+		rollback()
+		return TaskResult{}, fmt.Errorf("registrando base_commit en build.json")
 	}
 	if err := os.Rename(tmp, taskDir); err != nil {
 		rollback()
