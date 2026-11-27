@@ -43,6 +43,8 @@ func run(args []string, out, errOut io.Writer, now func() time.Time) int {
 		return cmdReady(args[1:], out, errOut)
 	case "evidence":
 		return cmdEvidence(args[1:], out, errOut)
+	case "reverify":
+		return cmdReverify(args[1:], out, errOut, now)
 	case "-h", "--help", "help":
 		usage(out)
 		return exitOK
@@ -60,6 +62,7 @@ Subcomandos:
   task      Crea worktree + rama y la tarea GengiSWAP (index.md + chunks) de un FTD o plan
   ready     Comprueba que la tarea no tiene marcadores y que gengis la parsea y valida
   evidence  Lleva al documento la evidencia literal de gengis (.ring/state.json)
+  reverify  Repite en el worktree los comandos de verificación sobre el HEAD actual (tras correcciones fuera de gengis)
 
 Códigos de salida: 0 ok, 1 error o no listo, 2 uso incorrecto.
 `)
@@ -204,5 +207,32 @@ func cmdEvidence(args []string, out, errOut io.Writer) int {
 	if len(res.Pending) > 0 {
 		fmt.Fprintf(out, "  chunks pendientes: %s\n", strings.Join(res.Pending, ", "))
 	}
+	return exitOK
+}
+
+func cmdReverify(args []string, out, errOut io.Writer, now func() time.Time) int {
+	flags, pos := splitArgs(args, nil)
+	fs := flag.NewFlagSet("reverify", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	if err := fs.Parse(flags); err != nil || len(pos) != 1 {
+		fmt.Fprintln(errOut, "uso: build reverify <dir-tarea>")
+		return exitUsage
+	}
+	rv, outputs, err := builder.Reverify(pos[0], now())
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	for i, r := range rv.Results {
+		fmt.Fprintf(out, "%s: `%s` → %d\n", r.Chunk, r.Command, r.ExitCode)
+		if r.ExitCode != 0 && strings.TrimSpace(outputs[i]) != "" {
+			fmt.Fprintf(out, "  %s\n", strings.ReplaceAll(strings.TrimSpace(outputs[i]), "\n", "\n  "))
+		}
+	}
+	if !rv.Passed {
+		fmt.Fprintf(errOut, "reverificación fallida en %s\n", rv.Head)
+		return exitError
+	}
+	fmt.Fprintf(out, "reverificado %s: todas las comprobaciones en 0\n", rv.Head)
 	return exitOK
 }

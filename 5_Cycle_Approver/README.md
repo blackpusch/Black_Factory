@@ -7,6 +7,7 @@ agrupa los hallazgos duplicados y decide:
 | :--- | :--- | :--- |
 | `APPROVE` | Ningún hallazgo `P0`/`P1` (o nivel 0, sin revisores obligatorios) | [`6_Filtro_de_Riesgo`](../6_Filtro_de_Riesgo/README.md); las notas `P2`/`P3` viajan como información |
 | `REWORK` | Hay `P0`/`P1` y el ciclo actual es menor que el máximo | Vuelve a [`3_Builder`](../3_Builder/README.md) con `cycle/cycle-NN.md` |
+| `INCOMPLETE` | Sin `P0`/`P1`, pero la construcción no terminó con evidencia válida (`builder.Completion`) | Lista exacta de lo pendiente en `cycle/incomplete.md`; no consume ciclo |
 | `ESCALATE` | Hay `P0`/`P1` en el último ciclo permitido, o la tarea ya se escaló antes | Decide una persona; el agente no aprueba en su nombre |
 
 **Estado:** v1 operativa (decisión, feedback, historial de ciclos y verificación).
@@ -27,6 +28,10 @@ agrupa los hallazgos duplicados y decide:
 
 - Exige un panel **completo y vigente** (`review status`): si el worktree
   cambió desde el paquete o falta un revisor obligatorio, no decide.
+- **`APPROVE` exige la construcción completa:** cada tarea del documento con
+  evidencia válida de `gengis`. Se puede revisar antes (revisión preliminar):
+  si el panel encuentra bloqueantes, el veredicto es `REWORK` y el informe
+  lista también lo pendiente; si no los hay, es `INCOMPLETE`.
 - **Duplicados:** los hallazgos de varios revisores sobre el mismo
   `archivo:línea` se agrupan en uno, con la severidad más alta y los textos de
   todos.
@@ -68,5 +73,5 @@ cd ../..
 5_Cycle_Approver/cycle status GengiSWAP/gengis_task/<slug>
 ```
 
-Códigos de salida: `0` APPROVE, `3` REWORK, `4` ESCALATE, `1` error (o
-decisión que ya no vale), `2` uso incorrecto.
+Códigos de salida: `0` APPROVE, `3` REWORK, `4` ESCALATE, `5` INCOMPLETE,
+`1` error (o decisión que ya no vale), `2` uso incorrecto.

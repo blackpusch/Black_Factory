@@ -3,8 +3,8 @@
 //	cycle decide <dir-tarea> [--max-cycles N] [--json]
 //	cycle status <dir-tarea> [--json]
 //
-// Códigos de salida: 0 APPROVE, 3 REWORK, 4 ESCALATE, 1 error (o decisión que
-// ya no vale), 2 uso incorrecto.
+// Códigos de salida: 0 APPROVE, 3 REWORK, 4 ESCALATE, 5 INCOMPLETE, 1 error (o
+// decisión que ya no vale), 2 uso incorrecto.
 package main
 
 import (
@@ -25,6 +25,7 @@ const (
 	exitUsage    = 2
 	exitRework   = 3
 	exitEscalate = 4
+	exitIncomp   = 5
 )
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, time.Now)) }
@@ -52,10 +53,10 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `Uso: cycle <subcomando> [banderas]
 
 Subcomandos:
-  decide  Consolida el panel de 4_Revisores y decide: APPROVE, REWORK (feedback a 3_Builder) o ESCALATE
+  decide  Consolida el panel de 4_Revisores y decide: APPROVE, REWORK (feedback a 3_Builder), ESCALATE o INCOMPLETE (construcción sin terminar)
   status  Muestra la última decisión y comprueba que sigue valiendo
 
-Códigos de salida: 0 APPROVE, 3 REWORK, 4 ESCALATE, 1 error, 2 uso incorrecto.
+Códigos de salida: 0 APPROVE, 3 REWORK, 4 ESCALATE, 5 INCOMPLETE, 1 error, 2 uso incorrecto.
 `)
 }
 
@@ -83,6 +84,8 @@ func exitFor(v string) int {
 		return exitRework
 	case approver.VerdictEscalate:
 		return exitEscalate
+	case approver.VerdictIncomplete:
+		return exitIncomp
 	}
 	return exitError
 }
@@ -96,6 +99,12 @@ func print(out io.Writer, task string, d approver.Decision, asJSON bool) {
 	}
 	fmt.Fprintf(out, "Ciclo %d de %d: %s — %s\n", d.Cycle, d.MaxCycles, d.Verdict, d.Reason)
 	fmt.Fprintf(out, "  bloqueantes: %d · notas: %d · informe: %s/%s\n", len(d.Blocking), len(d.Notes), task, d.Report)
+	if len(d.Missing) > 0 {
+		fmt.Fprintln(out, "  construcción incompleta:")
+		for _, m := range d.Missing {
+			fmt.Fprintf(out, "    - %s\n", m)
+		}
+	}
 }
 
 func cmdDecide(args []string, out, errOut io.Writer, now func() time.Time) int {

@@ -37,6 +37,9 @@ spec ASDD aprobada ── build plan ── plan ──┤
 │   ├── plan.go      (build plan: plans/<slug>.md en la bóveda)
 │   ├── task.go      (build task y build ready: worktree, index.md, chunks, build.json)
 │   ├── evidence.go  (build evidence: .ring/state.json → documento)
+│   ├── reverify.go  (build reverify: comandos de verificación sobre el HEAD actual, tras correcciones fuera de gengis)
+│   ├── completion.go (Completion: ¿terminó la construcción con evidencia válida? Lo usan 4_Revisores y 5_Cycle_Approver)
+│   ├── buildtest/   (tarea real construida, solo para tests de otros equipos)
 │   └── cmd/build/   (CLI)
 └── build                      (binario local; build.exe en Windows; ignorado por .gitignore)
 ```
@@ -72,6 +75,17 @@ spec ASDD aprobada ── build plan ── plan ──┤
   - falla, en lugar de callar, si un chunk `DONE` no encuentra su tarea (por
     ejemplo, si se editó a mano);
   - puede repetirse sin duplicar nada.
+- `Completion` (librería, solo lectura) da la construcción por terminada si el
+  documento pasa su gate, la tarea `gengis` está `DONE` y cada chunk tiene QA
+  superado, evidencia con código 0 y un commit que está en la rama; además,
+  cada tarea del documento debe estar `[x]` con su evidencia. Si no, enumera
+  exactamente lo que falta. `5_Cycle_Approver` no aprueba sin ella. También
+  exige un worktree limpio y, si hay commits posteriores al último de `gengis`
+  (correcciones de un `REWORK`), una reverificación de ese HEAD.
+- `build reverify <dir-tarea>` ejecuta en el worktree, con el mismo intérprete
+  que `gengis`, todos los comandos de verificación de la tarea sobre el HEAD
+  actual y guarda el resultado (sin la salida) en `reverify.json`. Exige un
+  worktree limpio.
 - Los tests incluyen una ejecución de punta a punta con el anillo real de
   `gengis`: `PlanTask`, `CheckChunk` y `DecideChunk` sobre un worktree.
 
@@ -89,4 +103,5 @@ cd ../..
 3_Builder/build ready GengiSWAP/gengis_task/<slug>
 GengiSWAP/gengis plan GengiSWAP/gengis_task/<slug> --root "$PWD/GengiSWAP"
 3_Builder/build evidence GengiSWAP/gengis_task/<slug>
+3_Builder/build reverify GengiSWAP/gengis_task/<slug>     # tras corregir fuera de gengis (REWORK)
 ```

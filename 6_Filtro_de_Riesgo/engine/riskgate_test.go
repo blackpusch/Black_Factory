@@ -11,6 +11,7 @@ import (
 
 	approver "blackfactory/approver"
 	builder "blackfactory/builder"
+	"blackfactory/builder/buildtest"
 	reviewers "blackfactory/reviewers"
 )
 
@@ -24,49 +25,35 @@ func runGit(t *testing.T, dir string, args ...string) {
 }
 
 type opts struct {
-	files   map[string]string
-	covers  string // valor de covers_paths
-	docType string
-	zones   string // filas extra de risk_zones.md
+	files   map[string]string // los escribe el chunk de gengis
+	covers  []string
+	extra   map[string]string // commit manual posterior al anillo (p. ej. fuera de alcance)
+	zones   string            // filas extra de risk_zones.md
 	reports map[string]string
 }
 
-// pipeline monta repo + worktree + tarea + documento + bóveda, genera el
-// paquete, entrega los informes y deja la decisión de 5_Cycle_Approver.
+// pipeline construye una tarea real (3_Builder + gengis + evidencia), genera
+// el paquete, entrega los informes y deja la decisión de 5_Cycle_Approver.
 func pipeline(t *testing.T, o opts) (task, wt string) {
 	t.Helper()
-	base := t.TempDir()
-	repo := filepath.Join(base, "app")
-	os.MkdirAll(repo, 0o755)
-	os.WriteFile(filepath.Join(repo, "README.md"), []byte("app\n"), 0o644)
-	runGit(t, repo, "init", "-q")
-	runGit(t, repo, "config", "user.email", "t@t")
-	runGit(t, repo, "config", "user.name", "t")
-	runGit(t, repo, "config", "commit.gpgsign", "false")
-	runGit(t, repo, "add", "-A")
-	runGit(t, repo, "commit", "-qm", "init")
-	wt = filepath.Join(base, "wt")
-	runGit(t, repo, "worktree", "add", "-q", "-b", "bf/x", wt)
-	for p, c := range o.files {
-		os.MkdirAll(filepath.Dir(filepath.Join(wt, p)), 0o755)
-		os.WriteFile(filepath.Join(wt, p), []byte(c), 0o644)
+	b := buildtest.Built(t, buildtest.Options{Files: o.files, Covers: o.covers})
+	for p, c := range o.extra {
+		os.MkdirAll(filepath.Dir(filepath.Join(b.Worktree, p)), 0o755)
+		os.WriteFile(filepath.Join(b.Worktree, p), []byte(c), 0o644)
 	}
-	runGit(t, wt, "add", "-A")
-	runGit(t, wt, "commit", "-qm", "build")
-	doc := filepath.Join(base, "x.md")
-	os.WriteFile(doc, []byte("---\nid: x\ntype: ftd\ncovers_paths: "+o.covers+"\n---\n# X\n"), 0o644)
-	if o.docType == "" {
-		o.docType = "ftd"
+	if len(o.extra) > 0 {
+		runGit(t, b.Worktree, "add", "-A")
+		runGit(t, b.Worktree, "commit", "-qm", "extra")
+		if rv, _, err := builder.Reverify(b.TaskDir, now); err != nil || !rv.Passed {
+			t.Fatalf("reverify: %+v %v", rv, err)
+		}
 	}
-	task = filepath.Join(base, "task")
-	os.MkdirAll(task, 0o755)
-	bc, _ := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
-	js, _ := json.Marshal(builder.Manifest{Doc: doc, DocType: o.docType, Repo: repo, Worktree: wt, Branch: "bf/x", BaseCommit: strings.TrimSpace(string(bc))})
-	os.WriteFile(filepath.Join(task, "build.json"), js, 0o644)
-	vault := filepath.Join(base, "vault")
-	os.MkdirAll(filepath.Join(vault, "wiki"), 0o755)
-	os.WriteFile(filepath.Join(vault, "wiki", "risk_zones.md"), []byte("| ID | P | Rutas | Nivel |\n"+o.zones), 0o644)
-	p, err := reviewers.Packet(task, vault, now)
+	if o.zones != "" {
+		rz := filepath.Join(b.Vault, "wiki", "risk_zones.md")
+		raw, _ := os.ReadFile(rz)
+		os.WriteFile(rz, []byte(strings.Replace(string(raw), "| `RZ-001`", strings.TrimRight(o.zones, "\n")+"\n| `RZ-001`", 1)), 0o644)
+	}
+	p, err := reviewers.Packet(b.TaskDir, b.Vault, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,34 +64,31 @@ func pipeline(t *testing.T, o opts) (task, wt string) {
 		}
 		f := filepath.Join(t.TempDir(), role+".md")
 		os.WriteFile(f, []byte(content), 0o644)
-		if _, err := reviewers.Submit(task, role, f, now); err != nil {
+		if _, err := reviewers.Submit(b.TaskDir, role, f, now); err != nil {
 			t.Fatalf("submit %s: %v", role, err)
 		}
 	}
-	if _, err := approver.Decide(task, 0, now); err != nil {
+	if _, err := approver.Decide(b.TaskDir, 0, now); err != nil {
 		t.Fatal(err)
 	}
-	return task, wt
+	return b.TaskDir, b.Worktree
 }
 
 func TestRoutes(t *testing.T) {
+	src := []string{"src/"}
 	cases := []struct {
 		name   string
 		o      opts
 		route  string
 		reason string
 	}{
-		{"código acotado", opts{files: map[string]string{"src/export.go": "package x\n"}, covers: "[src/]"}, RouteFast, ""},
-		{"nota P2 no bloquea", opts{files: map[string]string{"src/export.go": "package x\n"}, covers: "[src/]", reports: map[string]string{"quality": "- [P2] src/export.go:1 — pulir — mensaje"}}, RouteFast, ""},
-		{"nivel 2 (auth)", opts{files: map[string]string{"src/auth/login.go": "package a\n"}, covers: "[src/]"}, RouteHITL, "nivel de riesgo 2"},
-		{"zona de riesgo", opts{files: map[string]string{"src/export/o.go": "package e\n"}, covers: "[src/]", zones: "| `RZ-9` | `p` | `src/export/` | `ALTO` | PR | x |\n"}, RouteHITL, "RZ-9"},
-		{"base de datos", opts{files: map[string]string{"src/db/query.go": "package db\n"}, covers: "[src/]"}, RouteHITL, "G3"},
-		{"fuera de alcance", opts{files: map[string]string{"src/a.go": "package a\n", "tools/b.go": "package b\n"}, covers: "[src/]"}, RouteHITL, "tools/b.go"},
-		{"sin alcance", opts{files: map[string]string{"src/a.go": "package a\n"}, covers: "[]"}, RouteHITL, "alcance acotado"},
-		{"alcance comodín", opts{files: map[string]string{"src/a.go": "package a\n"}, covers: "[\"**\"]"}, RouteHITL, "alcance acotado"},
-		{"alcance comodín compuesto", opts{files: map[string]string{"src/a.go": "package a\n"}, covers: "[\"**/*\"]"}, RouteHITL, "alcance acotado"},
-		{"ASDD", opts{files: map[string]string{"src/a.go": "package a\n"}, covers: "[src/]", docType: "plan"}, RouteHITL, "ASDD"},
-		{"diff grande", opts{files: map[string]string{"src/big.go": strings.Repeat("// relleno de prueba\n", 6000)}, covers: "[src/]"}, RouteHITL, "diff grande"},
+		{"código acotado", opts{files: map[string]string{"src/export.go": "package x\n"}, covers: src}, RouteFast, ""},
+		{"nota P2 no bloquea", opts{files: map[string]string{"src/export.go": "package x\n"}, covers: src, reports: map[string]string{"quality": "- [P2] src/export.go:1 — pulir — mensaje"}}, RouteFast, ""},
+		{"nivel 2 (auth)", opts{files: map[string]string{"src/auth/login.go": "package a\n"}, covers: src}, RouteHITL, "nivel de riesgo 2"},
+		{"zona de riesgo", opts{files: map[string]string{"src/export/o.go": "package e\n"}, covers: src, zones: "| `RZ-9` | `p` | `src/export/` | `ALTO` | PR | x |\n"}, RouteHITL, "RZ-9"},
+		{"base de datos", opts{files: map[string]string{"src/db/query.go": "package db\n"}, covers: src}, RouteHITL, "G3"},
+		{"fuera de alcance", opts{files: map[string]string{"src/a.go": "package a\n"}, covers: src, extra: map[string]string{"tools/b.go": "package b\n"}}, RouteHITL, "tools/b.go"},
+		{"diff grande", opts{files: map[string]string{"src/big.go": strings.Repeat("// relleno de prueba\n", 6000)}, covers: src}, RouteHITL, "diff grande"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -124,8 +108,32 @@ func TestRoutes(t *testing.T) {
 	}
 }
 
+func TestRulesScopeAndDocType(t *testing.T) {
+	p := reviewers.PacketInfo{ChangedFiles: []string{"src/a.go"}}
+	cases := []struct {
+		name    string
+		docType string
+		covers  []string
+		reason  string
+	}{
+		{"acotado", "ftd", []string{"src/"}, ""},
+		{"ASDD", "plan", []string{"src/"}, "ASDD"},
+		{"sin alcance", "ftd", nil, "alcance acotado"},
+		{"comodín", "ftd", []string{"**"}, "alcance acotado"},
+		{"comodín compuesto", "ftd", []string{"**/*"}, "alcance acotado"},
+		{"fuera", "ftd", []string{"docs/"}, "fuera del alcance"},
+	}
+	for _, c := range cases {
+		reasons, _ := rules(p, c.docType, c.covers, nil)
+		got := strings.Join(reasons, " | ")
+		if (c.reason == "" && got != "") || !strings.Contains(got, c.reason) {
+			t.Fatalf("%s: motivos %q, esperado %q", c.name, got, c.reason)
+		}
+	}
+}
+
 func TestRequiresCycleApproval(t *testing.T) {
-	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: "[src/]",
+	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"},
 		reports: map[string]string{"quality": "- [P1] src/a.go:1 — falla — entrada vacía"}})
 	if _, err := Check(task, nil, now); err == nil || !strings.Contains(err.Error(), "REWORK") {
 		t.Fatalf("sin APPROVE de 5_Cycle_Approver no se evalúa: %v", err)
@@ -133,7 +141,7 @@ func TestRequiresCycleApproval(t *testing.T) {
 }
 
 func TestForcedAndApproval(t *testing.T) {
-	task, wt := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: "[src/]"})
+	task, wt := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
 	if _, err := Approve(task, "Ana", now); err == nil {
 		t.Fatal("sin gate check no se aprueba")
 	}
@@ -183,7 +191,7 @@ func TestForcedAndApproval(t *testing.T) {
 }
 
 func TestPacketTamperAndNewZones(t *testing.T) {
-	task, _ := pipeline(t, opts{files: map[string]string{"src/export/o.go": "package e\n"}, covers: "[src/]"})
+	task, _ := pipeline(t, opts{files: map[string]string{"src/export/o.go": "package e\n"}, covers: []string{"src/"}})
 	if r, err := Check(task, nil, now); err != nil || r.Route != RouteFast {
 		t.Fatalf("%+v %v", r, err)
 	}
@@ -213,7 +221,7 @@ func TestPacketTamperAndNewZones(t *testing.T) {
 }
 
 func TestFastTrackNeedsNoApproval(t *testing.T) {
-	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: "[src/]"})
+	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
 	if _, err := Check(task, nil, now); err != nil {
 		t.Fatal(err)
 	}

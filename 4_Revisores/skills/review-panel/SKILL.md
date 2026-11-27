@@ -7,8 +7,10 @@ description: Revisar una entrega de 3_Builder con revisores sin contexto previo 
 
 ## Cuándo usarla
 
-Cuando `3_Builder` termina una tarea. El anillo de `gengis` está en `DONE` y
-`build evidence` ya llevó la evidencia al documento.
+Cuando `3_Builder` termina una tarea: el anillo de `gengis` está en `DONE` y
+`build evidence` ya llevó la evidencia al documento. También se puede lanzar
+antes, como **revisión preliminar**: el paquete lo indica y lista lo que falta,
+y `5_Cycle_Approver` no aprobará hasta que la construcción esté completa.
 
 ## Comandos (`review`; `review.exe` en Windows)
 

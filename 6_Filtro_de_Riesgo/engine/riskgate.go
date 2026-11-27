@@ -151,7 +151,25 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 	r := Result{Tier: p.Tier, DocType: man.DocType, Doc: man.Doc, Branch: man.Branch,
 		Base: d.Base, Head: d.Head, Dirty: d.Dirty, Cycle: d.Cycle, Notes: len(d.Notes)}
 
-	add := func(s string) { r.Reasons = appendUnique(r.Reasons, s) }
+	covers, cerr := docCovers(man.Doc)
+	r.Reasons, r.OutOfScope = rules(p, man.DocType, covers, cerr)
+	for _, f := range forced {
+		if f = strings.TrimSpace(f); f != "" {
+			r.Forced = appendUnique(r.Forced, f)
+			r.Reasons = appendUnique(r.Reasons, "evaluación asistida: "+f)
+		}
+	}
+	r.Route = RouteFast
+	if len(r.Reasons) > 0 {
+		r.Route = RouteHITL
+	}
+	return r, nil
+}
+
+// rules aplica las reglas deterministas: devuelve los motivos de HITL y los
+// archivos fuera del alcance del documento.
+func rules(p reviewers.PacketInfo, docType string, covers []string, coversErr error) (reasons, outOfScope []string) {
+	add := func(s string) { reasons = appendUnique(reasons, s) }
 	if p.Tier >= 2 {
 		add("nivel de riesgo 2: " + strings.Join(p.TierReasons, "; "))
 	}
@@ -170,15 +188,14 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 	if len(db) > 0 {
 		add("base de datos o esquema (G3): " + strings.Join(db, ", "))
 	}
-	if man.DocType != "ftd" {
-		add(fmt.Sprintf("cambio ASDD (%s): la vía rápida es solo para FTD", man.DocType))
+	if docType != "ftd" {
+		add(fmt.Sprintf("cambio ASDD (%s): la vía rápida es solo para FTD", docType))
 	}
 	if p.DiffTruncated || p.DiffBytes > MaxFastDiffBytes {
 		add(fmt.Sprintf("diff grande (%d bytes; máximo de la vía rápida %d)", p.DiffBytes, MaxFastDiffBytes))
 	}
-	covers, err := docCovers(man.Doc)
-	if err != nil {
-		add("alcance no comprobable: " + err.Error())
+	if coversErr != nil {
+		add("alcance no comprobable: " + coversErr.Error())
 	} else {
 		unbounded := len(covers) == 0
 		for _, c := range covers {
@@ -198,25 +215,15 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 					}
 				}
 				if !in {
-					r.OutOfScope = append(r.OutOfScope, f)
+					outOfScope = append(outOfScope, f)
 				}
 			}
-			if len(r.OutOfScope) > 0 {
-				add("archivos fuera del alcance del documento: " + strings.Join(r.OutOfScope, ", "))
+			if len(outOfScope) > 0 {
+				add("archivos fuera del alcance del documento: " + strings.Join(outOfScope, ", "))
 			}
 		}
 	}
-	for _, f := range forced {
-		if f = strings.TrimSpace(f); f != "" {
-			r.Forced = appendUnique(r.Forced, f)
-			add("evaluación asistida: " + f)
-		}
-	}
-	r.Route = RouteFast
-	if len(r.Reasons) > 0 {
-		r.Route = RouteHITL
-	}
-	return r, nil
+	return reasons, outOfScope
 }
 
 func samePacket(a, b reviewers.PacketInfo) bool {

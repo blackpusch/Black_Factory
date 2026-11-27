@@ -10,6 +10,7 @@ import (
 	"time"
 
 	builder "blackfactory/builder"
+	"blackfactory/builder/buildtest"
 	reviewers "blackfactory/reviewers"
 )
 
@@ -22,39 +23,32 @@ func runGit(t *testing.T, dir string, args ...string) {
 	}
 }
 
-// fixture: repo + worktree con un commit del build que toca `files`, carpeta
-// de tarea con build.json y bóveda mínima. Devuelve tarea, worktree y bóveda.
+// fixture: tarea real construida por 3_Builder (gengis + evidencia) que
+// escribe `files`; el alcance es la carpeta superior de cada archivo.
 func fixture(t *testing.T, files map[string]string) (task, wt, vault string) {
 	t.Helper()
-	base := t.TempDir()
-	repo := filepath.Join(base, "app")
-	os.MkdirAll(repo, 0o755)
-	os.WriteFile(filepath.Join(repo, "README.md"), []byte("app\n"), 0o644)
-	runGit(t, repo, "init", "-q")
-	runGit(t, repo, "config", "user.email", "t@t")
-	runGit(t, repo, "config", "user.name", "t")
-	runGit(t, repo, "config", "commit.gpgsign", "false")
-	runGit(t, repo, "add", "-A")
-	runGit(t, repo, "commit", "-qm", "init")
-	wt = filepath.Join(base, "wt")
-	runGit(t, repo, "worktree", "add", "-q", "-b", "bf/x", wt)
-	for p, c := range files {
-		os.MkdirAll(filepath.Dir(filepath.Join(wt, p)), 0o755)
-		os.WriteFile(filepath.Join(wt, p), []byte(c), 0o644)
+	b := buildtest.Built(t, buildtest.Options{Files: files, Covers: coversOf(files)})
+	return b.TaskDir, b.Worktree, b.Vault
+}
+
+func reverify(t *testing.T, task string) {
+	t.Helper()
+	if rv, _, err := builder.Reverify(task, now); err != nil || !rv.Passed {
+		t.Fatalf("reverify: %+v %v", rv, err)
 	}
-	if len(files) > 0 {
-		runGit(t, wt, "add", "-A")
-		runGit(t, wt, "commit", "-qm", "build")
+}
+
+func coversOf(files map[string]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for f := range files {
+		top := strings.SplitN(f, "/", 2)[0] + "/"
+		if !seen[top] {
+			seen[top] = true
+			out = append(out, top)
+		}
 	}
-	task = filepath.Join(base, "task")
-	os.MkdirAll(task, 0o755)
-	bc, _ := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
-	js, _ := json.Marshal(builder.Manifest{Doc: "/v/x.md", DocType: "ftd", Repo: repo, Worktree: wt, Branch: "bf/x", BaseCommit: strings.TrimSpace(string(bc))})
-	os.WriteFile(filepath.Join(task, "build.json"), js, 0o644)
-	vault = filepath.Join(base, "vault")
-	os.MkdirAll(filepath.Join(vault, "wiki"), 0o755)
-	os.WriteFile(filepath.Join(vault, "wiki", "risk_zones.md"), []byte("| ID | P | Rutas | Nivel |\n"), 0o644)
-	return task, wt, vault
+	return out
 }
 
 // panel genera el paquete y entrega un informe por revisor (rol → contenido).
@@ -131,6 +125,7 @@ func TestDecideCycleFlow(t *testing.T) {
 		t.Fatal("tras cambiar el worktree la decisión no vale")
 	}
 	runGit(t, wt, "commit", "-qam", "fix")
+	reverify(t, task)
 
 	// Ciclo 2 (= máximo) con un P0 → ESCALATE.
 	panel(t, task, vault, map[string]string{
@@ -150,6 +145,7 @@ func TestDecideCycleFlow(t *testing.T) {
 	// Ciclo 3 limpio: la escalada es definitiva, el motor no vuelve a aprobar.
 	os.WriteFile(filepath.Join(wt, "src", "auth", "login.go"), []byte("package auth // fix2\n"), 0o644)
 	runGit(t, wt, "commit", "-qam", "fix2")
+	reverify(t, task)
 	panel(t, task, vault, map[string]string{"security": "[✅ LGTM]", "quality": "- [P2] src/auth/login.go:1 — pulir — mensaje poco claro"})
 	d, err = Decide(task, 0, now)
 	if err != nil || d.Verdict != VerdictEscalate || d.Cycle != 3 || len(d.Notes) != 1 || d.MaxCycles != 2 {
@@ -166,12 +162,51 @@ func TestDecideCycleFlow(t *testing.T) {
 	}
 }
 
-func TestTierZeroApproves(t *testing.T) {
-	task, _, vault := fixture(t, map[string]string{"docs/guia.md": "x\n"})
-	panel(t, task, vault, nil)
-	d, err := Decide(task, DefaultMaxCycles, now)
-	if err != nil || d.Verdict != VerdictApprove || d.Tier != 0 {
-		t.Fatalf("%+v %v", d, err)
+// Aceptación: una tarea documental de nivel 0 con una comprobación pendiente
+// indica exactamente qué falta; al completarla se aprueba sin revisores.
+func TestTierZeroIncompleteThenApproves(t *testing.T) {
+	b := buildtest.New(t, buildtest.Options{Files: map[string]string{"docs/guia.md": "# Guía\n"}, Covers: []string{"docs/"}})
+	b.Step(t) // la tarea queda hecha; el chunk de integración sigue pendiente
+	panel(t, b.TaskDir, b.Vault, nil)
+	d, err := Decide(b.TaskDir, 5, now)
+	if err != nil || d.Verdict != VerdictIncomplete || d.Tier != 0 || len(d.Reviewers) != 0 {
+		t.Fatalf("debía quedar INCOMPLETE: %+v %v", d, err)
+	}
+	want := []string{
+		"la tarea gengis está en estado RUNNING (debe estar DONE)",
+		"«Aplicar el cambio — los archivos están en el repo» (01_aplicar-el-cambio): su evidencia no está en el documento (ejecuta build evidence)",
+		"Integración (02_integracion): chunk 02_integracion en estado PENDING, sin cerrar",
+		"tarea sin completar en el documento: «Aplicar el cambio — los archivos están en el repo»",
+	}
+	if strings.Join(d.Missing, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("pendientes:\n%s\nesperado:\n%s", strings.Join(d.Missing, "\n"), strings.Join(want, "\n"))
+	}
+	md, _ := os.ReadFile(filepath.Join(b.TaskDir, "cycle", "incomplete.md"))
+	if !strings.Contains(string(md), "- [ ] Integración (02_integracion)") {
+		t.Fatalf("informe:\n%s", md)
+	}
+	if _, err := os.Stat(filepath.Join(b.TaskDir, "cycle", "history.json")); err == nil {
+		t.Fatal("INCOMPLETE no debe consumir ciclo")
+	}
+	if d, err := Verify(b.TaskDir); err != nil || d.Verdict != VerdictIncomplete {
+		t.Fatalf("status de una decisión INCOMPLETE: %+v %v", d, err)
+	}
+
+	b.Finish(t)
+	panel(t, b.TaskDir, b.Vault, nil)
+	d, err = Decide(b.TaskDir, 0, now)
+	if err != nil || d.Verdict != VerdictApprove || d.Cycle != 1 || len(d.Reviewers) != 0 || len(d.Missing) != 0 || d.MaxCycles != 5 {
+		t.Fatalf("debía aprobarse sin revisores: %+v %v", d, err)
+	}
+}
+
+func TestBlockersWinOverIncomplete(t *testing.T) {
+	b := buildtest.New(t, buildtest.Options{Files: map[string]string{"src/a.go": "package a\n"}, Covers: []string{"src/"}})
+	b.Step(t)
+	panel(t, b.TaskDir, b.Vault, map[string]string{"quality": "- [P1] src/a.go:1 — falla — entrada vacía da panic"})
+	d, err := Decide(b.TaskDir, 0, now)
+	if err != nil || d.Verdict != VerdictRework || len(d.Missing) == 0 {
+		t.Fatalf("una revisión preliminar con bloqueantes devuelve REWORK y lista lo pendiente: %+v %v", d, err)
 	}
 }
 

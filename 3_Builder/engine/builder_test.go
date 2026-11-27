@@ -162,6 +162,11 @@ func TestFTD_TaskReadyGengisEvidence_EndToEnd(t *testing.T) {
 		t.Fatalf("alcance mal generado: %+v %v", scope, err)
 	}
 
+	// Antes de construir, Completion dice exactamente qué falta.
+	if c, err := Completion(res.TaskDir); err != nil || c.Complete || !strings.Contains(strings.Join(c.Missing, "\n"), "falta .ring/state.json") ||
+		!strings.Contains(strings.Join(c.Missing, "\n"), "«Añadir columna total — el CSV contiene la cabecera total»") {
+		t.Fatalf("completion antes de construir: %+v %v", c, err)
+	}
 	// Anillo real: plan → (Chef edita) check → decide GO_NEXT, por chunk.
 	ctx := context.Background()
 	root := filepath.Dir(tasks)
@@ -185,9 +190,16 @@ func TestFTD_TaskReadyGengisEvidence_EndToEnd(t *testing.T) {
 		}
 	}
 
+	// Anillo DONE pero sin build evidence: faltan las marcas del documento.
+	if c, _ := Completion(res.TaskDir); c.Complete || !strings.Contains(strings.Join(c.Missing, "\n"), "ejecuta build evidence") {
+		t.Fatalf("completion sin build evidence: %+v", c)
+	}
 	ev, err := Evidence(res.TaskDir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if c, err := Completion(res.TaskDir); err != nil || !c.Complete {
+		t.Fatalf("completion tras build evidence: %+v %v", c, err)
 	}
 	if len(ev.Marked) != 2 || len(ev.Pending) != 0 || ev.TaskStatus != "DONE" {
 		t.Fatalf("evidencia: %+v", ev)

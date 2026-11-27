@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	builder "blackfactory/builder"
 	reviewers "blackfactory/reviewers"
 )
 
@@ -22,6 +23,9 @@ const (
 	VerdictApprove  = "APPROVE"  // sin hallazgos bloqueantes: pasa a 6_Filtro_de_Riesgo
 	VerdictRework   = "REWORK"   // hay bloqueantes y quedan ciclos: vuelve a 3_Builder
 	VerdictEscalate = "ESCALATE" // hay bloqueantes y no quedan ciclos: decide una persona
+	// VerdictIncomplete: sin bloqueantes, pero la construcción no terminó con
+	// evidencia válida. No consume ciclo ni se registra en el historial.
+	VerdictIncomplete = "INCOMPLETE"
 )
 
 // DefaultMaxCycles es el número máximo de ciclos de revisión por defecto.
@@ -50,7 +54,8 @@ type Decision struct {
 	Reviewers []string `json:"reviewers"` // informes vigentes considerados
 	Blocking  []Item   `json:"blocking"`
 	Notes     []Item   `json:"notes"`
-	Report    string   `json:"report"` // cycle/cycle-NN.md
+	Missing   []string `json:"missing"` // lo que falta para dar la construcción por terminada
+	Report    string   `json:"report"`  // cycle/cycle-NN.md
 	DecidedAt string   `json:"decided_at"`
 }
 
@@ -87,6 +92,32 @@ func readHistory(taskDir string) ([]Entry, error) {
 		return nil, fmt.Errorf("historial de ciclos ilegible: %w", err)
 	}
 	return h, nil
+}
+
+type config struct {
+	MaxCycles int `json:"max_cycles"`
+}
+
+// fixedMax devuelve el máximo de ciclos fijado en la primera decisión
+// (cycle/config.json; o el del historial), o 0 si aún no hay ninguna.
+func fixedMax(taskDir string, h []Entry) (int, error) {
+	var c config
+	err := readJSON(filepath.Join(taskDir, "cycle", "config.json"), &c)
+	switch {
+	case err == nil:
+		if c.MaxCycles < 1 {
+			return 0, fmt.Errorf("cycle/config.json sin máximo de ciclos válido")
+		}
+		return c.MaxCycles, nil
+	case !errors.Is(err, os.ErrNotExist):
+		return 0, fmt.Errorf("cycle/config.json ilegible: %w", err)
+	case len(h) > 0:
+		if h[0].MaxCycles < 1 {
+			return 0, fmt.Errorf("historial de ciclos sin máximo válido")
+		}
+		return h[0].MaxCycles, nil
+	}
+	return 0, nil
 }
 
 // cycleFor devuelve el número de ciclo del estado (head, dirty): el ya
@@ -179,11 +210,11 @@ func Evaluate(taskDir string, maxCycles int) (Decision, error) {
 	if err != nil {
 		return Decision{}, err
 	}
-	if len(h) > 0 {
-		fixed := h[0].MaxCycles
-		if fixed < 1 {
-			return Decision{}, fmt.Errorf("historial de ciclos sin máximo válido")
-		}
+	fixed, err := fixedMax(taskDir, h)
+	if err != nil {
+		return Decision{}, err
+	}
+	if fixed > 0 {
 		if maxCycles != 0 && maxCycles != fixed {
 			return Decision{}, fmt.Errorf("el máximo de ciclos de esta tarea quedó fijado en %d en la primera decisión", fixed)
 		}
@@ -221,6 +252,11 @@ func Evaluate(taskDir string, maxCycles int) (Decision, error) {
 		Base: p.Base, Head: p.Head, Dirty: p.DirtyHash, Reviewers: st.Submitted,
 	}
 	d.Blocking, d.Notes = Consolidate(reports)
+	comp, err := builder.Completion(taskDir)
+	if err != nil {
+		return Decision{}, err
+	}
+	d.Missing = comp.Missing
 	escalated := 0
 	for _, e := range h {
 		if e.Verdict == VerdictEscalate && e.Cycle != d.Cycle {
@@ -232,6 +268,9 @@ func Evaluate(taskDir string, maxCycles int) (Decision, error) {
 	case escalated > 0:
 		d.Verdict = VerdictEscalate
 		d.Reason = fmt.Sprintf("la tarea se escaló en el ciclo %d: solo una persona puede resolverla; el motor no vuelve a aprobar", escalated)
+	case len(d.Blocking) == 0 && !comp.Complete:
+		d.Verdict = VerdictIncomplete
+		d.Reason = fmt.Sprintf("sin hallazgos bloqueantes, pero la construcción no está completa (%d pendiente(s))", len(d.Missing))
 	case len(d.Blocking) == 0:
 		d.Verdict = VerdictApprove
 		if len(st.Required) == 0 {
@@ -247,6 +286,9 @@ func Evaluate(taskDir string, maxCycles int) (Decision, error) {
 		d.Reason = fmt.Sprintf("%d hallazgo(s) bloqueante(s) P0/P1 tras agotar %d ciclo(s): decide una persona", len(d.Blocking), maxCycles)
 	}
 	d.Report = filepath.ToSlash(filepath.Join("cycle", fmt.Sprintf("cycle-%02d.md", d.Cycle)))
+	if d.Verdict == VerdictIncomplete {
+		d.Report = "cycle/incomplete.md"
+	}
 	return d, nil
 }
 
@@ -263,8 +305,18 @@ func Decide(taskDir string, maxCycles int, now time.Time) (Decision, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return d, err
 	}
+	// La primera decisión, sea cual sea su veredicto, fija el máximo.
+	if _, err := os.Stat(filepath.Join(dir, "config.json")); errors.Is(err, os.ErrNotExist) {
+		if err := writeJSON(filepath.Join(dir, "config.json"), config{MaxCycles: d.MaxCycles}); err != nil {
+			return d, err
+		}
+	}
 	if err := os.WriteFile(filepath.Join(taskDir, filepath.FromSlash(d.Report)), []byte(renderReport(taskDir, d)), 0o644); err != nil {
 		return d, err
+	}
+	if d.Verdict == VerdictIncomplete {
+		// No es una decisión de ciclo: no consume ciclo ni fija el máximo.
+		return d, writeJSON(filepath.Join(dir, "decision.json"), d)
 	}
 	h, _ := readHistory(taskDir)
 	e := Entry{Cycle: d.Cycle, Head: d.Head, Dirty: d.Dirty, Verdict: d.Verdict, MaxCycles: d.MaxCycles, DecidedAt: d.DecidedAt}
@@ -323,6 +375,13 @@ func renderReport(taskDir string, d Decision) string {
 		renderItems(&b, d.Notes, false)
 		b.WriteString("\n")
 	}
+	if len(d.Missing) > 0 {
+		b.WriteString("## Construcción incompleta\n\n")
+		for _, m := range d.Missing {
+			fmt.Fprintf(&b, "- [ ] %s\n", m)
+		}
+		b.WriteString("\n")
+	}
 	b.WriteString("## Siguiente paso\n\n")
 	switch d.Verdict {
 	case VerdictApprove:
@@ -331,11 +390,13 @@ func renderReport(taskDir string, d Decision) string {
 		b.WriteString(`Para ` + "`3_Builder`" + `:
 
 1. Corrige en el mismo worktree **solo** los hallazgos bloqueantes, dentro del alcance del documento aprobado. Haz commit de cada corrección.
-2. Repite los comandos de verificación de los chunks de la tarea (` + "`index.md`" + `) y comprueba que salen con código 0.
+2. Ejecuta ` + "`build reverify`" + ` (con el worktree limpio): repite todos los comandos de verificación de la tarea sobre el nuevo HEAD. Sin esa reverificación en 0, la tarea no se puede aprobar.
 3. Regenera el paquete (` + "`review packet`" + `), lanza de nuevo el panel completo y ejecuta ` + "`cycle decide`" + `.
 
 Si un hallazgo te parece incorrecto, no lo ignores: déjalo sin corregir y explícalo en el commit; el siguiente panel o la persona que reciba la escalada lo valorará.
 `)
+	case VerdictIncomplete:
+		b.WriteString("Completa lo pendiente: cierra los chunks con gengis (check/decide), ejecuta `build evidence`, regenera el paquete (`review packet`), repite el panel si el nivel lo exige y vuelve a `cycle decide`. Esta decisión no consume ciclo.\n")
 	case VerdictEscalate:
 		b.WriteString("Se agotaron los ciclos automáticos. Una persona debe decidir: corregir a mano, aceptar el riesgo de forma explícita o descartar la tarea. El agente no puede aprobar en su nombre.\n")
 	}

@@ -16,8 +16,8 @@ Cuando `review status <dir-tarea>` dice «panel completo: true».
 5_Cycle_Approver/cycle status <dir-tarea>
 ```
 
-Códigos de salida: `0` APPROVE, `3` REWORK, `4` ESCALATE, `1` error, `2` uso
-incorrecto.
+Códigos de salida: `0` APPROVE, `3` REWORK, `4` ESCALATE, `5` INCOMPLETE,
+`1` error, `2` uso incorrecto.
 
 ## Procedimiento
 
@@ -26,9 +26,12 @@ incorrecto.
 2. Según el veredicto:
    - **APPROVE:** entrega la tarea a `6_Filtro_de_Riesgo`.
    - **REWORK:** entrega `<dir-tarea>/cycle/cycle-NN.md` a `3_Builder`. El
-     constructor corrige en el mismo worktree, repite la verificación de los
-     chunks, y se vuelve a `review packet`, al panel completo y a
+     constructor corrige en el mismo worktree, hace commit, ejecuta
+     `build reverify` y se vuelve a `review packet`, al panel completo y a
      `cycle decide`.
+   - **INCOMPLETE:** la construcción no terminó. Completa lo que lista
+     `cycle/incomplete.md` (chunks con `gengis`, `build evidence`), regenera
+     el paquete, repite el panel si el nivel lo exige y vuelve a decidir.
    - **ESCALATE:** detente e informa a la persona responsable con el informe
      del ciclo. No sigas corrigiendo por tu cuenta: una tarea escalada sigue
      escalada aunque un panel posterior salga limpio.

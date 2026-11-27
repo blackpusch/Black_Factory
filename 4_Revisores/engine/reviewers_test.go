@@ -89,6 +89,9 @@ func TestPacketTiersAndRequiredReviewers(t *testing.T) {
 				t.Fatalf("tier=%d required=%v (motivos %v); esperado %d %q", p.Tier, p.Required, p.TierReasons, c.tier, c.required)
 			}
 			md, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+			if !strings.Contains(string(md), "**Revisión preliminar:**") {
+				t.Fatal("una tarea sin construir con gengis debe marcarse como revisión preliminar")
+			}
 			for f := range c.files {
 				if !strings.Contains(string(md), f) {
 					t.Fatalf("el paquete no menciona %s", f)

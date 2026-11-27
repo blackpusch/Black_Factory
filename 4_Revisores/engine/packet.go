@@ -290,6 +290,17 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 			fmt.Fprintf(&b, "- %s\n", w)
 		}
 	}
+	b.WriteString("\n## Estado de la construcción\n\n")
+	if c, err := builder.Completion(taskDir); err != nil {
+		fmt.Fprintf(&b, "- no se pudo comprobar: %v\n", err)
+	} else if c.Complete {
+		b.WriteString("- Completa: todas las tareas tienen evidencia válida de gengis.\n")
+	} else {
+		b.WriteString("**Revisión preliminar:** la construcción no ha terminado. Revisa lo que hay; 5_Cycle_Approver no aprobará hasta que esté completa. Falta:\n\n")
+		for _, m := range c.Missing {
+			fmt.Fprintf(&b, "- %s\n", m)
+		}
+	}
 	b.WriteString("\n## Evidencia de gengis\n\n")
 	b.WriteString(evidenceSummary(taskDir))
 	if p.DiffTruncated {
