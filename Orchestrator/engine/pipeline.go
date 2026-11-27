@@ -263,8 +263,11 @@ func (r *run) fromDoc(ctx context.Context) error {
 		r.res.Message = "spec ASDD redactada: una persona debe aprobarla (2_Spec_Writer/spec approve " + r.res.Doc + " --by \"…\") y después ejecutar bf resume " + r.recordPath()
 		return r.save()
 	}
-	if err := r.writeFTD(ctx); err != nil {
-		return err
+	// Al reanudar, un FTD que ya pasa su gate no se vuelve a redactar.
+	if rep, err := specwriter.Gate(r.res.Doc, false); err != nil || !rep.OK {
+		if err := r.writeFTD(ctx); err != nil {
+			return err
+		}
 	}
 	_, err := r.build(ctx, r.res.Doc)
 	return err
