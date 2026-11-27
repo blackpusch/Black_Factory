@@ -383,12 +383,16 @@ func Decide(taskDir string, maxCycles int, now time.Time) (Decision, error) {
 	return d, writeJSON(filepath.Join(dir, "decision.json"), d)
 }
 
-func writeJSON(path string, v any) error {
+func writeJSON(path string, v any) error { return WriteJSONAtomic(path, v) }
+
+// WriteJSONAtomic escribe v como JSON indentado de forma atómica, con un
+// temporal único en el mismo directorio (dos escritores no comparten archivo).
+// La usa también 6_Filtro_de_Riesgo.
+func WriteJSONAtomic(path string, v any) error {
 	js, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	// Temporal único en el mismo directorio: dos escritores no comparten archivo.
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
