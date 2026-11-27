@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	brain "blackfactory/brain"
@@ -28,35 +29,116 @@ type resolved struct {
 	chunks []ring.Chunk
 }
 
-// resolveChunks recorre st.Chunks en orden: gengis inserta los subchunks de un
-// RESPLIT en la posición del chunk sustituido (que pasa a st.Replaced).
-func resolveChunks(man Manifest, st ring.State) ([]resolved, error) {
-	inMan := map[string]bool{}
-	for _, mc := range man.Chunks {
-		inMan[mc.ID] = true
+var reReplan = regexp.MustCompile(`^Chunks afectados: (\S+) → ([^|]+?)\s*(\||$)`)
+
+// replanLineage reconstruye, desde los eventos REPLAN que registra gengis en
+// cada RESPLIT_CHUNK, qué subchunks sustituyeron a cada chunk.
+func replanLineage(st ring.State) map[string][]string {
+	lin := map[string][]string{}
+	for _, ev := range st.Events {
+		if ev.Kind != "REPLAN" {
+			continue
+		}
+		m := reReplan.FindStringSubmatch(ev.Detail)
+		if m == nil {
+			continue
+		}
+		for _, id := range strings.Split(m[2], ",") {
+			if id = strings.TrimSpace(id); id != "" {
+				lin[m[1]] = append(lin[m[1]], id)
+			}
+		}
 	}
+	return lin
+}
+
+// resolveChunks agrupa, para cada chunk del manifiesto, los chunks de gengis
+// que lo realizan: él mismo o, tras uno o varios RESPLIT_CHUNK (también
+// anidados o contiguos), sus subchunks según el linaje de los eventos REPLAN.
+// Sin eventos (estados antiguos), usa los subchunks cuyo ID empieza por el
+// del chunk sustituido.
+func resolveChunks(man Manifest, st ring.State) ([]resolved, error) {
+	byID := map[string]ring.Chunk{}
+	pos := map[string]int{}
+	for i, c := range st.Chunks {
+		byID[c.ID] = c
+		pos[c.ID] = i
+	}
+	lastUsed := -1
 	replaced := map[string]bool{}
 	for _, c := range st.Replaced {
 		replaced[c.ID] = true
 	}
-	var out []resolved
-	p := 0
+	inMan := map[string]bool{}
 	for _, mc := range man.Chunks {
-		r := resolved{mc: mc}
-		switch {
-		case p < len(st.Chunks) && st.Chunks[p].ID == mc.ID:
-			r.chunks = []ring.Chunk{st.Chunks[p]}
-			p++
-		case replaced[mc.ID]:
-			for p < len(st.Chunks) && !inMan[st.Chunks[p].ID] {
-				r.chunks = append(r.chunks, st.Chunks[p])
-				p++
+		inMan[mc.ID] = true
+	}
+	lin := replanLineage(st)
+	used := map[string]bool{}
+	var expand func(id string, depth int) ([]string, error)
+	expand = func(id string, depth int) ([]string, error) {
+		if depth > 32 {
+			return nil, fmt.Errorf("linaje de RESPLIT demasiado profundo o cíclico en %s", id)
+		}
+		if _, ok := byID[id]; ok && !replaced[id] {
+			return []string{id}, nil
+		}
+		if !replaced[id] {
+			return nil, fmt.Errorf("el chunk %s no está en .ring/state.json", id)
+		}
+		kids := lin[id]
+		if len(kids) == 0 {
+			for _, c := range st.Chunks {
+				if !inMan[c.ID] && !used[c.ID] && strings.HasPrefix(c.ID, id) {
+					kids = append(kids, c.ID)
+				}
 			}
-			if len(r.chunks) == 0 {
-				return nil, fmt.Errorf("%s fue sustituido (RESPLIT) pero no se encuentran sus subchunks en state.json", mc.ID)
+		}
+		if len(kids) == 0 {
+			// Último recurso: el bloque contiguo de subchunks tras lo ya agrupado.
+			for i := lastUsed + 1; i < len(st.Chunks); i++ {
+				c := st.Chunks[i]
+				if inMan[c.ID] || used[c.ID] {
+					if len(kids) > 0 {
+						break
+					}
+					continue
+				}
+				kids = append(kids, c.ID)
 			}
-		default:
+		}
+		if len(kids) == 0 {
+			return nil, fmt.Errorf("%s fue sustituido (RESPLIT) pero no se encuentran sus subchunks en state.json", id)
+		}
+		var out []string
+		for _, k := range kids {
+			ids, err := expand(k, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, ids...)
+		}
+		return out, nil
+	}
+	var out []resolved
+	for _, mc := range man.Chunks {
+		if _, ok := byID[mc.ID]; !ok && !replaced[mc.ID] {
 			return nil, fmt.Errorf("el chunk %s de build.json no está en .ring/state.json: la tarea no corresponde a este manifiesto", mc.ID)
+		}
+		ids, err := expand(mc.ID, 0)
+		if err != nil {
+			return nil, err
+		}
+		r := resolved{mc: mc}
+		for _, id := range ids {
+			if used[id] {
+				return nil, fmt.Errorf("el subchunk %s aparece en el linaje de dos chunks", id)
+			}
+			used[id] = true
+			if pos[id] > lastUsed {
+				lastUsed = pos[id]
+			}
+			r.chunks = append(r.chunks, byID[id])
 		}
 		out = append(out, r)
 	}

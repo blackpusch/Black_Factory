@@ -49,6 +49,10 @@ type LedgerItem struct {
 	Evidence     string        `json:"evidence,omitempty"`
 	OutcomeCycle int           `json:"outcome_cycle,omitempty"` // ciclo decidido en el que se registró el resultado
 	OutcomeAt    string        `json:"outcome_at,omitempty"`
+
+	// stash guarda, al repetir un ciclo, su última observación retirada: el
+	// hallazgo (con su ID y su resultado) sigue disponible para emparejarlo.
+	stash *Observation
 }
 
 // Ledger es el registro de hallazgos de la tarea (cycle/ledger.json).
@@ -57,7 +61,12 @@ type Ledger struct {
 	Items []LedgerItem `json:"items"`
 }
 
-func (it LedgerItem) last() Observation { return it.Observations[len(it.Observations)-1] }
+func (it LedgerItem) last() Observation {
+	if len(it.Observations) == 0 && it.stash != nil {
+		return *it.stash
+	}
+	return it.Observations[len(it.Observations)-1]
+}
 
 func (it LedgerItem) seenIn(c int) bool {
 	for _, o := range it.Observations {
@@ -103,7 +112,9 @@ func readLedger(taskDir string) (Ledger, error) {
 }
 
 // strip quita las observaciones del ciclo c (al repetir cycle decide sobre el
-// mismo ciclo) y los hallazgos que solo existían en él.
+// mismo ciclo). Los hallazgos que solo existían en él se conservan, con su ID
+// y su resultado, para volver a emparejarlos; prune retira los que no
+// reaparecen.
 func (l Ledger) strip(c int) Ledger {
 	out := Ledger{Next: 1}
 	for _, it := range l.Items {
@@ -113,8 +124,9 @@ func (l Ledger) strip(c int) Ledger {
 				obs = append(obs, o)
 			}
 		}
-		if len(obs) == 0 {
-			continue
+		if len(obs) == 0 && len(it.Observations) > 0 {
+			last := it.Observations[len(it.Observations)-1]
+			it.stash = &last
 		}
 		it.Observations = obs
 		out.Items = append(out.Items, it)
@@ -122,6 +134,20 @@ func (l Ledger) strip(c int) Ledger {
 		if _, err := fmt.Sscanf(it.ID, "F-%d", &n); err == nil && n >= out.Next {
 			out.Next = n + 1
 		}
+	}
+	return out
+}
+
+// prune retira los hallazgos sin observaciones (solo existían en un ciclo
+// repetido y no han reaparecido) y limpia los stash.
+func (l Ledger) prune() Ledger {
+	out := Ledger{Next: l.Next}
+	for _, it := range l.Items {
+		if len(it.Observations) == 0 {
+			continue
+		}
+		it.stash = nil
+		out.Items = append(out.Items, it)
 	}
 	return out
 }
@@ -215,7 +241,7 @@ func assign(prev Ledger, c int, items []*Item) Ledger {
 		it.ID = l.Items[match].ID
 		it.State = l.Items[match].State(c)
 	}
-	return l
+	return l.prune()
 }
 
 func writeLedger(taskDir string, l Ledger) error {
