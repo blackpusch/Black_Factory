@@ -47,7 +47,8 @@ conservan en las comprobaciones siguientes de la tarea.
   estado actual (por ejemplo, si se editó a mano).
 - La aprobación humana queda ligada al commit, a los cambios sin commitear, al
   ciclo y a los motivos que vio la persona: un cambio de código o un motivo
-  nuevo (por ejemplo, otro `--hitl`) la invalida.
+  nuevo (por ejemplo, otro `--hitl`) la invalida. Si el estado cambia mientras
+  la persona confirma, `gate approve` no registra nada y pide repetir.
 - `gate approve` exige una terminal interactiva y escribir «aprobar». Es una
   barrera contra la aprobación accidental de un agente, no un control de
   seguridad: un proceso con una pseudoterminal podría simularla. Los archivos
@@ -80,7 +81,8 @@ Dos tareas pueden pasar por separado y romper la rama destino al juntarse.
    menos un `--test`:** las comprobaciones de la tarea no cubren lo que ya
    integraron otras tareas.
 6. Con `--apply`, y solo si no hay conflicto ni re-revisión y todo sale en
-   `0`, avanza la rama destino al commit de integración. Es atómico: si la
+   `0`, vuelve a comprobar el filtro (debe seguir despejado y sin cambios
+   respecto al inicio) y avanza la rama destino al commit de integración. Es atómico: si la
    rama destino se movió entretanto, no hace nada. Si está activa en un
    worktree, exige que esté limpio y avanza con `merge --ff-only`. Límite
    conocido: si alguien activa la rama destino en un worktree justo entre la

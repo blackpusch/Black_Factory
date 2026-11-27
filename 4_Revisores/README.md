@@ -64,6 +64,10 @@ Si el diff toca la interfaz (html, css, jsx, tsx, vue, svelte, plantillas o
 - `--vault` es obligatorio y la bóveda debe tener `wiki/risk_zones.md`.
 - Un diff de más de 400 KB no se incluye en el paquete: se listan los archivos
   y se pide revisarlos en el worktree.
+- Cada paquete tiene un **ID** (huella de `packet.md`, del documento aprobado
+  y de `wiki/risk_zones.md`). `review submit --packet <ID>` exige el ID del
+  paquete que recibió el revisor: un informe de un paquete anterior se
+  rechaza, y los ya entregados quedan obsoletos si el paquete cambia.
 - `review submit` aplica el contrato binario: `[✅ LGTM]` exacto o solo
   hallazgos `- [Pn] archivo:línea — resumen — escenario`. Además:
   - los hallazgos solo pueden citar archivos cambiados;
@@ -84,6 +88,6 @@ go build -o ../review ./cmd/review      # Windows: go build -o ..\review.exe .\c
 
 cd ../..
 4_Revisores/review packet GengiSWAP/gengis_task/<slug> --vault 0_Brain/vault
-4_Revisores/review submit GengiSWAP/gengis_task/<slug> --reviewer quality --file informe_quality.md
+4_Revisores/review submit GengiSWAP/gengis_task/<slug> --packet <ID> --reviewer quality --file informe_quality.md
 4_Revisores/review status GengiSWAP/gengis_task/<slug>
 ```

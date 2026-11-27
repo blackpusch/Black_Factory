@@ -200,6 +200,15 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 	}
 	in.Ready = in.ChecksPassed && len(in.Overlap) == 0 && projectTests > 0
 	if in.Ready && o.Apply {
+		// La autorización se vuelve a comprobar justo antes de avanzar: un
+		// --hitl, un cambio de código o de decisión durante las pruebas lo impide.
+		st2, err := GetStatus(taskDir)
+		if err != nil {
+			return fail(fmt.Errorf("el filtro ya no es válido: %w", err))
+		}
+		if !st2.Cleared || !SameResult(st.Result, st2.Result) {
+			return fail(errors.New("el filtro cambió durante la integración (motivos, ruta o código): no se avanza; vuelve a ejecutar gate integrate"))
+		}
 		if err := advance(man.Repo, o.Target, in.TargetCommit, in.MergeCommit); err != nil {
 			return fail(err)
 		}

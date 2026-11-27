@@ -168,7 +168,7 @@ func cmdApprove(args []string, e env) int {
 		fmt.Fprintln(e.errOut, "cancelado: no se escribió «aprobar»")
 		return exitError
 	}
-	a, err := riskgate.Approve(pos[0], *by, e.now())
+	a, err := riskgate.Approve(pos[0], *by, st.Result, e.now())
 	if err != nil {
 		fmt.Fprintln(e.errOut, "error:", err)
 		return exitError

@@ -16,7 +16,7 @@ y `5_Cycle_Approver` no aprobará hasta que la construcción esté completa.
 
 ```text
 4_Revisores/review packet <dir-tarea> --vault 0_Brain/vault
-4_Revisores/review submit <dir-tarea> --reviewer <security|quality|ux|ui> --file <informe.md>
+4_Revisores/review submit <dir-tarea> --packet <ID> --reviewer <security|quality|ux|ui> --file <informe.md>
 4_Revisores/review status <dir-tarea>
 ```
 
@@ -48,7 +48,10 @@ incompleto, `2` uso incorrecto.
    No le des tu opinión ni el razonamiento del constructor: un revisor que lo
    conoce no es independiente.
 3. **Guarda la respuesta literal** de cada revisor en un archivo y ejecuta
-   `review submit`. Si el motor rechaza el formato, devuelve el error al
+   `review submit` con `--packet <ID>`: el ID que mostró `review packet` al
+   entregar el paquete a ese revisor (también está en la cabecera de
+   `packet.md`). Si el paquete se regeneró mientras revisaba, el informe se
+   rechaza y hay que repetir la revisión con el paquete actual. Si el motor rechaza el formato, devuelve el error al
    **mismo** revisor para que lo corrija. No lo corrijas tú: alterarías su
    dictamen.
 4. **Ejecuta `review status`** hasta que diga «panel completo: true».

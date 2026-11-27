@@ -159,7 +159,7 @@ func writeReport(t *testing.T, content string) string {
 func TestSubmitAndStatus(t *testing.T) {
 	task, wt := fixture(t, map[string]string{"src/auth/login.go": "package auth\n"})
 	v := emptyVault(t)
-	if _, err := Submit(task, RoleQuality, writeReport(t, lgtmLine), now); err == nil {
+	if _, err := Submit(task, pid(t, task), RoleQuality, writeReport(t, lgtmLine), now); err == nil {
 		t.Fatal("sin paquete no se puede entregar")
 	}
 	if _, err := Packet(task, v, now); err != nil {
@@ -168,20 +168,20 @@ func TestSubmitAndStatus(t *testing.T) {
 	if st, _ := GetStatus(task); st.Complete || strings.Join(st.Missing, ",") != "security,quality" {
 		t.Fatalf("estado inicial: %+v", st)
 	}
-	if _, err := Submit(task, "legal", writeReport(t, lgtmLine), now); err == nil {
+	if _, err := Submit(task, pid(t, task), "legal", writeReport(t, lgtmLine), now); err == nil {
 		t.Fatal("revisor desconocido debe fallar")
 	}
-	if _, err := Submit(task, RoleSecurity, writeReport(t, "- [P1] src/otro.go:1 — x — y"), now); err == nil || !strings.Contains(err.Error(), "archivos cambiados") {
+	if _, err := Submit(task, pid(t, task), RoleSecurity, writeReport(t, "- [P1] src/otro.go:1 — x — y"), now); err == nil || !strings.Contains(err.Error(), "archivos cambiados") {
 		t.Fatalf("un hallazgo fuera del diff debe fallar: %v", err)
 	}
-	if _, err := Submit(task, RoleSecurity, writeReport(t, "- [P1] src/auth/login.go:1 — token expuesto — ghp_abcdefghijklmnopqrstuvwxyz0123 queda en logs"), now); err == nil || !strings.Contains(err.Error(), "G4") {
+	if _, err := Submit(task, pid(t, task), RoleSecurity, writeReport(t, "- [P1] src/auth/login.go:1 — token expuesto — ghp_abcdefghijklmnopqrstuvwxyz0123 queda en logs"), now); err == nil || !strings.Contains(err.Error(), "G4") {
 		t.Fatalf("un informe con un token debe bloquearse por G4: %v", err)
 	}
-	rep, err := Submit(task, RoleSecurity, writeReport(t, "- [P0] src/auth/login.go:1 — no comprueba la contraseña — cualquier usuario entra"), now)
+	rep, err := Submit(task, pid(t, task), RoleSecurity, writeReport(t, "- [P0] src/auth/login.go:1 — no comprueba la contraseña — cualquier usuario entra"), now)
 	if err != nil || rep.Verdict != VerdictFindings {
 		t.Fatalf("%+v %v", rep, err)
 	}
-	if _, err := Submit(task, RoleQuality, writeReport(t, lgtmLine), now); err != nil {
+	if _, err := Submit(task, pid(t, task), RoleQuality, writeReport(t, lgtmLine), now); err != nil {
 		t.Fatal(err)
 	}
 	st, _ := GetStatus(task)
@@ -193,7 +193,7 @@ func TestSubmitAndStatus(t *testing.T) {
 	if st, _ := GetStatus(task); st.Complete || st.Current {
 		t.Fatalf("tras cambiar el worktree el panel no puede estar completo: %+v", st)
 	}
-	if _, err := Submit(task, RoleQuality, writeReport(t, lgtmLine), now); err == nil || !strings.Contains(err.Error(), "cambió") {
+	if _, err := Submit(task, pid(t, task), RoleQuality, writeReport(t, lgtmLine), now); err == nil || !strings.Contains(err.Error(), "cambió") {
 		t.Fatalf("entregar contra un paquete desactualizado debe fallar: %v", err)
 	}
 	if _, err := Packet(task, v, now); err != nil {
@@ -216,8 +216,8 @@ func TestUntrackedContentEntersDiffG4AndStaleness(t *testing.T) {
 	if p.Tier != 2 || len(p.G4Warnings) == 0 || !strings.Contains(string(md), "hunter2") {
 		t.Fatalf("el contenido de un archivo nuevo debe entrar en el diff y en G4: tier=%d g4=%v", p.Tier, p.G4Warnings)
 	}
-	Submit(task, RoleQuality, writeReport(t, lgtmLine), now)
-	Submit(task, RoleSecurity, writeReport(t, lgtmLine), now)
+	Submit(task, pid(t, task), RoleQuality, writeReport(t, lgtmLine), now)
+	Submit(task, pid(t, task), RoleSecurity, writeReport(t, lgtmLine), now)
 	if st, _ := GetStatus(task); !st.Complete {
 		t.Fatalf("panel debía estar completo: %+v", st)
 	}
@@ -281,7 +281,7 @@ func TestRenameCountsSourceAndNonASCIIPaths(t *testing.T) {
 	if p.Tier != 2 || !strings.Contains(got, "src/auth/middleware.go") || !strings.Contains(got, "util_mw.go") || !strings.Contains(got, "auth/ñ.go") {
 		t.Fatalf("renombrado y ruta no ASCII: tier=%d files=%v", p.Tier, p.ChangedFiles)
 	}
-	if _, err := Submit(task, RoleSecurity, writeReport(t, "- [P2] auth/ñ.go:1 — x — y"), now); err != nil {
+	if _, err := Submit(task, pid(t, task), RoleSecurity, writeReport(t, "- [P2] auth/ñ.go:1 — x — y"), now); err != nil {
 		t.Fatalf("un revisor debe poder citar una ruta no ASCII: %v", err)
 	}
 }
@@ -410,5 +410,47 @@ func TestPacketListsPriorFindings(t *testing.T) {
 		if !strings.Contains(string(md), w) {
 			t.Fatalf("falta %q:\n%s", w, md)
 		}
+	}
+}
+
+// pid devuelve el ID del paquete vigente (el que se entregaría al revisor).
+func pid(t *testing.T, task string) string {
+	t.Helper()
+	var p PacketInfo
+	raw, _ := os.ReadFile(filepath.Join(task, "review", "packet.json"))
+	json.Unmarshal(raw, &p)
+	return p.ID
+}
+
+func TestSubmitRequiresTheDispatchedPacket(t *testing.T) {
+	task, wt := fixture(t, map[string]string{"src/a.go": "package a\n"})
+	v := emptyVault(t)
+	p1, _ := Packet(task, v, now)
+	if p1.ID == "" {
+		t.Fatal("el paquete debe tener ID")
+	}
+	md, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	if !strings.Contains(string(md), "ID del paquete: "+p1.ID) {
+		t.Fatal("packet.md debe mostrar su ID")
+	}
+	if _, err := Submit(task, "", RoleQuality, writeReport(t, lgtmLine), now); err == nil {
+		t.Fatal("sin ID de paquete debe fallar")
+	}
+	// El código cambia mientras el revisor trabaja: el paquete se regenera.
+	os.WriteFile(filepath.Join(wt, "src", "a.go"), []byte("package a // cambio\n"), 0o644)
+	p2, _ := Packet(task, v, now)
+	if _, err := Submit(task, p1.ID, RoleQuality, writeReport(t, lgtmLine), now); err == nil || !strings.Contains(err.Error(), "cambió mientras se revisaba") {
+		t.Fatalf("un informe tardío debe rechazarse: %v", err)
+	}
+	if _, err := Submit(task, p2.ID, RoleQuality, writeReport(t, lgtmLine), now); err != nil {
+		t.Fatal(err)
+	}
+	// Cambiar las zonas de riesgo también cambia el paquete y deja obsoletos los informes.
+	os.WriteFile(filepath.Join(v, "wiki", "risk_zones.md"), []byte("| ID | P | Rutas | Nivel |\n| `RZ-1` | `p` | `docs/` | `ALTO` | PR | x |\n"), 0o644)
+	if p3, _ := Packet(task, v, now); p3.ID == p2.ID {
+		t.Fatal("otra política de riesgo es otro paquete")
+	}
+	if st, _ := GetStatus(task); st.Complete || len(st.Stale) != 1 {
+		t.Fatalf("el informe del paquete anterior queda obsoleto: %+v", st)
 	}
 }

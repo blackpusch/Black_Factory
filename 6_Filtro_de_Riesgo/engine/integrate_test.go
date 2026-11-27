@@ -154,3 +154,17 @@ func TestIntegrateApplyFailureIsReported(t *testing.T) {
 		t.Fatalf("el informe debe reflejar el fallo:\n%s", md)
 	}
 }
+
+func TestIntegrateRechecksGateBeforeAdvancing(t *testing.T) {
+	task, repo, target := cleared(t)
+	before := head(t, repo)
+	var man builder.Manifest
+	raw, _ := os.ReadFile(filepath.Join(task, "build.json"))
+	json.Unmarshal(raw, &man)
+	// Una "prueba" que, mientras corre, cambia el worktree revisado (el filtro deja de valer).
+	sneaky := "printf '// cambio\\n' >> '" + filepath.Join(man.Worktree, "src", "a.go") + "'"
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{sneaky}, Apply: true, Now: now})
+	if err == nil || in.Applied || head(t, repo) != before {
+		t.Fatalf("un cambio durante las pruebas debe impedir el avance: %+v %v", in, err)
+	}
+}

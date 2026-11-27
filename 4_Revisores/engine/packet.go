@@ -42,6 +42,7 @@ const MaxDiffBytes = 400 * 1024
 
 // PacketInfo es la parte estructurada del paquete (review/packet.json).
 type PacketInfo struct {
+	ID            string   `json:"id"` // huella del paquete entregado (packet.md + documento aprobado + zonas de riesgo)
 	TaskDir       string   `json:"task_dir"`
 	Doc           string   `json:"doc"`
 	Vault         string   `json:"vault"`
@@ -228,11 +229,28 @@ func Packet(taskDir, vault string, now time.Time) (PacketInfo, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return info, err
 	}
+	md := packetMD(info, taskDir, diff)
+	info.ID = packetID(md, info)
+	md = "<!-- ID del paquete: " + info.ID + " (review submit --packet " + info.ID + ") -->\n" + md
 	js, _ := json.MarshalIndent(info, "", "  ")
 	if err := os.WriteFile(filepath.Join(dir, "packet.json"), append(js, '\n'), 0o644); err != nil {
 		return info, err
 	}
-	return info, os.WriteFile(filepath.Join(dir, "packet.md"), []byte(packetMD(info, taskDir, diff)), 0o644)
+	return info, os.WriteFile(filepath.Join(dir, "packet.md"), []byte(md), 0o644)
+}
+
+// packetID identifica el paquete que recibe el panel: su texto, el documento
+// aprobado y las zonas de riesgo. Si cambia cualquiera, los informes previos
+// quedan obsoletos.
+func packetID(md string, p PacketInfo) string {
+	h := sha256.New()
+	h.Write([]byte(md))
+	for _, f := range []string{p.Doc, filepath.Join(p.Vault, "wiki", "risk_zones.md")} {
+		raw, _ := os.ReadFile(f)
+		h.Write([]byte("\x00" + f + "\x00"))
+		h.Write(raw)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 // Compute calcula el paquete desde git y la bóveda sin escribir nada. Sirve

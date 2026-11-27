@@ -65,7 +65,7 @@ func pipeline(t *testing.T, o opts) (task, wt string) {
 		}
 		f := filepath.Join(t.TempDir(), role+".md")
 		os.WriteFile(f, []byte(content), 0o644)
-		if _, err := reviewers.Submit(b.TaskDir, role, f, now); err != nil {
+		if _, err := reviewers.Submit(b.TaskDir, p.ID, role, f, now); err != nil {
 			t.Fatalf("submit %s: %v", role, err)
 		}
 	}
@@ -158,7 +158,7 @@ func TestRequiresCycleApproval(t *testing.T) {
 
 func TestForcedAndApproval(t *testing.T) {
 	task, wt := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
-	if _, err := Approve(task, "Ana", now); err == nil {
+	if _, err := Approve(task, "Ana", shown(t, task), now); err == nil {
 		t.Fatal("sin gate check no se aprueba")
 	}
 	r, err := Check(task, []string{"cambia el formato de un informe que usa finanzas"}, now)
@@ -172,10 +172,10 @@ func TestForcedAndApproval(t *testing.T) {
 	if st, _ := GetStatus(task); st.Cleared {
 		t.Fatal("HITL sin aprobación no puede estar despejado")
 	}
-	if _, err := Approve(task, " ", now); err == nil {
+	if _, err := Approve(task, " ", shown(t, task), now); err == nil {
 		t.Fatal("aprobación sin nombre")
 	}
-	if _, err := Approve(task, "Ana", now); err != nil {
+	if _, err := Approve(task, "Ana", shown(t, task), now); err != nil {
 		t.Fatal(err)
 	}
 	if st, err := GetStatus(task); err != nil || !st.Cleared || st.Approval.By != "Ana" {
@@ -188,7 +188,7 @@ func TestForcedAndApproval(t *testing.T) {
 	if st, _ := GetStatus(task); st.Cleared {
 		t.Fatal("una aprobación no cubre motivos que la persona no vio")
 	}
-	if _, err := Approve(task, "Ana", now); err != nil {
+	if _, err := Approve(task, "Ana", shown(t, task), now); err != nil {
 		t.Fatal(err)
 	}
 	// Editar gate.json a mano se detecta.
@@ -241,7 +241,35 @@ func TestFastTrackNeedsNoApproval(t *testing.T) {
 	if _, err := Check(task, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Approve(task, "Ana", now); err == nil {
+	if _, err := Approve(task, "Ana", shown(t, task), now); err == nil {
 		t.Fatal("la vía rápida no admite aprobación")
+	}
+}
+
+// shown devuelve el resultado que gate approve enseñaría a la persona.
+func shown(t *testing.T, task string) Result {
+	t.Helper()
+	st, err := GetStatus(task)
+	if err != nil {
+		return Result{}
+	}
+	return st.Result
+}
+
+func TestApproveBindsToShownState(t *testing.T) {
+	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
+	if _, err := Check(task, []string{"motivo inicial"}, now); err != nil {
+		t.Fatal(err)
+	}
+	seen := shown(t, task)
+	// Mientras la persona lee, alguien añade otro motivo.
+	if _, err := Check(task, []string{"mueve dinero"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Approve(task, "Ana", seen, now); err == nil || !strings.Contains(err.Error(), "cambió mientras se confirmaba") {
+		t.Fatalf("no se aprueba un estado distinto del mostrado: %v", err)
+	}
+	if _, err := Approve(task, "Ana", shown(t, task), now); err != nil {
+		t.Fatal(err)
 	}
 }

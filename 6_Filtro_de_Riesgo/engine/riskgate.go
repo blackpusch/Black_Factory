@@ -301,13 +301,19 @@ func render(r Result) string {
 
 // Approve registra la aprobación humana de una ruta HITL vigente. La
 // comprobación de que la hace una persona (terminal y «aprobar») es del CLI.
-func Approve(taskDir, by string, now time.Time) (Approval, error) {
+//
+// shown es el resultado que se enseñó a la persona: si el estado cambió
+// mientras confirmaba (código, motivos o ciclo), no se aprueba.
+func Approve(taskDir, by string, shown Result, now time.Time) (Approval, error) {
 	if strings.TrimSpace(by) == "" {
 		return Approval{}, errors.New("falta quién aprueba")
 	}
 	r, err := current(taskDir)
 	if err != nil {
 		return Approval{}, err
+	}
+	if !SameResult(r, shown) {
+		return Approval{}, errors.New("el estado cambió mientras se confirmaba (código, motivos o ciclo): vuelve a ejecutar gate approve para ver el estado actual")
 	}
 	if r.Route != RouteHITL {
 		return Approval{}, errors.New("la ruta es vía rápida: no necesita aprobación humana")
@@ -334,6 +340,14 @@ func current(taskDir string) (Result, error) {
 		return saved, errors.New("gate.json no coincide con el estado actual (código, decisión o reglas): ejecuta gate check")
 	}
 	return r, nil
+}
+
+// SameResult compara dos resultados de la compuerta sin la hora de comprobación.
+func SameResult(a, b Result) bool {
+	a.CheckedAt, b.CheckedAt = "", ""
+	ja, _ := json.Marshal(a)
+	jb, _ := json.Marshal(b)
+	return string(ja) == string(jb)
 }
 
 // Status indica si la tarea puede integrarse.

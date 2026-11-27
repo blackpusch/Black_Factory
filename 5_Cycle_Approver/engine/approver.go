@@ -314,6 +314,14 @@ func evaluate(taskDir string, maxCycles int) (Decision, Ledger, error) {
 		d.Verdict = VerdictEscalate
 		d.Reason = fmt.Sprintf("%d hallazgo(s) bloqueante(s) P0/P1 tras agotar %d ciclo(s): decide una persona", len(d.Blocking), maxCycles)
 	}
+	// Una escalada registrada en este mismo ciclo es terminal: repetir la
+	// decisión con otros informes sobre el mismo código no la deshace.
+	for _, e := range h {
+		if e.Cycle == d.Cycle && e.Verdict == VerdictEscalate && d.Verdict != VerdictEscalate {
+			d.Verdict = VerdictEscalate
+			d.Reason = fmt.Sprintf("el ciclo %d ya se escaló: repetir la decisión no la deshace; decide una persona", d.Cycle)
+		}
+	}
 	d.Report = filepath.ToSlash(filepath.Join("cycle", fmt.Sprintf("cycle-%02d.md", d.Cycle)))
 	if d.Verdict == VerdictIncomplete {
 		d.Report = "cycle/incomplete.md"

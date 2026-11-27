@@ -28,6 +28,7 @@ type Report struct {
 	Reviewer    string    `json:"reviewer"`
 	Verdict     string    `json:"verdict"` // LGTM | FINDINGS
 	Findings    []Finding `json:"findings"`
+	PacketID    string    `json:"packet_id"`
 	PacketHead  string    `json:"packet_head"`
 	PacketDirty string    `json:"packet_dirty"`
 	SubmittedAt string    `json:"submitted_at"`
@@ -114,14 +115,22 @@ func validRole(r string) bool {
 	return false
 }
 
-// Submit valida el informe de un revisor contra el paquete vigente y lo registra.
-func Submit(taskDir, reviewer, reportPath string, now time.Time) (Report, error) {
+// Submit valida el informe de un revisor y lo registra. packetID es el ID del
+// paquete que se entregó al revisor: si el paquete vigente es otro (se
+// regeneró mientras revisaba), el informe se rechaza.
+func Submit(taskDir, packetID, reviewer, reportPath string, now time.Time) (Report, error) {
 	if !validRole(reviewer) {
 		return Report{}, fmt.Errorf("revisor desconocido %q (%s)", reviewer, strings.Join(Roles, " | "))
 	}
 	p, err := readPacket(taskDir)
 	if err != nil {
 		return Report{}, err
+	}
+	if strings.TrimSpace(packetID) == "" {
+		return Report{}, fmt.Errorf("falta el ID del paquete que recibió el revisor (--packet)")
+	}
+	if packetID != p.ID {
+		return Report{}, fmt.Errorf("el informe es del paquete %s, pero el vigente es %s: el paquete cambió mientras se revisaba; repite la revisión con el paquete actual", packetID, p.ID)
 	}
 	if err := current(taskDir, p); err != nil {
 		return Report{}, err
@@ -146,7 +155,7 @@ func Submit(taskDir, reviewer, reportPath string, now time.Time) (Report, error)
 			return Report{}, fmt.Errorf("el hallazgo cita %s, que no está entre los archivos cambiados del paquete", f.File)
 		}
 	}
-	rep := Report{Reviewer: reviewer, Verdict: verdict, Findings: findings, PacketHead: p.Head, PacketDirty: p.DirtyHash, SubmittedAt: now.Format(time.RFC3339)}
+	rep := Report{Reviewer: reviewer, Verdict: verdict, Findings: findings, PacketID: p.ID, PacketHead: p.Head, PacketDirty: p.DirtyHash, SubmittedAt: now.Format(time.RFC3339)}
 	dir := filepath.Join(taskDir, "review")
 	js, _ := json.MarshalIndent(rep, "", "  ")
 	if err := os.WriteFile(filepath.Join(dir, reviewer+".json"), append(js, '\n'), 0o644); err != nil {
@@ -184,7 +193,7 @@ func GetStatus(taskDir string) (Status, error) {
 		if json.Unmarshal(raw, &rep) != nil {
 			continue
 		}
-		if rep.PacketHead != p.Head || rep.PacketDirty != p.DirtyHash {
+		if rep.PacketID != p.ID || rep.PacketHead != p.Head || rep.PacketDirty != p.DirtyHash {
 			st.Stale = append(st.Stale, r)
 			continue
 		}

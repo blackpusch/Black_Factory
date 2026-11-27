@@ -105,22 +105,23 @@ func cmdPacket(args []string, out, errOut io.Writer, now func() time.Time) int {
 	if len(p.Required) > 0 {
 		req = strings.Join(p.Required, ", ")
 	}
-	fmt.Fprintf(out, "Paquete: %s/review/packet.md\nNivel de riesgo %d (%s)\nRevisores obligatorios: %s\n",
-		pos[0], p.Tier, strings.Join(p.TierReasons, "; "), req)
+	fmt.Fprintf(out, "Paquete: %s/review/packet.md\nID del paquete: %s (entrégalo al revisor y úsalo en review submit --packet)\nNivel de riesgo %d (%s)\nRevisores obligatorios: %s\n",
+		pos[0], p.ID, p.Tier, strings.Join(p.TierReasons, "; "), req)
 	return exitOK
 }
 
 func cmdSubmit(args []string, out, errOut io.Writer, now func() time.Time) int {
-	flags, pos := splitArgs(args, map[string]bool{"reviewer": true, "file": true})
+	flags, pos := splitArgs(args, map[string]bool{"reviewer": true, "file": true, "packet": true})
 	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	reviewer := fs.String("reviewer", "", "rol del revisor")
 	file := fs.String("file", "", "informe del revisor")
-	if err := fs.Parse(flags); err != nil || len(pos) != 1 || *reviewer == "" || *file == "" {
-		fmt.Fprintln(errOut, "uso: review submit <dir-tarea> --reviewer <security|quality|ux|ui> --file <informe.md>")
+	packet := fs.String("packet", "", "ID del paquete que se entregó al revisor (cabecera de packet.md)")
+	if err := fs.Parse(flags); err != nil || len(pos) != 1 || *reviewer == "" || *file == "" || *packet == "" {
+		fmt.Fprintln(errOut, "uso: review submit <dir-tarea> --packet <ID> --reviewer <security|quality|ux|ui> --file <informe.md>")
 		return exitUsage
 	}
-	rep, err := reviewers.Submit(pos[0], *reviewer, *file, now())
+	rep, err := reviewers.Submit(pos[0], *packet, *reviewer, *file, now())
 	if err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError

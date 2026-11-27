@@ -42,7 +42,8 @@ agrupa los hallazgos duplicados y decide:
 - **El máximo se fija** en la primera decisión de la tarea (queda en
   `history.json`); pedir otro después es un error.
 - **La escalada es definitiva:** una vez escalada, el motor devuelve
-  `ESCALATE` en todos los ciclos siguientes, aunque el panel quede limpio. La
+  `ESCALATE` en todos los ciclos siguientes, aunque el panel quede limpio, y
+  también si se repite la decisión del mismo ciclo con otros informes. La
   resolución es humana y queda fuera de este motor.
 - **Verificación:** `cycle status` recalcula la decisión completa (veredicto,
   nivel, revisores, hallazgos y máximo) y falla si el worktree cambió o si

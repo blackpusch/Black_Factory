@@ -11,6 +11,7 @@ import (
 	"time"
 
 	builder "blackfactory/builder"
+	reviewers "blackfactory/reviewers"
 )
 
 func TestCLI_Usage(t *testing.T) {
@@ -51,13 +52,21 @@ func TestCLI_SuccessPath(t *testing.T) {
 	rep := filepath.Join(base, "q.md")
 	os.WriteFile(rep, []byte("[✅ LGTM]\n"), 0o644)
 
+	var pout, perr bytes.Buffer
+	if code := run([]string{"packet", task, "--vault", vault}, &pout, &perr, time.Now); code != exitOK || !strings.Contains(pout.String(), "ID del paquete: ") {
+		t.Fatalf("packet: %d %s %s", code, pout.String(), perr.String())
+	}
+	var p reviewers.PacketInfo
+	raw, _ := os.ReadFile(filepath.Join(task, "review", "packet.json"))
+	json.Unmarshal(raw, &p)
 	steps := []struct {
 		args []string
 		code int
 	}{
-		{[]string{"packet", task, "--vault", vault}, exitOK},
 		{[]string{"status", task}, exitError},
-		{[]string{"submit", task, "--reviewer", "quality", "--file", rep}, exitOK},
+		{[]string{"submit", task, "--reviewer", "quality", "--file", rep}, exitUsage},
+		{[]string{"submit", task, "--packet", "otro", "--reviewer", "quality", "--file", rep}, exitError},
+		{[]string{"submit", task, "--packet", p.ID, "--reviewer", "quality", "--file", rep}, exitOK},
 		{[]string{"status", task, "--json"}, exitOK},
 	}
 	for _, s := range steps {

@@ -54,13 +54,14 @@ func coversOf(files map[string]string) []string {
 // panel genera el paquete y entrega un informe por revisor (rol → contenido).
 func panel(t *testing.T, task, vault string, reports map[string]string) {
 	t.Helper()
-	if _, err := reviewers.Packet(task, vault, now); err != nil {
+	pk, err := reviewers.Packet(task, vault, now)
+	if err != nil {
 		t.Fatal(err)
 	}
 	for role, content := range reports {
 		p := filepath.Join(t.TempDir(), role+".md")
 		os.WriteFile(p, []byte(content), 0o644)
-		if _, err := reviewers.Submit(task, role, p, now); err != nil {
+		if _, err := reviewers.Submit(task, pk.ID, role, p, now); err != nil {
 			t.Fatalf("submit %s: %v", role, err)
 		}
 	}
@@ -374,5 +375,22 @@ func TestLedgerSameLineDifferentDefectIsNew(t *testing.T) {
 	out := assign(l, 2, []*Item{it})
 	if it.ID != "F-002" || len(out.Items) != 2 {
 		t.Fatalf("otro defecto en la misma línea es un hallazgo nuevo: %+v", it)
+	}
+}
+
+func TestEscalationIsTerminalWithinTheSameCycle(t *testing.T) {
+	task, _, vault := fixture(t, map[string]string{"src/a.go": "package a\n"})
+	panel(t, task, vault, map[string]string{"quality": "- [P1] src/a.go:1 — falla — entrada vacía da panic"})
+	if d, err := Decide(task, 1, now); err != nil || d.Verdict != VerdictEscalate {
+		t.Fatalf("ciclo 1 de 1 con bloqueante: %+v %v", d, err)
+	}
+	// Se repite el panel sobre el mismo código con un LGTM: la escalada se mantiene.
+	panel(t, task, vault, map[string]string{"quality": "[✅ LGTM]"})
+	d, err := Decide(task, 0, now)
+	if err != nil || d.Verdict != VerdictEscalate {
+		t.Fatalf("la escalada no puede desaparecer en la misma ronda: %+v %v", d, err)
+	}
+	if _, err := Verify(task); err != nil {
+		t.Fatal(err)
 	}
 }
