@@ -290,8 +290,14 @@ func extractTargetRepo(lines []string) string {
 }
 
 func extractConcretePath(text string) string {
-	for _, m := range reBackticked.FindAllStringSubmatch(text, -1) {
-		if p := sanitizeRepoCandidate(m[1]); p != "" {
+	for i, m := range reBackticked.FindAllStringSubmatch(text, -1) {
+		// Un marcador sin completar como primer valor deja el destino sin
+		// resolver: no se toma otro texto entre acentos graves de la línea
+		// (p. ej. «Modo QA» en una nota) como si fuera el repositorio.
+		if i == 0 && strings.ContainsAny(m[1], "<>") {
+			return ""
+		}
+		if p := sanitizeRepoCandidate(m[1]); p != "" && looksLikePath(p) {
 			return p
 		}
 	}
@@ -306,6 +312,15 @@ func extractConcretePath(text string) string {
 	}
 	return ""
 }
+
+// looksLikePath exige forma de ruta: absoluta, con letra de unidad, UNC, ~ o
+// con un separador.
+func looksLikePath(p string) bool {
+	return strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~") || strings.HasPrefix(p, `\\`) ||
+		reDriveLetter.MatchString(p) || strings.ContainsAny(p, `/\`)
+}
+
+var reDriveLetter = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
 
 func sanitizeRepoCandidate(raw string) string {
 	s := strings.TrimSpace(raw)

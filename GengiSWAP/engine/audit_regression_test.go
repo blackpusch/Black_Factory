@@ -257,3 +257,17 @@ func TestEnvAllowlistReviewFixes(t *testing.T) {
 		}
 	}
 }
+
+func TestTargetRepoIgnoresPlaceholderAndNonPaths(t *testing.T) {
+	cases := map[string]string{
+		"- **Repositorio destino:** `<RUTA_REPO>` (en `Modo QA` usa el workspace)": "",
+		"- **Repositorio destino:** `Modo QA`":                                     "",
+		"- **Repositorio destino:** `/tmp/app` (en `Modo QA` no aplica)":           filepath.FromSlash("/tmp/app"),
+		"- **Repositorio destino:** `C:\\repos\\app`":                              filepath.FromSlash(`C:\repos\app`),
+	}
+	for line, want := range cases {
+		if got := extractTargetRepo([]string{line}); got != want {
+			t.Fatalf("%q → %q, esperado %q", line, got, want)
+		}
+	}
+}
