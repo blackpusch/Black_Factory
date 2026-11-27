@@ -38,6 +38,10 @@ type ShellRunner struct {
 }
 
 func (r ShellRunner) Run(ctx context.Context, command string) (Evidence, error) {
+	// Defensa en profundidad: aunque el plan ya se validó, nada destructivo se ejecuta.
+	if err := CheckCommand(command); err != nil {
+		return Evidence{Command: command}, err
+	}
 	cctx := ctx
 	if r.Timeout > 0 {
 		var cancel context.CancelFunc

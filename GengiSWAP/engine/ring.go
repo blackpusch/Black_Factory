@@ -431,6 +431,9 @@ func validateChunks(chunks []Chunk, existing map[string]bool) error {
 			if rePlaceholderCmd.MatchString(cmd) {
 				return fmt.Errorf("%w: %s tiene un marcador sin completar en %q", ErrInvalidChunk, c.ID, cmd)
 			}
+			if err := CheckCommand(cmd); err != nil {
+				return fmt.Errorf("%w: %s: %v", ErrInvalidChunk, c.ID, err)
+			}
 		}
 		if c.RedSkip != "" {
 			reason := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.RedSkip)), "ninguna")), "—-:– "))
