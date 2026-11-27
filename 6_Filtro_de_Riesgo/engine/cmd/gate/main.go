@@ -3,14 +3,17 @@
 //	gate check <dir-tarea> [--hitl "motivo"]... [--json]
 //	gate approve <dir-tarea> --by "<persona>"   (solo en una terminal interactiva)
 //	gate status <dir-tarea> [--json]
+//	gate integrate <dir-tarea> --target <rama> [--test "cmd"]... [--apply] [--json]
 //
-// Códigos de salida: 0 vía rápida o HITL aprobado, 5 HITL pendiente de una
-// persona, 1 error (o comprobación que ya no vale), 2 uso incorrecto.
+// Códigos de salida: 0 vía rápida o HITL aprobado (integrate: lista o
+// integrada), 5 HITL pendiente de una persona, 6 integrate requiere acción
+// (conflicto, re-revisión o comprobaciones fallidas), 1 error, 2 uso incorrecto.
 package main
 
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -26,6 +29,7 @@ const (
 	exitError   = 1
 	exitUsage   = 2
 	exitPending = 5
+	exitAction  = 6
 )
 
 type env struct {
@@ -53,6 +57,8 @@ func run(args []string, e env) int {
 		return cmdApprove(args[1:], e)
 	case "status":
 		return cmdStatus(args[1:], e)
+	case "integrate":
+		return cmdIntegrate(args[1:], e)
 	case "-h", "--help", "help":
 		usage(e.out)
 		return exitOK
@@ -68,9 +74,11 @@ func usage(w io.Writer) {
 Subcomandos:
   check    Aplica las reglas deterministas (y --hitl del agente) y decide FAST_TRACK o HITL
   approve  Aprobación humana de una ruta HITL (terminal interactiva y «aprobar»)
-  status   Indica si la rama puede integrarse
+  status     Indica si la rama puede integrarse
+  integrate  Fusión de prueba con la rama destino + comprobaciones de la tarea y del proyecto; --apply avanza la rama destino
 
-Códigos de salida: 0 vía rápida o HITL aprobado, 5 HITL pendiente, 1 error, 2 uso incorrecto.
+Códigos de salida: 0 vía rápida o HITL aprobado (integrate: lista o integrada), 5 HITL pendiente,
+6 integrate requiere acción, 1 error, 2 uso incorrecto.
 `)
 }
 
@@ -198,6 +206,55 @@ func cmdStatus(args []string, e env) int {
 	}
 	if !st.Cleared {
 		return exitPending
+	}
+	return exitOK
+}
+
+func cmdIntegrate(args []string, e env) int {
+	flags, pos := splitArgs(args, map[string]bool{"target": true, "test": true})
+	fs := flag.NewFlagSet("integrate", flag.ContinueOnError)
+	fs.SetOutput(e.errOut)
+	target := fs.String("target", "", "rama destino (p. ej. main)")
+	var tests multi
+	fs.Var(&tests, "test", "prueba del proyecto sobre el resultado de la fusión (repetible)")
+	apply := fs.Bool("apply", false, "si todo pasa, avanzar la rama destino")
+	asJSON := fs.Bool("json", false, "salida JSON")
+	if err := fs.Parse(flags); err != nil || len(pos) != 1 || strings.TrimSpace(*target) == "" {
+		fmt.Fprintln(e.errOut, `uso: gate integrate <dir-tarea> --target <rama> [--test "cmd"]... [--apply] [--json]`)
+		return exitUsage
+	}
+	in, err := riskgate.Integrate(pos[0], riskgate.IntegrateOptions{Target: *target, Tests: tests, Apply: *apply, Now: e.now()})
+	if errors.Is(err, riskgate.ErrNotCleared) {
+		fmt.Fprintln(e.errOut, "error:", err)
+		return exitPending
+	}
+	if err != nil && in.TargetCommit == "" {
+		fmt.Fprintln(e.errOut, "error:", err)
+		return exitError
+	}
+	if *asJSON {
+		writeJSON(e.out, in)
+	} else {
+		fmt.Fprintf(e.out, "Integración en %s · informe: %s/gate/integration.md\n", in.Target, pos[0])
+		for _, c := range in.Checks {
+			fmt.Fprintf(e.out, "  %s: `%s` → %d\n", c.Chunk, c.Command, c.ExitCode)
+		}
+		for _, a := range in.Actions {
+			fmt.Fprintf(e.out, "  - %s\n", a)
+		}
+		switch {
+		case in.Applied:
+			fmt.Fprintf(e.out, "  %s avanzó a %s\n", in.Target, in.MergeCommit)
+		case in.Ready && !in.AlreadyMerged:
+			fmt.Fprintf(e.out, "  lista para integrarse (commit de prueba %s); usa --apply para avanzar %s\n", in.MergeCommit, in.Target)
+		}
+	}
+	if err != nil {
+		fmt.Fprintln(e.errOut, "error:", err)
+		return exitError
+	}
+	if !in.Ready {
+		return exitAction
 	}
 	return exitOK
 }

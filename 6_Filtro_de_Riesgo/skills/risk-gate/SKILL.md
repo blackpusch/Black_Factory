@@ -29,11 +29,13 @@ Códigos de salida: `0` vía rápida o `HITL` aprobado, `5` `HITL` pendiente,
    `--hitl "motivo concreto"`. Ante la duda, añádelo: solo puede subir a HITL.
 2. Ejecuta `gate check`.
 3. Según la ruta:
-   - **FAST_TRACK (0):** la rama puede integrarse directamente. Antes de
-     hacerlo, confirma con `gate status` que sigue en `0`.
+   - **FAST_TRACK (0):** integra con `gate integrate <dir-tarea> --target
+     <rama> --test "<pruebas del proyecto>" --apply`. Si devuelve `6`, sigue
+     las acciones de `gate/integration.md` (conflicto, re-revisión o pruebas
+     rotas); no fuerces la fusión a mano.
    - **HITL (5):** abre un PR de la rama con `gate/gate.md` como descripción
      y avisa a la persona responsable. Detente hasta que `gate status`
-     devuelva `0`.
+     devuelva `0`; después integra como en la vía rápida (o mediante el PR).
 
 ## Reglas
 

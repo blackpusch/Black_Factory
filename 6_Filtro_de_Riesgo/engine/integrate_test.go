@@ -1,0 +1,156 @@
+package riskgate
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	builder "blackfactory/builder"
+)
+
+// cleared prepara una tarea de vía rápida (src/a.go) y devuelve tarea, repo y rama destino.
+func cleared(t *testing.T) (task, repo, target string) {
+	t.Helper()
+	task, _ = pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
+	if r, err := Check(task, nil, now); err != nil || r.Route != RouteFast {
+		t.Fatalf("%+v %v", r, err)
+	}
+	var man builder.Manifest
+	raw, _ := os.ReadFile(filepath.Join(task, "build.json"))
+	json.Unmarshal(raw, &man)
+	out, _ := exec.Command("git", "-C", man.Repo, "rev-parse", "--abbrev-ref", "HEAD").Output()
+	return task, man.Repo, strings.TrimSpace(string(out))
+}
+
+// commitOnTarget hace un commit en la rama destino del repo principal.
+func commitOnTarget(t *testing.T, repo string, files map[string]string, remove ...string) {
+	t.Helper()
+	for p, c := range files {
+		os.MkdirAll(filepath.Dir(filepath.Join(repo, p)), 0o755)
+		os.WriteFile(filepath.Join(repo, p), []byte(c), 0o644)
+	}
+	for _, p := range remove {
+		runGit(t, repo, "rm", "-q", p)
+	}
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-qm", "otra tarea en destino")
+}
+
+func head(t *testing.T, dir string) string {
+	out, _ := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
+	return strings.TrimSpace(string(out))
+}
+
+func TestIntegrateCleanAndApply(t *testing.T) {
+	task, repo, target := cleared(t)
+	before := head(t, repo)
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"git ls-files --error-unmatch README.md src/a.go"}, Now: now})
+	if err != nil || !in.Ready || in.Applied || in.TargetAdvanced || len(in.Checks) != 3 {
+		t.Fatalf("%+v %v", in, err)
+	}
+	if head(t, repo) != before {
+		t.Fatal("sin --apply la rama destino no se mueve")
+	}
+	// Sin pruebas del proyecto no queda lista ni se aplica.
+	if in, err := Integrate(task, IntegrateOptions{Target: target, Apply: true, Now: now}); err != nil || in.Ready || in.Applied || head(t, repo) != before ||
+		!strings.Contains(strings.Join(in.Actions, "\n"), "falta al menos una prueba del proyecto") {
+		t.Fatalf("sin --test: %+v %v", in, err)
+	}
+	in, err = Integrate(task, IntegrateOptions{Target: target, Tests: []string{"git ls-files --error-unmatch src/a.go"}, Apply: true, Now: now})
+	if err != nil || !in.Applied || head(t, repo) != in.MergeCommit {
+		t.Fatalf("--apply debe avanzar la rama destino (activa y limpia): %+v %v", in, err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "src", "a.go")); err != nil {
+		t.Fatal("el worktree de la rama destino debe quedar sincronizado")
+	}
+	if in, _ := Integrate(task, IntegrateOptions{Target: target, Now: now}); !in.AlreadyMerged {
+		t.Fatalf("repetir debe detectar que ya está integrada: %+v", in)
+	}
+}
+
+func TestIntegrateTargetAdvancedUnrelated(t *testing.T) {
+	task, repo, target := cleared(t)
+	commitOnTarget(t, repo, map[string]string{"lib/b.go": "package b\n"})
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"git ls-files --error-unmatch src/a.go"}, Apply: true, Now: now})
+	if err != nil || !in.Ready || !in.Applied || !in.TargetAdvanced || len(in.Overlap) != 0 {
+		t.Fatalf("%+v %v", in, err)
+	}
+}
+
+func TestIntegrateTogetherBreaksTarget(t *testing.T) {
+	task, repo, target := cleared(t)
+	before := head(t, repo)
+	// Otra tarea elimina README.md en destino; la prueba del proyecto lo necesita.
+	commitOnTarget(t, repo, nil, "README.md")
+	moved := head(t, repo)
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"git ls-files --error-unmatch README.md"}, Apply: true, Now: now})
+	if err != nil || in.Ready || in.Applied || in.ChecksPassed || !strings.Contains(strings.Join(in.Actions, "\n"), "falla sobre el resultado de la fusión") {
+		t.Fatalf("juntas rompen destino: %+v %v", in, err)
+	}
+	if h := head(t, repo); h != moved || h == before {
+		t.Fatal("con comprobaciones fallidas la rama destino no se mueve")
+	}
+}
+
+func TestIntegrateOverlapRequiresRereview(t *testing.T) {
+	task, repo, target := cleared(t)
+	// Otra tarea añade el mismo archivo con el mismo contenido: fusión limpia,
+	// pero el archivo revisado también cambia en destino.
+	commitOnTarget(t, repo, map[string]string{"src/a.go": "package a\n"})
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"git ls-files --error-unmatch src/a.go"}, Apply: true, Now: now})
+	if err != nil || in.Conflict != "" || in.Ready || in.Applied || strings.Join(in.Overlap, ",") != "src/a.go" ||
+		!strings.Contains(strings.Join(in.Actions, "\n"), "repite review packet") {
+		t.Fatalf("contenido revisado modificado: %+v %v", in, err)
+	}
+}
+
+func TestIntegrateConflict(t *testing.T) {
+	task, repo, target := cleared(t)
+	before := head(t, repo)
+	commitOnTarget(t, repo, map[string]string{"src/a.go": "package otro\n"})
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"git ls-files --error-unmatch src/a.go"}, Apply: true, Now: now})
+	if err != nil || in.Conflict == "" || in.Ready || in.Applied || !strings.Contains(strings.Join(in.Actions, "\n"), "conflicto") {
+		t.Fatalf("conflicto: %+v %v", in, err)
+	}
+	if head(t, repo) == before {
+		t.Fatal("el commit de prueba en destino debe seguir ahí")
+	}
+	if out, _ := exec.Command("git", "-C", repo, "worktree", "list").Output(); strings.Contains(string(out), "bf-integrate-") {
+		t.Fatalf("el worktree temporal debe eliminarse:\n%s", out)
+	}
+}
+
+func TestIntegrateRequiresClearedGate(t *testing.T) {
+	task, repo, target := cleared(t)
+	if _, err := Check(task, []string{"riesgo visto por el agente"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Integrate(task, IntegrateOptions{Target: target, Apply: true, Now: now}); !errors.Is(err, ErrNotCleared) {
+		t.Fatalf("HITL sin aprobar no se integra: %v", err)
+	}
+	_ = repo
+}
+
+func TestIntegrateUnknownTarget(t *testing.T) {
+	task, _, _ := cleared(t)
+	if _, err := Integrate(task, IntegrateOptions{Target: "no-existe", Now: now}); err == nil || !strings.Contains(err.Error(), "no existe") {
+		t.Fatalf("rama destino inexistente: %v", err)
+	}
+}
+
+func TestIntegrateApplyFailureIsReported(t *testing.T) {
+	task, repo, target := cleared(t)
+	os.WriteFile(filepath.Join(repo, "sucio.txt"), []byte("x\n"), 0o644) // destino activo y sucio
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"git ls-files --error-unmatch src/a.go"}, Apply: true, Now: now})
+	if err == nil || in.Ready || in.Applied {
+		t.Fatalf("un destino sucio no se avanza y no queda como lista: %+v %v", in, err)
+	}
+	md, _ := os.ReadFile(filepath.Join(task, "gate", "integration.md"))
+	if !strings.Contains(string(md), "requiere acción") || !strings.Contains(string(md), "error:") {
+		t.Fatalf("el informe debe reflejar el fallo:\n%s", md)
+	}
+}

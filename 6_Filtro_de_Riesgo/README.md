@@ -51,8 +51,42 @@ conservan en las comprobaciones siguientes de la tarea.
   `approval_hash`, y borrar `gate/gate.json` descarta los motivos `--hitl`
   anteriores (un `gate.json` ilegible sí bloquea). La aprobación real es la
   del PR.
-- El motor no hace merge ni abre PRs: decide y registra. La integración la
-  hace la persona o el paso siguiente, y solo con `gate status` en `0`.
+- El motor no abre PRs. La integración local la hace `gate integrate`, que
+  solo actúa con `gate status` en `0`.
+
+## Integración (`gate integrate`)
+
+Dos tareas pueden pasar por separado y romper la rama destino al juntarse.
+`gate integrate <dir-tarea> --target main [--test "cmd"]... [--apply]`:
+
+1. Exige `gate status` despejado (vía rápida o `HITL` aprobado) y el worktree
+   de la tarea limpio.
+2. En un **worktree temporal** parte de la rama destino y fusiona el commit
+   revisado (`merge --no-ff`). El worktree revisado no se toca. El commit de
+   prueba queda en `refs/blackfactory/integration/<slug>`.
+3. **Conflicto:** se aborta y se indica que una persona debe resolverlo en la
+   rama de la tarea y repetir la tubería desde `build reverify`.
+4. **Contenido revisado modificado:** si la rama destino avanzó y cambió
+   archivos que la tarea también cambió, se listan, y hay que fusionar la
+   rama destino en la tarea, ejecutar `build reverify` y repetir `review
+   packet`, el panel, `cycle decide` y `gate check`.
+5. Sobre el resultado de la fusión ejecuta los comandos de verificación de la
+   tarea y las pruebas del proyecto (`--test`, repetible). **Hace falta al
+   menos un `--test`:** las comprobaciones de la tarea no cubren lo que ya
+   integraron otras tareas.
+6. Con `--apply`, y solo si no hay conflicto ni re-revisión y todo sale en
+   `0`, avanza la rama destino al commit de integración. Es atómico: si la
+   rama destino se movió entretanto, no hace nada. Si está activa en un
+   worktree, exige que esté limpio y avanza con `merge --ff-only`. Límite
+   conocido: si alguien activa la rama destino en un worktree justo entre la
+   comprobación y el `update-ref`, ese worktree queda desincronizado.
+
+Escribe `gate/integration.json` y `gate/integration.md` (qué se comprobó y qué
+hay que repetir); cualquier error también queda en el informe. Una
+interrupción (Ctrl+C) elimina el worktree temporal, y cada ejecución limpia
+los restos de las anteriores (`git worktree prune`). Códigos de salida: `0` lista o integrada, `5` filtro sin
+despejar, `6` requiere acción (conflicto, re-revisión o comprobaciones
+fallidas), `1` error.
 
 ## Archivos que escribe (`<dir-tarea>/gate/`)
 
@@ -71,6 +105,7 @@ cd ../..
 6_Filtro_de_Riesgo/gate check GengiSWAP/gengis_task/<slug> [--hitl "motivo"]
 6_Filtro_de_Riesgo/gate approve GengiSWAP/gengis_task/<slug> --by "<persona>"   # una persona, en su terminal
 6_Filtro_de_Riesgo/gate status GengiSWAP/gengis_task/<slug>
+6_Filtro_de_Riesgo/gate integrate GengiSWAP/gengis_task/<slug> --target main --test "go test ./..." [--apply]
 ```
 
 Códigos de salida: `0` vía rápida o `HITL` aprobado, `5` `HITL` pendiente,

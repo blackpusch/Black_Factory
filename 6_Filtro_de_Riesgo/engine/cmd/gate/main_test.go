@@ -28,6 +28,9 @@ func TestUsageAndGuards(t *testing.T) {
 	if c := run([]string{"check", t.TempDir(), "--hitl", "x"}, e); c != exitError || !strings.Contains(errOut.String(), "5_Cycle_Approver") {
 		t.Fatalf("check sin decisión: %d %s", c, errOut.String())
 	}
+	if c := run([]string{"integrate", t.TempDir()}, e); c != exitUsage {
+		t.Fatalf("integrate sin --target: %d", c)
+	}
 	if c := run([]string{"status", t.TempDir()}, e); c != exitError {
 		t.Fatalf("status sin comprobación: %d", c)
 	}
