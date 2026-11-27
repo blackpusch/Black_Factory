@@ -1198,20 +1198,36 @@ func warnIfNoGit(out io.Writer, ws Workspace, repo string) {
 	fmt.Fprintln(out, "ADVERTENCIA: destino sin Git (repositorio no configurado o no resuelto) → alcance NO verificado, sin commit ni revert.")
 }
 
-func saveBaseRef(taskDir, ref string) {
+func saveBaseRef(taskDir, ref string) error {
 	if strings.TrimSpace(ref) == "" {
-		return
+		return nil
 	}
 	ringDir := filepath.Join(taskDir, ".ring")
-	_ = os.MkdirAll(ringDir, 0o755)
-	_ = os.WriteFile(filepath.Join(ringDir, "base_ref"), []byte(ref+"\n"), 0o644)
+	if err := os.MkdirAll(ringDir, 0o755); err != nil {
+		return fmt.Errorf("guardando base_ref: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(ringDir, "base_ref"), []byte(ref+"\n"), 0o644); err != nil {
+		return fmt.Errorf("guardando base_ref: %w", err)
+	}
+	return nil
 }
 
-func loadBaseRef(ctx context.Context, taskDir string, ws Workspace) (string, error) {
-	if b, err := os.ReadFile(filepath.Join(taskDir, ".ring", "base_ref")); err == nil {
+// loadBaseRef devuelve la base del siguiente intento: la guardada en el
+// estado con la decisión (next_base), o la de .ring/base_ref en estados
+// anteriores, o el HEAD si no hay ninguna. Un error de lectura no se toma
+// como ausencia: ampliaría los commits que revertiría un reintento.
+func loadBaseRef(ctx context.Context, taskDir string, st *State, ws Workspace) (string, error) {
+	if st != nil && strings.TrimSpace(st.NextBase) != "" {
+		return strings.TrimSpace(st.NextBase), nil
+	}
+	b, err := os.ReadFile(filepath.Join(taskDir, ".ring", "base_ref"))
+	switch {
+	case err == nil:
 		if ref := strings.TrimSpace(string(b)); ref != "" {
 			return ref, nil
 		}
+	case !errors.Is(err, os.ErrNotExist):
+		return "", fmt.Errorf("leyendo .ring/base_ref: %w", err)
 	}
 	return ws.Head(ctx)
 }
@@ -1284,7 +1300,13 @@ func PlanTask(ctx context.Context, cfg CLIConfig) error {
 	planErr := eng.planStep(ctx, st)
 	if st.PlanApproved {
 		if head, headErr := ws.Head(ctx); headErr == nil {
-			saveBaseRef(cfg.TaskDir, head)
+			st.NextBase = head
+			if err := eng.save(st); err != nil {
+				return err
+			}
+			if err := saveBaseRef(cfg.TaskDir, head); err != nil {
+				return err
+			}
 		}
 	}
 	if syncErr := SyncFiles(cfg.GengisRoot, cfg.TaskDir, st, prevEvents); syncErr != nil {
@@ -1332,7 +1354,7 @@ func CheckChunk(ctx context.Context, cfg CLIConfig) error {
 	c := &st.Chunks[i]
 
 	if n := len(c.Attempts); n == 0 || c.Attempts[n-1].Verdict != nil {
-		base, headErr := loadBaseRef(ctx, cfg.TaskDir, ws)
+		base, headErr := loadBaseRef(ctx, cfg.TaskDir, st, ws)
 		if headErr != nil {
 			return fmt.Errorf("leyendo HEAD base: %w", headErr)
 		}
@@ -1434,14 +1456,15 @@ func DecideChunk(ctx context.Context, cfg CLIConfig, opts DecideOptions) error {
 	warnIfNoGit(cfg.Out, ws, repo)
 	auditErr := eng.auditStep(ctx, st, i)
 	if auditErr == nil {
-		if st.Index >= len(st.Chunks) {
-			st.Status = "DONE"
-			eng.event(st, "MOTOR", "FIN", "", "todos los chunks aprobados")
+		if markDone(eng, st) {
+			// Estado de una versión anterior (decisión guardada sin cierre).
 			if err := eng.save(st); err != nil {
 				return err
 			}
-		} else if head, headErr := ws.Head(ctx); headErr == nil {
-			saveBaseRef(cfg.TaskDir, head)
+		} else if st.Index < len(st.Chunks) && st.NextBase != "" {
+			if err := saveBaseRef(cfg.TaskDir, st.NextBase); err != nil {
+				return err
+			}
 		}
 	}
 

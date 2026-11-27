@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -46,20 +47,18 @@ func (r ShellRunner) Run(ctx context.Context, command string) (Evidence, error) 
 	cmd.Env = withUTF8PythonEnv(os.Environ())
 	cmd.WaitDelay = 3 * time.Second
 
-	start := time.Now()
-	out, err := cmd.CombinedOutput()
-	ev := Evidence{Command: command, DurationMs: time.Since(start).Milliseconds()}
-
-	text := strings.ToValidUTF8(string(out), "")
 	max := r.MaxOutput
 	if max <= 0 {
 		max = 8000
 	}
-	if len(text) > max {
-		text = strings.ToValidUTF8(text[:max/2], "") + "\n…[truncado]…\n" + strings.ToValidUTF8(text[len(text)-max/2:], "")
-		ev.Truncated = true
-	}
-	ev.Output = text
+	// Solo se retienen el principio y el final mientras se ejecuta: una suite
+	// verbosa no ocupa más memoria que la evidencia que se conserva.
+	buf := &headTail{half: max / 2}
+	cmd.Stdout, cmd.Stderr = buf, buf
+	start := time.Now()
+	err := cmd.Run()
+	ev := Evidence{Command: command, DurationMs: time.Since(start).Milliseconds()}
+	ev.Output, ev.Truncated = buf.text()
 
 	if ctx.Err() != nil {
 		return ev, ctx.Err() // pausa o cancelación del anillo: no es evidencia
@@ -255,4 +254,51 @@ func (g GitWorkspace) Revert(ctx context.Context, base string) error {
 		return err
 	}
 	return nil
+}
+
+// headTail es un io.Writer acotado: guarda los primeros half bytes y los
+// últimos half bytes de todo lo escrito.
+type headTail struct {
+	half  int
+	head  []byte
+	tail  []byte // búfer circular de tamaño half
+	pos   int
+	total int
+	mu    sync.Mutex
+}
+
+func (h *headTail) Write(p []byte) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := len(p)
+	h.total += n
+	if room := h.half - len(h.head); room > 0 {
+		k := min(room, len(p))
+		h.head = append(h.head, p[:k]...)
+		p = p[k:]
+	}
+	for len(p) > 0 && h.half > 0 {
+		if len(h.tail) < h.half {
+			k := min(h.half-len(h.tail), len(p))
+			h.tail = append(h.tail, p[:k]...)
+			p = p[k:]
+			continue
+		}
+		k := min(h.half-h.pos, len(p))
+		copy(h.tail[h.pos:], p[:k])
+		h.pos = (h.pos + k) % h.half
+		p = p[k:]
+	}
+	return n, nil
+}
+
+// text devuelve la salida retenida (UTF-8 válido) e indica si se recortó.
+func (h *headTail) text() (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	tail := append(append([]byte{}, h.tail[h.pos:]...), h.tail[:h.pos]...)
+	if h.total <= len(h.head)+len(h.tail) {
+		return strings.ToValidUTF8(string(h.head)+string(tail), ""), false
+	}
+	return strings.ToValidUTF8(string(h.head), "") + "\n…[truncado]…\n" + strings.ToValidUTF8(string(tail), ""), true
 }

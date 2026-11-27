@@ -220,7 +220,8 @@ type State struct {
 	Index        int     `json:"index"`
 	Status       string  `json:"status"` // PLAN_PENDING | RUNNING | DONE | ABORTED
 	Chunks       []Chunk `json:"chunks"`
-	Replaced     []Chunk `json:"replaced,omitempty"` // chunks sustituidos por un REPLAN
+	Replaced     []Chunk `json:"replaced,omitempty"`  // chunks sustituidos por un REPLAN
+	NextBase     string  `json:"next_base,omitempty"` // HEAD base del siguiente chunk, guardado con la decisión que lo fija
 	Events       []Event `json:"events"`
 }
 
@@ -363,7 +364,11 @@ func (f FileStore) Save(st *State) error {
 		os.Remove(tmp.Name())
 		return err
 	}
-	return os.Rename(tmp.Name(), f.Path)
+	if err := os.Rename(tmp.Name(), f.Path); err != nil {
+		os.Remove(tmp.Name()) // un renombrado fallido no deja temporales
+		return err
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------- motor
@@ -551,9 +556,29 @@ func (e *Engine) Run(ctx context.Context, task Task, scope Scope, maxRetries int
 		}
 	}
 
-	st.Status = "DONE"
-	e.event(st, "MOTOR", "FIN", "", "todos los chunks aprobados")
+	markDone(e, st)
 	return st, e.save(st)
+}
+
+// markDone cierra la tarea si todos los chunks están aprobados. Es idempotente:
+// el evento FIN se registra una sola vez aunque se reanude varias veces.
+func markDone(e *Engine, st *State) bool {
+	if st.Status == "DONE" || st.Status == "ABORTED" || st.Index < len(st.Chunks) {
+		return false
+	}
+	for _, c := range st.Chunks {
+		if c.Status != StatusDone {
+			return false
+		}
+	}
+	st.Status = "DONE"
+	for _, ev := range st.Events {
+		if ev.Kind == "FIN" {
+			return true
+		}
+	}
+	e.event(st, "MOTOR", "FIN", "", "todos los chunks aprobados")
+	return true
 }
 
 func (e *Engine) planStep(ctx context.Context, st *State) error {
@@ -787,13 +812,28 @@ func (e *Engine) auditStep(ctx context.Context, st *State, i int) error {
 	}
 	v.At = e.Now()
 	att.Verdict = &v
-	e.event(st, "AUTOR", "DECISION", c.ID, fmt.Sprintf("Decisión: %s | Motivo: %s", v.Decision, v.Comment))
+	decision := fmt.Sprint(v.Decision)
+	if v.Decision == RetryChunk {
+		if v.Revert {
+			decision += " (con reversión)"
+		} else {
+			decision += " (sin reversión)"
+		}
+	}
+	e.event(st, "AUTOR", "DECISION", c.ID, fmt.Sprintf("Decisión: %s | Motivo: %s", decision, v.Comment))
 
 	switch v.Decision {
 	case GoNext:
 		c.Status = StatusDone
 		c.ApprovedOutput = att.ChefOutput
 		st.Index++
+		// La base del siguiente chunk y el cierre se guardan con la decisión.
+		if e.WS != nil {
+			if head, err := e.WS.Head(ctx); err == nil {
+				st.NextBase = head
+			}
+		}
+		markDone(e, st)
 
 	case RetryChunk:
 		if v.Revert {
@@ -816,10 +856,8 @@ func (e *Engine) auditStep(ctx context.Context, st *State, i int) error {
 		c.Status = StatusPartial
 
 	case Resplit:
-		if err := e.WS.Revert(ctx, att.BaseRef); err != nil {
-			att.Verdict = nil
-			return fmt.Errorf("revirtiendo %s: %w", c.ID, err)
-		}
+		// Primero se obtienen y validan los subchunks; Git solo se toca si la
+		// división es válida (cancelarla conserva HEAD y los archivos).
 		subs, err := e.Prep.Resplit(ctx, *c)
 		if err != nil {
 			att.Verdict = nil
@@ -834,6 +872,10 @@ func (e *Engine) auditStep(ctx context.Context, st *State, i int) error {
 		if err := validateChunks(subs, existing); err != nil {
 			att.Verdict = nil
 			return fmt.Errorf("resplit de %s: %w", c.ID, err)
+		}
+		if err := e.WS.Revert(ctx, att.BaseRef); err != nil {
+			att.Verdict = nil
+			return fmt.Errorf("revirtiendo %s: %w", c.ID, err)
 		}
 		for k := range subs {
 			subs[k].Status = StatusPending

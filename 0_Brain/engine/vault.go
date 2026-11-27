@@ -6,6 +6,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -243,7 +245,7 @@ func ProposeUpdate(vaultRoot string, req ProposeRequest) (ProposeResult, error) 
 	}
 
 	today := time.Now().Format("2006-01-02")
-	targetContent := buildProposedTargetContent(req.Content, Frontmatter{
+	targetFM := Frontmatter{
 		ID:           docID,
 		Title:        title,
 		Type:         docType,
@@ -253,7 +255,22 @@ func ProposeUpdate(vaultRoot string, req ProposeRequest) (ProposeResult, error) 
 		CoversPaths:  covers,
 		VerifiedHead: verifiedHead,
 		UpdatedAt:    today,
-	}, normTarget)
+	}
+	if hasExisting {
+		// Al actualizar solo el cuerpo se conservan los campos propios del
+		// documento (work_item, approval_hash, decisions_seeded…). Si el
+		// cuerpo cambia, una approval_hash conservada deja de coincidir y la
+		// aprobación queda invalidada, como debe.
+		targetFM.Extra = map[string]string{}
+		targetFM.ExtraLists = map[string][]string{}
+		for k, val := range existingDoc.Meta.Extra {
+			targetFM.Extra[k] = val
+		}
+		for k, val := range existingDoc.Meta.ExtraLists {
+			targetFM.ExtraLists[k] = append([]string{}, val...)
+		}
+	}
+	targetContent := buildProposedTargetContent(req.Content, targetFM, normTarget)
 
 	proposalsDir := filepath.Join(absVault, "_proposals")
 	if err := os.MkdirAll(proposalsDir, 0o755); err != nil {
@@ -309,6 +326,7 @@ func ProposeUpdate(vaultRoot string, req ProposeRequest) (ProposeResult, error) 
 	pb.WriteString("\n" + fence + "\n")
 
 	if err := writeFileAtomic(propAbs, []byte(pb.String())); err != nil {
+		os.Remove(propAbs) // libera el nombre reservado
 		return ProposeResult{}, err
 	}
 
@@ -403,15 +421,16 @@ func ApplyUpdate(vaultRoot string, opts ApplyOptions) (ApplyResult, error) {
 	if proposalID == "" {
 		proposalID = propRel
 	}
+	// El éxito solo se registra con el índice ya actualizado: si la
+	// reindexación falla, no hay línea OK y el reintento registra una sola.
+	idxStats, err := BuildIndex(absVault)
+	if err != nil {
+		return ApplyResult{}, fmt.Errorf("reindexando boveda tras apply (el documento se escribió; reintenta apply): %w", err)
+	}
 	logLine := fmt.Sprintf("- [%s] [APPLY] proposal=%s target=%s autor_approved=%v status=OK\n",
 		nowStr, proposalID, normTarget, opts.ApproveAutor)
 	if err := appendVaultLog(filepath.Join(absVault, "log.md"), logLine); err != nil {
 		return ApplyResult{}, fmt.Errorf("registrando log.md: %w", err)
-	}
-
-	idxStats, err := BuildIndex(absVault)
-	if err != nil {
-		return ApplyResult{}, fmt.Errorf("reindexando boveda tras apply: %w", err)
 	}
 
 	return ApplyResult{
@@ -604,13 +623,57 @@ func renderFrontmatter(fm Frontmatter) string {
 	b.WriteString(fmt.Sprintf("verified_head: %q\n", fm.VerifiedHead))
 	b.WriteString(fmt.Sprintf("updated_at: %q\n", fm.UpdatedAt))
 
-	for _, k := range []string{"target_path", "operation", "requires_autor_approval", "author_role"} {
+	fixed := []string{"target_path", "operation", "requires_autor_approval", "author_role"}
+	for _, k := range fixed {
 		if v, ok := fm.Extra[k]; ok {
 			b.WriteString(fmt.Sprintf("%s: %s\n", k, v))
 		}
 	}
+	// Resto de campos propios del documento, en orden estable.
+	var keys []string
+	for k := range fm.Extra {
+		if !containsString(fixed, k) && validYAMLKey(k) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if items, ok := fm.ExtraLists[k]; ok {
+			quoted := make([]string, len(items))
+			for i, it := range items {
+				quoted[i] = yamlScalar(it)
+			}
+			b.WriteString(k + ": [" + strings.Join(quoted, ", ") + "]\n")
+			continue
+		}
+		b.WriteString(k + ": " + yamlScalar(fm.Extra[k]) + "\n")
+	}
 	b.WriteString("---\n")
 	return b.String()
+}
+
+var (
+	reYAMLKey   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+	reYAMLPlain = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_./-]*$`)
+)
+
+func validYAMLKey(k string) bool { return reYAMLKey.MatchString(k) }
+
+// yamlScalar escribe un valor que el parser OKF vuelve a leer igual.
+func yamlScalar(v string) string {
+	if reYAMLPlain.MatchString(v) && !strings.EqualFold(v, "true") && !strings.EqualFold(v, "false") && !strings.EqualFold(v, "null") {
+		return v
+	}
+	return fmt.Sprintf("%q", v)
+}
+
+func containsString(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
 
 func writeYAMLList(b *strings.Builder, key string, items []string) {
@@ -633,8 +696,14 @@ func allocateProposalPath(proposalsDir, normTarget string) (string, string, erro
 			id = fmt.Sprintf("%s-%d", id, n+1)
 		}
 		cand := filepath.Join(proposalsDir, id+".md")
-		if _, err := os.Stat(cand); errors.Is(err, os.ErrNotExist) {
+		// Reserva exclusiva: dos propuestas simultáneas no comparten nombre.
+		f, err := os.OpenFile(cand, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			f.Close()
 			return id, cand, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", "", err
 		}
 	}
 	return "", "", errors.New("no se pudo asignar nombre unico de propuesta en _proposals/")
