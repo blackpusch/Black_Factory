@@ -15,7 +15,8 @@ integración:
 
 - Nivel de riesgo 2 del paquete de `4_Revisores` (autenticación, sesiones,
   cripto, migraciones, dependencias, CI/infraestructura, instrucciones del
-  arnés de agentes…).
+  arnés de agentes…), por ruta o por **operaciones sensibles en las líneas
+  añadidas** (la misma clasificación, recalculada).
 - Zonas de riesgo de `0_Brain` (`wiki/risk_zones.md`) tocadas por el diff.
 - Posibles datos sensibles en el diff (G4).
 - Base de datos o esquemas (G3): `.sql`, `.sqlite`, `.db`, `.ddl`, carpetas

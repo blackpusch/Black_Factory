@@ -233,7 +233,7 @@ func rules(p reviewers.PacketInfo, covers []string, coversErr error) (reasons, o
 func samePacket(a, b reviewers.PacketInfo) bool {
 	key := func(p reviewers.PacketInfo) string {
 		js, _ := json.Marshal([]any{p.Base, p.Head, p.DirtyHash, p.Tier, p.TierReasons, p.UI, p.Required,
-			p.ChangedFiles, p.RiskZones, p.G4Warnings, p.DiffBytes, p.DiffTruncated})
+			p.ChangedFiles, p.RiskZones, p.G4Warnings, p.Signals, p.SignalsCapped, p.DiffBytes, p.DiffTruncated})
 		return string(js)
 	}
 	return key(a) == key(b)

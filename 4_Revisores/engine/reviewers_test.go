@@ -2,6 +2,7 @@ package reviewers
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -244,16 +245,16 @@ func TestClassifyPathsGaps(t *testing.T) {
 		"src/csrf.go", "src/permissions.go", "db/migrate/001.rb", "alembic/versions/a.py", "Dockerfile", ".circleci/config.yml",
 		".github/actions/x/action.yml", "requirements.txt", "package.json", "go.sum", "CLAUDE.md", "0_Brain/skills/x/SKILL.md", ".claude/settings.json"}
 	for _, f := range tier2 {
-		if tier, _, _, _ := classify([]string{f}, nil, nil); tier != 2 {
+		if tier, _, _, _ := classify([]string{f}, nil, nil, nil); tier != 2 {
 			t.Errorf("%s debía ser nivel 2", f)
 		}
 	}
 	for _, f := range []string{"CMakeLists.txt", "docs/conf.py", "notes.txt", "src/export.go"} {
-		if tier, _, _, _ := classify([]string{f}, nil, nil); tier != 1 {
+		if tier, _, _, _ := classify([]string{f}, nil, nil, nil); tier != 1 {
 			t.Errorf("%s debía ser nivel 1 (código)", f)
 		}
 	}
-	if tier, _, _, _ := classify([]string{"docs/guia.md", "README.rst"}, nil, nil); tier != 0 {
+	if tier, _, _, _ := classify([]string{"docs/guia.md", "README.rst"}, nil, nil, nil); tier != 0 {
 		t.Error("solo .md/.rst es documentación")
 	}
 }
@@ -294,5 +295,102 @@ func TestHugeDiffIsNotInlined(t *testing.T) {
 	md, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
 	if !p.DiffTruncated || len(md) > MaxDiffBytes || !strings.Contains(string(md), "supera el límite") {
 		t.Fatalf("diff grande: truncated=%v tamaño=%d", p.DiffTruncated, len(md))
+	}
+}
+
+func TestSignalsFromAddedLines(t *testing.T) {
+	// Una cookie de sesión en un archivo de nombre inocuo sube a nivel 2.
+	task, wt := fixture(t, map[string]string{"src/app.js": "const x = 1\nres.cookie('sid', token, { httpOnly: true })\n"})
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Tier != 2 || strings.Join(p.Required, ",") != "security,quality" || len(p.Signals) != 1 ||
+		p.Signals[0].File != "src/app.js" || p.Signals[0].Line != 2 || p.Signals[0].Kind != "sesión o cookie" {
+		t.Fatalf("señal de cookie: %+v", p)
+	}
+	if !strings.Contains(strings.Join(p.TierReasons, "|"), "sesión o cookie): src/app.js:2") {
+		t.Fatalf("motivo con archivo y línea: %v", p.TierReasons)
+	}
+	md, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	if !strings.Contains(string(md), "src/app.js:2 (sesión o cookie)") {
+		t.Fatalf("el paquete debe listar la señal:\n%s", md)
+	}
+	// Línea correcta en un hunk a mitad de archivo y en un archivo sin seguimiento.
+	os.WriteFile(filepath.Join(wt, "src", "app.js"), []byte("const x = 1\nres.cookie('sid', token, { httpOnly: true })\n// a\n// b\nconst h = bcrypt.hashSync(pw, 10)\n"), 0o644)
+	os.WriteFile(filepath.Join(wt, "src", "pay.go"), []byte("package pay\n\nfunc f() { stripe.Charge() }\n"), 0o644)
+	p, _ = Packet(task, emptyVault(t), now)
+	got := map[string]bool{}
+	for _, s := range p.Signals {
+		got[fmt.Sprintf("%s:%d:%s", s.File, s.Line, s.Kind)] = true
+	}
+	for _, w := range []string{"src/app.js:2:sesión o cookie", "src/app.js:5:hash de contraseñas", "src/pay.go:3:pagos"} {
+		if !got[w] {
+			t.Fatalf("falta la señal %s en %+v", w, p.Signals)
+		}
+	}
+}
+
+func TestSignalsIgnoreDocsAndRemovedLines(t *testing.T) {
+	diff := "diff --git a/docs/guia.md b/docs/guia.md\n--- a/docs/guia.md\n+++ b/docs/guia.md\n@@ -0,0 +1 @@\n+Usamos bcrypt y cookies de sesión\n" +
+		"diff --git a/src/a.go b/src/a.go\n--- a/src/a.go\n+++ b/src/a.go\n@@ -1,2 +1,1 @@\n-res.cookie('x')\n ok\n"
+	if s, _ := ScanSignals(diff); len(s) != 0 {
+		t.Fatalf("ni la documentación ni las líneas borradas cuentan: %+v", s)
+	}
+	if tier, _, _, _ := classify([]string{"src/app.js"}, nil, nil, []Signal{{Kind: "pagos", File: "src/app.js", Line: 3}}); tier != 2 {
+		t.Fatal("una señal sube a nivel 2")
+	}
+}
+
+func TestSignalsReviewFixes(t *testing.T) {
+	kinds := func(code string) string {
+		d := "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -0,0 +1 @@\n+" + code + "\n"
+		sig, _ := ScanSignals(d)
+		var k []string
+		for _, s := range sig {
+			k = append(k, s.Kind)
+		}
+		return strings.Join(k, ",")
+	}
+	for code, want := range map[string]string{
+		"resp.set_cookie('sid', v)":                       "sesión o cookie",
+		"document.cookie = 'sid=' + t":                    "sesión o cookie",
+		"app.use(session({ secret: s }))":                 "sesión o cookie",
+		"const key = process.env.STRIPE_SECRET_KEY":       "secretos",
+		`tok := os.Getenv("API_TOKEN")`:                   "secretos",
+		"create_table :users do |t|":                      "cambio de esquema",
+		"await queryInterface.createTable('x', {})":       "cambio de esquema",
+		"const U = new mongoose.Schema({ name: String })": "cambio de esquema",
+	} {
+		if got := kinds(code); !strings.Contains(got, want) {
+			t.Fatalf("%q → %q, esperado %q", code, got, want)
+		}
+	}
+	// «++ » dentro de un hunk no es una cabecera de archivo.
+	d := "diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -0,0 +1,2 @@\n+++ notes.md\n+res.cookie('sid', t)\n"
+	if sig, _ := ScanSignals(d); len(sig) != 1 || sig[0].File != "src/a.js" || sig[0].Line != 2 {
+		t.Fatalf("cabecera falsa: %+v", sig)
+	}
+	// Rutas entrecomilladas y con tabulador final.
+	d = "diff --git \"a/caf\\303\\251.js\" \"b/caf\\303\\251.js\"\n+++ \"b/caf\\303\\251.js\"\n@@ -0,0 +1 @@\n+res.cookie('x')\n" +
+		"diff --git a/my doc.md b/my doc.md\n+++ b/my doc.md\t\n@@ -0,0 +1 @@\n+usa bcrypt\n"
+	if sig, _ := ScanSignals(d); len(sig) != 1 || sig[0].File != "café.js" {
+		t.Fatalf("rutas: %+v", sig)
+	}
+	// El texto no copia claves ni literales.
+	d = "diff --git a/src/p.js b/src/p.js\n+++ b/src/p.js\n@@ -0,0 +1 @@\n+const s = Stripe('sk_live_abcdef123456')\n"
+	if sig, _ := ScanSignals(d); len(sig) == 0 || strings.Contains(sig[0].Text, "abcdef") {
+		t.Fatalf("redacción: %+v", sig)
+	}
+	// Un archivo ruidoso no oculta otros tipos ni archivos.
+	var b strings.Builder
+	b.WriteString("diff --git a/t/f.js b/t/f.js\n+++ b/t/f.js\n@@ -0,0 +1,60 @@\n")
+	for i := 0; i < 60; i++ {
+		b.WriteString("+x.httpOnly = true\n")
+	}
+	b.WriteString("diff --git a/src/pay.go b/src/pay.go\n+++ b/src/pay.go\n@@ -0,0 +1 @@\n+stripe.Charge()\n")
+	sig, capped := ScanSignals(b.String())
+	if !capped || len(sig) != MaxSignalsPerKindFile+1 || sig[len(sig)-1].File != "src/pay.go" {
+		t.Fatalf("límites: capped=%v %+v", capped, sig)
 	}
 }

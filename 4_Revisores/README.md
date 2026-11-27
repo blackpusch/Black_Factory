@@ -30,7 +30,24 @@ estado del panel).
 | :---: | :--- | :--- |
 | 0 | Sin cambios, o solo documentación (`.md`, `.markdown`, `.rst`, `.adoc`) | ninguno |
 | 1 | Código ordinario (incluidos `.txt`, `CMakeLists.txt`, `docs/conf.py`…) | `quality` |
-| 2 | Zona de riesgo de 0_Brain; rutas sensibles en cualquier parte del nombre (auth/oauth, contraseñas, jwt, cripto, csrf, permisos, sesiones, secretos, tokens, billing, migraciones, alembic, Docker, CI, infraestructura); manifiestos de dependencias; instrucciones o configuración del arnés de agentes (`CLAUDE.md`, `AGENTS.md`, `SKILL.md`, `skills/`, `.claude/`…); posibles secretos en el diff (G4) | `security` y `quality` |
+| 2 | Zona de riesgo de 0_Brain; rutas sensibles en cualquier parte del nombre (auth/oauth, contraseñas, jwt, cripto, csrf, permisos, sesiones, secretos, tokens, billing, migraciones, alembic, Docker, CI, infraestructura); manifiestos de dependencias; instrucciones o configuración del arnés de agentes (`CLAUDE.md`, `AGENTS.md`, `SKILL.md`, `skills/`, `.claude/`…); posibles secretos en el diff (G4); **operaciones sensibles en las líneas añadidas**, aunque la ruta sea inocua | `security` y `quality` |
+
+### Señales por contenido
+
+Además de las rutas, `review packet` recorre las líneas añadidas del diff
+(incluidos los archivos nuevos, salvo documentación) y busca operaciones
+sensibles con patrones fijos: sesiones y cookies, secretos (variables de
+entorno de secretos, gestores de secretos, claves de API), hash de
+contraseñas, autenticación y tokens, pagos, cambios de esquema (SQL y ORM:
+`create_table`, `createTable`, `mongoose.Schema`, `@Entity`, modelos Prisma…),
+criptografía, ejecución de comandos o código, control de acceso, y CORS o
+CSRF. Por ejemplo,
+`res.cookie('sid', …)` en `src/app.js` sube el cambio a nivel 2. Cada señal
+queda en el paquete con su tipo, `archivo:línea` y el texto de la línea, y el
+motivo del nivel la cita. El texto guardado oculta literales y claves con
+formato conocido. Se guardan como máximo 3 señales por tipo y archivo (200 en
+total); si se recorta, el paquete lo dice. Los patrones son deliberadamente
+amplios: un falso positivo cuesta una revisión de seguridad, no un fallo.
 
 Si el diff toca la interfaz (html, css, jsx, tsx, vue, svelte, plantillas o
 `components/`), se añaden `ux` y `ui`.

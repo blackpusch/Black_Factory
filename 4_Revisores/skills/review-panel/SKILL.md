@@ -31,8 +31,10 @@ incompleto, `2` uso incorrecto.
    - **0** (solo documentación o sin cambios): ningún revisor;
    - **1** (código ordinario): `quality`;
    - **2** (zona de riesgo de 0_Brain, rutas sensibles, dependencias,
-     instrucciones del arnés de agentes o posibles secretos en el diff):
-     `security` y `quality`.
+     instrucciones del arnés de agentes, posibles secretos u operaciones
+     sensibles en las líneas añadidas, como emitir una cookie de sesión):
+     `security` y `quality`. El paquete lista cada señal con su
+     `archivo:línea`.
 
    `--vault` es obligatorio: sin las zonas de riesgo, el nivel no es fiable.
 
