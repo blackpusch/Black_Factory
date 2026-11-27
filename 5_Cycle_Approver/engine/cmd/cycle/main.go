@@ -40,6 +40,8 @@ func run(args []string, out, errOut io.Writer, now func() time.Time) int {
 		return cmdDecide(args[1:], out, errOut, now)
 	case "status":
 		return cmdStatus(args[1:], out, errOut)
+	case "outcome":
+		return cmdOutcome(args[1:], out, errOut, now)
 	case "-h", "--help", "help":
 		usage(out)
 		return exitApprove
@@ -55,6 +57,7 @@ func usage(w io.Writer) {
 Subcomandos:
   decide  Consolida el panel de 4_Revisores y decide: APPROVE, REWORK (feedback a 3_Builder), ESCALATE o INCOMPLETE (construcción sin terminar)
   status  Muestra la última decisión y comprueba que sigue valiendo
+  outcome Registra el resultado de un hallazgo (fixed | false | intentional | irrelevant) con su evidencia
 
 Códigos de salida: 0 APPROVE, 3 REWORK, 4 ESCALATE, 5 INCOMPLETE, 1 error, 2 uso incorrecto.
 `)
@@ -142,4 +145,23 @@ func cmdStatus(args []string, out, errOut io.Writer) int {
 	}
 	print(out, pos[0], d, *asJSON)
 	return exitFor(d.Verdict)
+}
+
+func cmdOutcome(args []string, out, errOut io.Writer, now func() time.Time) int {
+	flags, pos := splitArgs(args, map[string]bool{"status": true, "evidence": true})
+	fs := flag.NewFlagSet("outcome", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	status := fs.String("status", "", "fixed | false | intentional | irrelevant")
+	evidence := fs.String("evidence", "", "commit y test que lo corrigen, o por qué no es un defecto")
+	if err := fs.Parse(flags); err != nil || len(pos) != 2 || *status == "" {
+		fmt.Fprintln(errOut, `uso: cycle outcome <dir-tarea> <F-NNN> --status fixed|false|intentional|irrelevant --evidence "…"`)
+		return exitUsage
+	}
+	it, err := approver.RecordOutcome(pos[0], pos[1], *status, *evidence, now())
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	fmt.Fprintf(out, "%s: %s (ciclo %d)\n", it.ID, it.Outcome, it.OutcomeCycle)
+	return exitApprove
 }

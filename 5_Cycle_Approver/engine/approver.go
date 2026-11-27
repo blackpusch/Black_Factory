@@ -34,6 +34,9 @@ const DefaultMaxCycles = 3
 // Item es un hallazgo consolidado: los de varios revisores sobre el mismo
 // archivo:línea se agrupan y conservan la severidad más alta.
 type Item struct {
+	ID        string   `json:"id"` // identificador estable entre rondas (cycle/ledger.json)
+	State     string   `json:"-"`  // estado en el registro al decidir (solo para el informe)
+	Summary   string   `json:"summary"`
 	Severity  string   `json:"severity"`
 	File      string   `json:"file"`
 	Line      int      `json:"line"`
@@ -54,8 +57,9 @@ type Decision struct {
 	Reviewers []string `json:"reviewers"` // informes vigentes considerados
 	Blocking  []Item   `json:"blocking"`
 	Notes     []Item   `json:"notes"`
-	Missing   []string `json:"missing"` // lo que falta para dar la construcción por terminada
-	Report    string   `json:"report"`  // cycle/cycle-NN.md
+	Missing   []string `json:"missing"`            // lo que falta para dar la construcción por terminada
+	Disputed  []string `json:"disputed,omitempty"` // bloqueantes descartados por el autor que el panel vuelve a señalar
+	Report    string   `json:"report"`             // cycle/cycle-NN.md
 	DecidedAt string   `json:"decided_at"`
 }
 
@@ -145,7 +149,7 @@ func Consolidate(reports []reviewers.Report) (blocking, notes []Item) {
 			k := fmt.Sprintf("%s:%d", f.File, f.Line)
 			it, ok := byKey[k]
 			if !ok {
-				it = &Item{Severity: f.Severity, File: f.File, Line: f.Line}
+				it = &Item{Severity: f.Severity, File: f.File, Line: f.Line, Summary: f.Summary}
 				byKey[k] = it
 				keys = append(keys, k)
 			}
@@ -203,20 +207,25 @@ func contains(s []string, x string) bool {
 // si es la primera decisión). El máximo queda fijado en la primera decisión:
 // pedir otro distinto después es un error.
 func Evaluate(taskDir string, maxCycles int) (Decision, error) {
+	d, _, err := evaluate(taskDir, maxCycles)
+	return d, err
+}
+
+func evaluate(taskDir string, maxCycles int) (Decision, Ledger, error) {
 	if maxCycles < 0 {
-		return Decision{}, fmt.Errorf("el máximo de ciclos debe ser al menos 1")
+		return Decision{}, Ledger{}, fmt.Errorf("el máximo de ciclos debe ser al menos 1")
 	}
 	h, err := readHistory(taskDir)
 	if err != nil {
-		return Decision{}, err
+		return Decision{}, Ledger{}, err
 	}
 	fixed, err := fixedMax(taskDir, h)
 	if err != nil {
-		return Decision{}, err
+		return Decision{}, Ledger{}, err
 	}
 	if fixed > 0 {
 		if maxCycles != 0 && maxCycles != fixed {
-			return Decision{}, fmt.Errorf("el máximo de ciclos de esta tarea quedó fijado en %d en la primera decisión", fixed)
+			return Decision{}, Ledger{}, fmt.Errorf("el máximo de ciclos de esta tarea quedó fijado en %d en la primera decisión", fixed)
 		}
 		maxCycles = fixed
 	} else if maxCycles == 0 {
@@ -224,26 +233,26 @@ func Evaluate(taskDir string, maxCycles int) (Decision, error) {
 	}
 	var p reviewers.PacketInfo
 	if err := readJSON(filepath.Join(taskDir, "review", "packet.json"), &p); err != nil {
-		return Decision{}, fmt.Errorf("no hay paquete de revisión legible (ejecuta review packet): %w", err)
+		return Decision{}, Ledger{}, fmt.Errorf("no hay paquete de revisión legible (ejecuta review packet): %w", err)
 	}
 	st, err := reviewers.GetStatus(taskDir)
 	if err != nil {
-		return Decision{}, err
+		return Decision{}, Ledger{}, err
 	}
 	if !st.Current {
-		return Decision{}, fmt.Errorf("el worktree cambió desde el paquete de revisión: repite review packet y el panel")
+		return Decision{}, Ledger{}, fmt.Errorf("el worktree cambió desde el paquete de revisión: repite review packet y el panel")
 	}
 	if !st.Complete {
-		return Decision{}, fmt.Errorf("panel incompleto: faltan %s", strings.Join(st.Missing, ", "))
+		return Decision{}, Ledger{}, fmt.Errorf("panel incompleto: faltan %s", strings.Join(st.Missing, ", "))
 	}
 	var reports []reviewers.Report
 	for _, r := range st.Submitted {
 		var rep reviewers.Report
 		if err := readJSON(filepath.Join(taskDir, "review", r+".json"), &rep); err != nil {
-			return Decision{}, fmt.Errorf("informe %s ilegible: %w", r, err)
+			return Decision{}, Ledger{}, fmt.Errorf("informe %s ilegible: %w", r, err)
 		}
 		if rep.PacketHead != p.Head || rep.PacketDirty != p.DirtyHash {
-			return Decision{}, fmt.Errorf("el paquete cambió durante la evaluación: repite cycle decide")
+			return Decision{}, Ledger{}, fmt.Errorf("el paquete cambió durante la evaluación: repite cycle decide")
 		}
 		reports = append(reports, rep)
 	}
@@ -252,9 +261,26 @@ func Evaluate(taskDir string, maxCycles int) (Decision, error) {
 		Base: p.Base, Head: p.Head, Dirty: p.DirtyHash, Reviewers: st.Submitted,
 	}
 	d.Blocking, d.Notes = Consolidate(reports)
+	prevLedger, err := readLedger(taskDir)
+	if err != nil {
+		return Decision{}, Ledger{}, err
+	}
+	var ptrs []*Item
+	for i := range d.Blocking {
+		ptrs = append(ptrs, &d.Blocking[i])
+	}
+	for i := range d.Notes {
+		ptrs = append(ptrs, &d.Notes[i])
+	}
+	led := assign(prevLedger, d.Cycle, ptrs)
+	for _, it := range d.Blocking {
+		if it.State == StateDisputed {
+			d.Disputed = append(d.Disputed, it.ID)
+		}
+	}
 	comp, err := builder.Completion(taskDir)
 	if err != nil {
-		return Decision{}, err
+		return Decision{}, Ledger{}, err
 	}
 	d.Missing = comp.Missing
 	escalated := 0
@@ -268,6 +294,9 @@ func Evaluate(taskDir string, maxCycles int) (Decision, error) {
 	case escalated > 0:
 		d.Verdict = VerdictEscalate
 		d.Reason = fmt.Sprintf("la tarea se escaló en el ciclo %d: solo una persona puede resolverla; el motor no vuelve a aprobar", escalated)
+	case len(d.Disputed) > 0:
+		d.Verdict = VerdictEscalate
+		d.Reason = fmt.Sprintf("hallazgo(s) bloqueante(s) descartado(s) por el autor y vuelto(s) a señalar por el panel (%s): decide una persona", strings.Join(d.Disputed, ", "))
 	case len(d.Blocking) == 0 && !comp.Complete:
 		d.Verdict = VerdictIncomplete
 		d.Reason = fmt.Sprintf("sin hallazgos bloqueantes, pero la construcción no está completa (%d pendiente(s))", len(d.Missing))
@@ -289,14 +318,14 @@ func Evaluate(taskDir string, maxCycles int) (Decision, error) {
 	if d.Verdict == VerdictIncomplete {
 		d.Report = "cycle/incomplete.md"
 	}
-	return d, nil
+	return d, led, nil
 }
 
 // Decide evalúa el ciclo y registra la decisión: cycle/decision.json,
 // cycle/cycle-NN.md (con el feedback para 3_Builder si hay que corregir) y
 // cycle/history.json. Repetirlo sobre el mismo código no consume otro ciclo.
 func Decide(taskDir string, maxCycles int, now time.Time) (Decision, error) {
-	d, err := Evaluate(taskDir, maxCycles)
+	d, led, err := evaluate(taskDir, maxCycles)
 	if err != nil {
 		return d, err
 	}
@@ -311,11 +340,17 @@ func Decide(taskDir string, maxCycles int, now time.Time) (Decision, error) {
 			return d, err
 		}
 	}
-	if err := os.WriteFile(filepath.Join(taskDir, filepath.FromSlash(d.Report)), []byte(renderReport(taskDir, d)), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(taskDir, filepath.FromSlash(d.Report)), []byte(renderReport(taskDir, d, led)), 0o644); err != nil {
+		return d, err
+	}
+	// El registro se guarda también en INCOMPLETE: sus IDs existen. Si el
+	// código cambia, el siguiente estado reutiliza ese número de ciclo y sus
+	// observaciones se recalculan.
+	if err := writeLedger(taskDir, led); err != nil {
 		return d, err
 	}
 	if d.Verdict == VerdictIncomplete {
-		// No es una decisión de ciclo: no consume ciclo ni fija el máximo.
+		// No es una decisión de ciclo: no consume ciclo.
 		return d, writeJSON(filepath.Join(dir, "decision.json"), d)
 	}
 	h, _ := readHistory(taskDir)
@@ -353,14 +388,18 @@ func renderItems(b *strings.Builder, items []Item, checkbox bool) {
 		if checkbox {
 			box = "[ ] "
 		}
-		fmt.Fprintf(b, "- %s[%s] %s:%d (%s)\n", box, it.Severity, it.File, it.Line, strings.Join(it.Reviewers, ", "))
+		state := ""
+		if it.State != "" && it.State != StateOpen {
+			state = " — " + it.State
+		}
+		fmt.Fprintf(b, "- %s%s [%s] %s:%d (%s)%s\n", box, it.ID, it.Severity, it.File, it.Line, strings.Join(it.Reviewers, ", "), state)
 		for _, d := range it.Details {
 			fmt.Fprintf(b, "  - %s\n", d)
 		}
 	}
 }
 
-func renderReport(taskDir string, d Decision) string {
+func renderReport(taskDir string, d Decision, led Ledger) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Ciclo %d de %d: %s\n\n", d.Cycle, d.MaxCycles, d.Verdict)
 	fmt.Fprintf(&b, "- Tarea: `%s`\n- Nivel de riesgo: %d\n- Commit revisado: `%s` (base `%s`)\n- Revisores: %s\n- Motivo: %s\n\n",
@@ -381,6 +420,18 @@ func renderReport(taskDir string, d Decision) string {
 			fmt.Fprintf(&b, "- [ ] %s\n", m)
 		}
 		b.WriteString("\n")
+	}
+	if len(led.Items) > 0 {
+		b.WriteString("## Registro de hallazgos (todas las rondas)\n\n| ID | Severidad | Ubicación | Estado | Resultado |\n| :--- | :--- | :--- | :--- | :--- |\n")
+		for _, it := range led.Items {
+			o := it.last()
+			res := "—"
+			if it.Outcome != "" {
+				res = fmt.Sprintf("%s (ciclo %d): %s", it.Outcome, it.OutcomeCycle, strings.ReplaceAll(it.Evidence, "|", "/"))
+			}
+			fmt.Fprintf(&b, "| %s | %s | %s:%d (ciclo %d) | %s | %s |\n", it.ID, o.Severity, o.File, o.Line, o.Cycle, it.State(d.Cycle), res)
+		}
+		b.WriteString("\nEl autor registra el resultado de cada hallazgo con `cycle outcome <dir-tarea> <ID> --status fixed|false|intentional|irrelevant --evidence \"…\"`. Un bloqueante descartado que el panel vuelve a señalar se escala a una persona.\n\n")
 	}
 	b.WriteString("## Siguiente paso\n\n")
 	switch d.Verdict {
@@ -429,10 +480,30 @@ func Verify(taskDir string) (Decision, error) {
 		return d, fmt.Errorf("la decisión registrada (%s) no coincide con la recalculada (%s)", d.Verdict, now.Verdict)
 	}
 	now.DecidedAt = d.DecidedAt
+	if legacyDecision(d) {
+		// decision.json anterior al registro de hallazgos: sin IDs ni resúmenes.
+		clearIDs(now.Blocking)
+		clearIDs(now.Notes)
+	}
 	a, _ := json.Marshal(now)
 	b, _ := json.Marshal(d)
 	if string(a) != string(b) {
 		return d, fmt.Errorf("la decisión registrada no coincide con la recalculada (nivel, revisores, hallazgos o máximo de ciclos editados)")
 	}
 	return now, nil
+}
+
+func legacyDecision(d Decision) bool {
+	for _, it := range append(append([]Item{}, d.Blocking...), d.Notes...) {
+		if it.ID == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func clearIDs(items []Item) {
+	for i := range items {
+		items[i].ID, items[i].Summary = "", ""
+	}
 }

@@ -29,6 +29,10 @@ Códigos de salida: `0` APPROVE, `3` REWORK, `4` ESCALATE, `5` INCOMPLETE,
      constructor corrige en el mismo worktree, hace commit, ejecuta
      `build reverify` y se vuelve a `review packet`, al panel completo y a
      `cycle decide`.
+     Tras corregir, registra el resultado de cada hallazgo bloqueante con
+     `cycle outcome <dir-tarea> <F-NNN> --status fixed --evidence "<commit y
+     test>"`. Si no es un defecto, usa `false`, `intentional` o `irrelevant`
+     con la justificación: si el panel lo vuelve a señalar, decide una persona.
    - **INCOMPLETE:** la construcción no terminó. Completa lo que lista
      `cycle/incomplete.md` (chunks con `gengis`, `build evidence`), regenera
      el paquete, repite el panel si el nivel lo exige y vuelve a decidir.

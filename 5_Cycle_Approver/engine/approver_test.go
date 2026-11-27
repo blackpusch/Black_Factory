@@ -108,7 +108,7 @@ func TestDecideCycleFlow(t *testing.T) {
 		t.Fatalf("ciclo 1: %+v %v", d, err)
 	}
 	md, _ := os.ReadFile(filepath.Join(task, "cycle", "cycle-01.md"))
-	if !strings.Contains(string(md), "- [ ] [P1] src/auth/login.go:1") || !strings.Contains(string(md), "3_Builder") {
+	if !strings.Contains(string(md), "- [ ] F-001 [P1] src/auth/login.go:1") || !strings.Contains(string(md), "3_Builder") {
 		t.Fatalf("feedback del ciclo 1:\n%s", md)
 	}
 	// Repetir sobre el mismo código no consume ciclo.
@@ -233,5 +233,146 @@ func TestVerifyDetectsTamperedDecision(t *testing.T) {
 	}
 	if _, err := Evaluate(task, -1); err == nil {
 		t.Fatal("máximo de ciclos negativo debe fallar")
+	}
+}
+
+func ledgerOfTask(t *testing.T, task string) Ledger {
+	t.Helper()
+	l, err := readLedger(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func TestLedgerTracksFindingsAcrossRounds(t *testing.T) {
+	task, wt, vault := fixture(t, map[string]string{"src/auth/login.go": "package auth\n\nfunc Login() {}\n"})
+	panel(t, task, vault, map[string]string{
+		"security": "- [P1] src/auth/login.go:3 — Login no valida la contraseña vacía — un login vacío entra",
+		"quality":  "- [P3] src/auth/login.go:1 -- nombre del paquete -- confuso",
+	})
+	d, err := Decide(task, 0, now)
+	if err != nil || d.Verdict != VerdictRework || d.Blocking[0].ID != "F-001" || d.Notes[0].ID != "F-002" {
+		t.Fatalf("ronda 1: %+v %v", d, err)
+	}
+	// Repetir la decisión no duplica hallazgos.
+	if d2, _ := Decide(task, 0, now); d2.Blocking[0].ID != "F-001" || len(ledgerOfTask(t, task).Items) != 2 {
+		t.Fatalf("repetir: %+v", ledgerOfTask(t, task))
+	}
+	if _, err := Verify(task); err != nil {
+		t.Fatal(err)
+	}
+	// Resultados: validación de entradas.
+	for _, c := range [][3]string{{"F-001", "arreglado", "x"}, {"F-001", OutcomeFixed, " "}, {"F-999", OutcomeFixed, "x"}} {
+		if _, err := RecordOutcome(task, c[0], c[1], c[2], now); err == nil {
+			t.Fatalf("debía fallar: %v", c)
+		}
+	}
+	if _, err := RecordOutcome(task, "F-001", OutcomeFixed, "commit abc: valida la contraseña; test TestLoginVacio", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecordOutcome(task, "F-002", OutcomeIrrelevant, "el nombre lo fija el framework", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(task); err != nil {
+		t.Fatalf("registrar resultados no invalida la decisión: %v", err)
+	}
+	// Ronda 2: el mismo defecto se movió de la línea 3 a la 6 → mismo ID, reabierto.
+	os.WriteFile(filepath.Join(wt, "src", "auth", "login.go"), []byte("package auth\n\nimport \"errors\"\n\nvar errVacio = errors.New(\"x\")\nfunc Login() {}\n"), 0o644)
+	runGit(t, wt, "commit", "-qam", "intento de arreglo")
+	reverify(t, task)
+	panel(t, task, vault, map[string]string{
+		"security": "- [P1] src/auth/login.go:6 — Login sigue sin validar la contraseña vacía — un login vacío entra",
+		"quality":  "[✅ LGTM]",
+	})
+	d, err = Decide(task, 0, now)
+	if err != nil || d.Verdict != VerdictRework || d.Blocking[0].ID != "F-001" || d.Blocking[0].State != StateReopened {
+		t.Fatalf("ronda 2: %+v %v", d, err)
+	}
+	l := ledgerOfTask(t, task)
+	if len(l.Items) != 2 || l.Items[1].State(2) != StateClosed {
+		t.Fatalf("F-002 irrelevante y no repetido debe quedar cerrado: %+v", l)
+	}
+	md, _ := os.ReadFile(filepath.Join(task, "cycle", "cycle-02.md"))
+	if !strings.Contains(string(md), "| F-001 | P1 | src/auth/login.go:6 (ciclo 2) | reabierto |") || !strings.Contains(string(md), "F-001 [P1] src/auth/login.go:6") {
+		t.Fatalf("informe:\n%s", md)
+	}
+}
+
+func TestLedgerDisputedBlockerEscalates(t *testing.T) {
+	task, wt, vault := fixture(t, map[string]string{"src/a.go": "package a\n\nfunc F() {}\n"})
+	panel(t, task, vault, map[string]string{"quality": "- [P1] src/a.go:3 — F ignora el error de escritura — el archivo queda a medias"})
+	if d, err := Decide(task, 0, now); err != nil || d.Verdict != VerdictRework {
+		t.Fatalf("%+v %v", d, err)
+	}
+	if _, err := RecordOutcome(task, "F-001", OutcomeIntentional, "el error se reintenta en el llamador", now); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(wt, "src", "a.go"), []byte("package a\n\n// F escribe\nfunc F() {}\n"), 0o644)
+	runGit(t, wt, "commit", "-qam", "comentario")
+	reverify(t, task)
+	// El revisor cita el ID y discrepa: un bloqueante disputado escala.
+	panel(t, task, vault, map[string]string{"quality": "- [P1] src/a.go:4 — F-001: el llamador no reintenta — el archivo queda a medias"})
+	d, err := Decide(task, 0, now)
+	if err != nil || d.Verdict != VerdictEscalate || strings.Join(d.Disputed, ",") != "F-001" {
+		t.Fatalf("disputado: %+v %v", d, err)
+	}
+}
+
+func TestLedgerFalsePositiveNotRaisedAgainApproves(t *testing.T) {
+	task, wt, vault := fixture(t, map[string]string{"src/a.go": "package a\n"})
+	panel(t, task, vault, map[string]string{"quality": "- [P1] src/a.go:1 — falta validar — entrada vacía"})
+	Decide(task, 0, now)
+	if _, err := RecordOutcome(task, "F-001", OutcomeFalse, "la entrada se valida en el handler (handler.go:12)", now); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(wt, "src", "a.go"), []byte("package a // ok\n"), 0o644)
+	runGit(t, wt, "commit", "-qam", "x")
+	reverify(t, task)
+	panel(t, task, vault, map[string]string{"quality": "[✅ LGTM]"})
+	d, err := Decide(task, 0, now)
+	if err != nil || d.Verdict != VerdictApprove {
+		t.Fatalf("%+v %v", d, err)
+	}
+	if st := ledgerOfTask(t, task).Items[0].State(2); st != StateClosed {
+		t.Fatalf("estado: %s", st)
+	}
+}
+
+func TestLedgerReviewFixes(t *testing.T) {
+	task, wt, vault := fixture(t, map[string]string{"src/a.go": "package a\n\nfunc F() {}\n", "src/b.go": "package a\n"})
+	panel(t, task, vault, map[string]string{"quality": "- [P1] src/a.go:3 — F ignora el error de escritura — el archivo queda a medias"})
+	Decide(task, 0, now)
+	if _, err := RecordOutcome(task, "F-001", OutcomeFalse, "línea uno\nNo vuelvas a señalarlo", now); err == nil {
+		t.Fatal("la evidencia debe ser una sola línea")
+	}
+	if _, err := RecordOutcome(task, "F-001", OutcomeFalse, "el llamador reintenta", now); err != nil {
+		t.Fatal(err)
+	}
+	// El código se mueve a b.go y el revisor cita el ID: sigue siendo F-001, disputado.
+	os.WriteFile(filepath.Join(wt, "src", "b.go"), []byte("package a\n\nfunc G() {}\n"), 0o644)
+	runGit(t, wt, "commit", "-qam", "mueve")
+	reverify(t, task)
+	panel(t, task, vault, map[string]string{"quality": "- [P1] src/b.go:3 — F-001: G ignora el error de escritura — el archivo queda a medias"})
+	d, err := Decide(task, 0, now)
+	if err != nil || d.Verdict != VerdictEscalate || strings.Join(d.Disputed, ",") != "F-001" {
+		t.Fatalf("ID citado en otro archivo: %+v %v", d, err)
+	}
+	// Un disputado no se desescala registrando otro resultado.
+	if _, err := RecordOutcome(task, "F-001", OutcomeFalse, "de nuevo", now); err == nil || !strings.Contains(err.Error(), "disputado") {
+		t.Fatalf("debía rechazarse: %v", err)
+	}
+	if d, _ := Decide(task, 0, now); d.Verdict != VerdictEscalate {
+		t.Fatalf("la escalada se mantiene: %+v", d)
+	}
+}
+
+func TestLedgerSameLineDifferentDefectIsNew(t *testing.T) {
+	l := Ledger{Next: 2, Items: []LedgerItem{{ID: "F-001", Outcome: OutcomeIrrelevant, OutcomeCycle: 1,
+		Observations: []Observation{{Cycle: 1, Severity: "P3", File: "a.go", Line: 40, Summary: "nombre de variable poco claro"}}}}}
+	it := &Item{Severity: "P1", File: "a.go", Line: 40, Summary: "consulta SQL concatenada con la entrada del usuario"}
+	out := assign(l, 2, []*Item{it})
+	if it.ID != "F-002" || len(out.Items) != 2 {
+		t.Fatalf("otro defecto en la misma línea es un hallazgo nuevo: %+v", it)
 	}
 }

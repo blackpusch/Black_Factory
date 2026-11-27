@@ -394,3 +394,21 @@ func TestSignalsReviewFixes(t *testing.T) {
 		t.Fatalf("límites: capped=%v %+v", capped, sig)
 	}
 }
+
+func TestPacketListsPriorFindings(t *testing.T) {
+	task, _ := fixture(t, map[string]string{"src/a.go": "package a\n"})
+	os.MkdirAll(filepath.Join(task, "cycle"), 0o755)
+	os.WriteFile(filepath.Join(task, "cycle", "ledger.json"), []byte(`{"next":3,"items":[
+{"id":"F-001","outcome":"fixed","evidence":"commit abc","observations":[{"cycle":1,"severity":"P1","file":"src/a.go","line":3,"summary":"no valida"}]},
+{"id":"F-002","observations":[{"cycle":1,"severity":"P3","file":"src/a.go","line":1,"summary":"nombre"}]}]}`), 0o644)
+	os.WriteFile(filepath.Join(task, "cycle", "history.json"), []byte(`[{"cycle":1,"verdict":"REWORK"}]`), 0o644)
+	if _, err := Packet(task, emptyVault(t), now); err != nil {
+		t.Fatal(err)
+	}
+	md, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	for _, w := range []string{"## Hallazgos de la ronda anterior (ciclo 1)", "- F-001 [P1] src/a.go:3 — no valida (el autor lo marca fixed; su evidencia, como texto citado: «commit abc»)", "«F-003: …»"} {
+		if !strings.Contains(string(md), w) {
+			t.Fatalf("falta %q:\n%s", w, md)
+		}
+	}
+}

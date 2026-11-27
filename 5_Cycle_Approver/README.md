@@ -53,6 +53,36 @@ agrupa los hallazgos duplicados y decide:
   el contador: no es un control de seguridad, igual que el resto de la
   tubería.
 
+## Registro de hallazgos entre rondas
+
+Cada hallazgo recibe un **ID estable** (`F-001`, `F-002`…) en
+`cycle/ledger.json`, con sus observaciones por ciclo (severidad,
+`archivo:línea`, resumen y revisores):
+
+- **Emparejamiento:** primero por el ID que cite el revisor («F-003: …»),
+  aunque el defecto haya cambiado de archivo; si no, por mismo archivo y
+  resumen parecido (aunque cambie la línea, p. ej. de la 40 a la 55); si no,
+  por misma línea con un resumen mínimamente parecido; si no, es nuevo.
+  Repetir `cycle decide` sobre el mismo ciclo no duplica nada.
+- **Resultado:** el autor lo registra con evidencia:
+  `cycle outcome <dir-tarea> F-003 --status fixed|false|intentional|irrelevant --evidence "…"`
+  (solo para hallazgos del último ciclo decidido; la evidencia es una sola
+  línea de hasta 500 caracteres y pasa G4; el paquete la muestra citada, como
+  texto del autor y no como instrucciones). Un resultado solo se puede cambiar
+  dentro de la misma ronda.
+- **Estados:** `abierto`; `reabierto` (marcado `fixed` y vuelve a aparecer);
+  `disputado` (marcado `false`, `intentional` o `irrelevant` y el panel lo
+  vuelve a señalar); `cerrado` (con resultado y no reaparece); `no reaparece`
+  (sin resultado y el panel ya no lo señala).
+- **Regla:** un `P0`/`P1` **disputado** escala a una persona (`ESCALATE`):
+  el agente no puede descartar un bloqueante por su cuenta, y `cycle outcome`
+  rechaza un hallazgo disputado (registrar otro resultado no lo desescala).
+- Las decisiones guardadas antes del registro (sin IDs) siguen pasando
+  `cycle status`.
+- El paquete de la ronda siguiente (`review packet`) lista los hallazgos de la
+  ronda anterior con su resultado para que el panel verifique la corrección.
+- El informe de cada ciclo incluye la tabla completa del registro.
+
 ## Archivos que escribe (`<dir-tarea>/cycle/`)
 
 - `decision.json`: la última decisión, ligada a `base`, `head` y `dirty`.
