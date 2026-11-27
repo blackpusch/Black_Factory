@@ -1,0 +1,619 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	approver "blackfactory/approver"
+	builder "blackfactory/builder"
+	intake "blackfactory/intake"
+	reviewers "blackfactory/reviewers"
+	riskgate "blackfactory/riskgate"
+	specwriter "blackfactory/specwriter"
+	ring "gengiswap/ring"
+)
+
+// Etapas en las que el orquestador se detiene o termina.
+const (
+	StageConsulta     = "consulta"      // la petición no autoriza cambios
+	StageAclarar      = "aclarar"       // hay que preguntar al usuario
+	StageSpecApproval = "spec-approval" // ASDD: una persona debe aprobar la spec
+	StageAborted      = "aborted"       // GengiSWAP abortó la tarea
+	StageIncomplete   = "incomplete"    // la construcción no terminó
+	StageEscalated    = "escalated"     // 5_Cycle_Approver escaló a una persona
+	StageHITL         = "hitl"          // 6_Filtro_de_Riesgo exige aprobación humana
+	StageReady        = "ready"         // vía rápida, sin --target: lista para integrar
+	StageIntegrated   = "integrated"    // integrada en la rama destino
+	StageNeedsAction  = "needs-action"  // gate integrate requiere acción
+	StagePlanDraft    = "plan-draft"    // ASDD: plan creado, pendiente de redactar
+	StageBuilding     = "building"      // tarea creada: construcción en curso
+)
+
+// Options configura una ejecución de bf.
+type Options struct {
+	FactoryRoot string // raíz de Black Factory (skills y prompts de revisores)
+	Request     string
+	Title       string
+	Repo        string // repositorio destino
+	Vault       string // bóveda de 0_Brain
+	Project     string // proyecto en la bóveda
+	WorkDir     string // estado de bf: wi/, gengis/gengis_task, worktrees/, events.jsonl
+	Author      string
+	Target      string   // rama destino para gate integrate (vacío = no integrar)
+	Tests       []string // pruebas del proyecto para gate integrate
+	AutoDecide  bool     // decisiones del Autor en GengiSWAP por política (si no, pregunta a una persona)
+	MaxCycles   int
+	MaxRetries  int // reintentos de agente ante una compuerta fallida (por defecto 2)
+	// EnforceDistinct exige que ningún revisor sea de la familia del chef.
+	EnforceDistinct bool
+	Agents          map[string]Agent
+	// Ask hace una pregunta a una persona (aprobación del plan o decisiones del
+	// Autor cuando no hay AutoDecide). nil = no hay persona disponible.
+	Ask func(question string) (string, error)
+	Now func() time.Time
+	Log io.Writer
+}
+
+// Result resume una ejecución.
+type Result struct {
+	Stage    string   `json:"stage"`
+	WorkItem string   `json:"work_item"`
+	Doc      string   `json:"doc,omitempty"`
+	TaskDir  string   `json:"task_dir,omitempty"`
+	Cycles   int      `json:"cycles"`
+	Message  string   `json:"message"`
+	Missing  []string `json:"missing,omitempty"`
+}
+
+type run struct {
+	o   Options
+	res Result
+	mu  sync.Mutex // eventos desde revisores en paralelo
+}
+
+func (o *Options) defaults() error {
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if o.Log == nil {
+		o.Log = io.Discard
+	}
+	if o.MaxRetries <= 0 {
+		o.MaxRetries = 2
+	}
+	for _, p := range []*string{&o.FactoryRoot, &o.Repo, &o.Vault, &o.WorkDir} {
+		if strings.TrimSpace(*p) == "" {
+			return errors.New("faltan rutas obligatorias (factoría, repo, bóveda o directorio de trabajo)")
+		}
+		abs, err := filepath.Abs(*p)
+		if err != nil {
+			return err
+		}
+		*p = abs
+	}
+	if o.Project == "" {
+		o.Project = "default"
+	}
+	for _, r := range RequiredRoles {
+		if o.Agents[r] == nil {
+			return fmt.Errorf("falta el agente del rol %s", r)
+		}
+	}
+	if o.EnforceDistinct {
+		return CheckDistinctFamilies(o.Agents)
+	}
+	return nil
+}
+
+func (r *run) logf(format string, a ...any) { fmt.Fprintf(r.o.Log, "[bf] "+format+"\n", a...) }
+
+// event añade una línea a events.jsonl (telemetría por etapa).
+func (r *run) event(stage, actor, outcome string, d time.Duration, extra map[string]any) {
+	ev := map[string]any{"ts": r.o.Now().Format(time.RFC3339), "work_item": filepath.Base(r.res.WorkItem), "stage": stage,
+		"actor": actor, "outcome": outcome, "duration_ms": d.Milliseconds()}
+	for k, v := range extra {
+		ev[k] = v
+	}
+	js, _ := json.Marshal(ev)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f, err := os.OpenFile(filepath.Join(r.o.WorkDir, "events.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	f.Write(append(js, '\n'))
+}
+
+func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string, error) {
+	a := r.o.Agents[role]
+	req.Role = role
+	r.logf("%s → %s", role, a.Name())
+	res, err := a.Run(ctx, req)
+	outcome := "ok"
+	if err != nil {
+		outcome = "error"
+	}
+	r.event(role, a.Name(), outcome, res.Duration, nil)
+	return res.Output, err
+}
+
+func (r *run) skill(rel string) string {
+	return filepath.Join(r.o.FactoryRoot, filepath.FromSlash(rel))
+}
+
+// Run ejecuta la tubería completa para una petición nueva.
+func Run(ctx context.Context, o Options) (Result, error) {
+	if err := o.defaults(); err != nil {
+		return Result{}, err
+	}
+	if strings.TrimSpace(o.Request) == "" {
+		return Result{}, errors.New("falta la petición")
+	}
+	for _, d := range []string{"wi", "gengis/gengis_task", "worktrees"} {
+		if err := os.MkdirAll(filepath.Join(o.WorkDir, filepath.FromSlash(d)), 0o755); err != nil {
+			return Result{}, err
+		}
+	}
+	r := &run{o: o}
+	title := o.Title
+	if title == "" {
+		title = firstWords(o.Request, 8)
+	}
+	wi, err := intake.New(intake.NewOptions{Dir: filepath.Join(o.WorkDir, "wi"), Title: title, Request: o.Request, Source: "cli", Now: o.Now()})
+	if err != nil {
+		return r.res, err
+	}
+	r.res.WorkItem = wi
+	if stop, err := r.triage(ctx); err != nil || stop {
+		return r.res, err
+	}
+	doc, err := specwriter.New(specwriter.NewOptions{WorkItemPath: wi, Vault: o.Vault, Project: o.Project, Author: o.Author, Now: o.Now()})
+	if err != nil {
+		return r.res, err
+	}
+	r.res.Doc = doc
+	w, _ := intake.Load(wi)
+	if w.Lane == intake.LaneASDD {
+		if err := r.writeSpec(ctx); err != nil {
+			return r.res, err
+		}
+		r.res.Stage = StageSpecApproval
+		r.res.Message = "spec ASDD redactada: una persona debe aprobarla (2_Spec_Writer/spec approve " + doc + " --by \"…\") y después ejecutar bf resume " + r.recordPath()
+		return r.res, r.save()
+	}
+	if err := r.writeFTD(ctx); err != nil {
+		return r.res, err
+	}
+	return r.build(ctx, doc)
+}
+
+func firstWords(s string, n int) string {
+	f := strings.Fields(s)
+	if len(f) > n {
+		f = f[:n]
+	}
+	t := strings.Join(f, " ")
+	if t == "" {
+		t = "Petición"
+	}
+	return t
+}
+
+// ---------------------------------------------------------------- 1_Intake
+
+func issueLines[T fmt.Stringer](issues []T) string {
+	var b strings.Builder
+	for _, i := range issues {
+		b.WriteString("- " + i.String() + "\n")
+	}
+	return b.String()
+}
+
+// ---------------------------------------------------------------- 2_Spec_Writer
+
+// ---------------------------------------------------------------- 3_Builder + GengiSWAP
+
+func (r *run) build(ctx context.Context, doc string) (Result, error) {
+	res, err := builder.Task(builder.TaskOptions{DocPath: doc, Repo: r.o.Repo, TasksRoot: filepath.Join(r.o.WorkDir, "gengis", "gengis_task"),
+		WorktreeRoot: filepath.Join(r.o.WorkDir, "worktrees"), Now: r.o.Now()})
+	if err != nil {
+		return r.res, err
+	}
+	r.res.TaskDir, r.res.Stage = res.TaskDir, StageBuilding
+	if err := r.save(); err != nil {
+		return r.res, err
+	}
+	if err := r.prepare(ctx, res.TaskDir, res.Worktree); err != nil {
+		return r.res, err
+	}
+	if err := r.plan(ctx); err != nil {
+		return r.res, err
+	}
+	return r.afterPlan(ctx)
+}
+
+func (r *run) gengisCfg(in string) ring.CLIConfig {
+	return ring.CLIConfig{GengisRoot: filepath.Join(r.o.WorkDir, "gengis"), TaskDir: r.res.TaskDir, Now: r.o.Now, In: strings.NewReader(in), Out: r.o.Log}
+}
+
+func (r *run) plan(ctx context.Context) error {
+	answer := "s\nbf: plan aprobado por política (AutoDecide)\n"
+	if !r.o.AutoDecide {
+		if r.o.Ask == nil {
+			return errors.New("aprobar el plan de GengiSWAP requiere una persona (o --auto-decide)")
+		}
+		a, err := r.o.Ask("¿Aprobar el plan de GengiSWAP de " + filepath.Base(r.res.TaskDir) + "? (revisa " + filepath.Join(r.res.TaskDir, "chunks") + ") [s/N]")
+		if err != nil {
+			return err
+		}
+		answer = a + "\nbf: decisión de la persona\n"
+	}
+	if err := ring.PlanTask(ctx, r.gengisCfg(answer)); err != nil {
+		return fmt.Errorf("gengis plan: %w", err)
+	}
+	st, err := loadState(r.res.TaskDir)
+	if err != nil {
+		return err
+	}
+	if !st.PlanApproved {
+		return errors.New("el plan de GengiSWAP no se aprobó")
+	}
+	return nil
+}
+
+func loadState(taskDir string) (ring.State, error) {
+	var st ring.State
+	raw, err := os.ReadFile(filepath.Join(taskDir, ".ring", "state.json"))
+	if err != nil {
+		return st, err
+	}
+	return st, json.Unmarshal(raw, &st)
+}
+
+// ringLoop lleva cada chunk pendiente: el Chef edita, gengis check verifica y
+// el Autor (persona o política) decide.
+func (r *run) ringLoop(ctx context.Context) error {
+	man, err := readManifest(r.res.TaskDir)
+	if err != nil {
+		return err
+	}
+	for guard := 0; guard < 200; guard++ {
+		st, err := loadState(r.res.TaskDir)
+		if err != nil {
+			return err
+		}
+		switch {
+		case st.Status == "DONE":
+			return nil
+		case st.Status == "ABORTED":
+			r.res.Stage, r.res.Message = StageAborted, "GengiSWAP abortó la tarea"
+			return errStop
+		case st.Index >= len(st.Chunks):
+			return nil
+		}
+		c := st.Chunks[st.Index]
+		pending := false // QA ya registrado, falta la decisión del Autor (reanudación)
+		if n := len(c.Attempts); n > 0 && c.Attempts[n-1].QADone && c.Attempts[n-1].Verdict == nil {
+			pending = true
+		}
+		if !pending {
+			if err := r.chef(ctx, man, c); err != nil {
+				return err
+			}
+			if err := ring.CheckChunk(ctx, r.gengisCfg("")); err != nil {
+				return fmt.Errorf("gengis check: %w", err)
+			}
+		}
+		st, err = loadState(r.res.TaskDir)
+		if err != nil {
+			return err
+		}
+		cc := st.Chunks[st.Index]
+		att := cc.Attempts[len(cc.Attempts)-1]
+		answer, err := r.decide(cc, att, st.MaxRetries)
+		if err != nil {
+			return err
+		}
+		r.event("GengiSWAP", "autor", strings.SplitN(answer, "\n", 2)[0], 0, map[string]any{"chunk": cc.ID, "qa_passed": att.QAPassed})
+		if err := ring.DecideChunk(ctx, r.gengisCfg(answer), ring.DecideOptions{}); err != nil && !errors.Is(err, ring.ErrAborted) {
+			return fmt.Errorf("gengis decide: %w", err)
+		}
+	}
+	return errors.New("demasiadas iteraciones en el anillo")
+}
+
+// decide devuelve la entrada para gengis decide: la decisión del Autor.
+func (r *run) decide(c ring.Chunk, att ring.Attempt, maxRetries int) (string, error) {
+	if !r.o.AutoDecide {
+		if r.o.Ask == nil {
+			return "", errors.New("las decisiones del Autor en GengiSWAP requieren una persona (o --auto-decide)")
+		}
+		allowed := []string{"RETRY_CHUNK", "ABORT"}
+		if att.QAPassed && len(att.ScopeViolations) == 0 {
+			allowed = append([]string{"GO_NEXT"}, allowed...)
+		}
+		for try := 0; try < 3; try++ {
+			a, err := r.o.Ask(fmt.Sprintf("Chunk %s intento %d — QA %v (%s). Decisión [%s]", c.ID, att.N, att.QAPassed, oneLineNotes(att.QANotes), strings.Join(allowed, " | ")))
+			if err != nil {
+				return "", err
+			}
+			a = strings.ToUpper(strings.TrimSpace(a))
+			for _, ok := range allowed {
+				if a == ok {
+					if a == "RETRY_CHUNK" {
+						return "RETRY_CHUNK\nn\nbf: decisión de la persona\n", nil
+					}
+					return a + "\nbf: decisión de la persona\n", nil
+				}
+			}
+		}
+		return "", errors.New("decisión del Autor no válida tras 3 intentos")
+	}
+	// Política determinista (opt-in): QA PASS y sin violaciones de alcance →
+	// GO_NEXT; si no, reintento con feedback mientras queden; si no, ABORT.
+	switch {
+	case att.QAPassed && len(att.ScopeViolations) == 0:
+		return "GO_NEXT\nbf: QA PASS sin violaciones de alcance (política)\n", nil
+	case att.N < maxRetries:
+		return "RETRY_CHUNK\nn\nbf: QA FAIL (" + oneLineNotes(att.QANotes) + "); reintento por política\n", nil
+	default:
+		return "ABORT\nbf: reintentos agotados (política)\n", nil
+	}
+}
+
+func oneLineNotes(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 300 {
+		s = s[:300] + "…"
+	}
+	return s
+}
+
+var errStop = errors.New("parada controlada")
+
+func readManifest(taskDir string) (builder.Manifest, error) {
+	var man builder.Manifest
+	raw, err := os.ReadFile(filepath.Join(taskDir, "build.json"))
+	if err != nil {
+		return man, err
+	}
+	return man, json.Unmarshal(raw, &man)
+}
+
+// ---------------------------------------------------------------- 4 → 6
+
+func (r *run) afterPlan(ctx context.Context) (Result, error) {
+	for {
+		if err := r.ringLoop(ctx); err != nil {
+			if errors.Is(err, errStop) {
+				return r.res, r.save()
+			}
+			return r.res, err
+		}
+		if _, err := builder.Evidence(r.res.TaskDir); err != nil {
+			return r.res, fmt.Errorf("build evidence: %w", err)
+		}
+		d, err := r.reviewAndDecide(ctx)
+		if err != nil {
+			return r.res, err
+		}
+		r.res.Cycles = d.Cycle
+		switch d.Verdict {
+		case approver.VerdictApprove:
+			return r.gate(ctx)
+		case approver.VerdictRework:
+			id, err := builder.Rework(r.res.TaskDir, r.o.Now())
+			if err != nil {
+				return r.res, fmt.Errorf("build rework: %w", err)
+			}
+			r.logf("REWORK: chunk %s dentro del anillo", id)
+			continue
+		case approver.VerdictIncomplete:
+			r.res.Stage, r.res.Message, r.res.Missing = StageIncomplete, "la construcción no está completa", d.Missing
+		default:
+			r.res.Stage, r.res.Message = StageEscalated, "5_Cycle_Approver escaló la tarea: decide una persona ("+d.Reason+")"
+		}
+		return r.res, r.save()
+	}
+}
+
+func (r *run) reviewAndDecide(ctx context.Context) (approver.Decision, error) {
+	p, err := reviewers.Packet(r.res.TaskDir, r.o.Vault, r.o.Now())
+	if err != nil {
+		return approver.Decision{}, fmt.Errorf("review packet: %w", err)
+	}
+	r.event("4_Revisores", "packet", fmt.Sprintf("tier-%d", p.Tier), 0, map[string]any{"required": p.Required})
+	var wg sync.WaitGroup
+	errs := make([]error, len(p.Required))
+	for i, role := range p.Required {
+		wg.Add(1)
+		go func(i int, role string) {
+			defer wg.Done()
+			errs[i] = r.reviewer(ctx, p, role)
+		}(i, role)
+	}
+	wg.Wait()
+	for _, e := range errs {
+		if e != nil {
+			return approver.Decision{}, e
+		}
+	}
+	d, err := approver.Decide(r.res.TaskDir, r.o.MaxCycles, r.o.Now())
+	if err != nil {
+		return d, fmt.Errorf("cycle decide: %w", err)
+	}
+	r.event("5_Cycle_Approver", "cycle", d.Verdict, 0, map[string]any{"cycle": d.Cycle, "blocking": len(d.Blocking), "notes": len(d.Notes)})
+	r.logf("ciclo %d: %s (%s)", d.Cycle, d.Verdict, d.Reason)
+	return d, nil
+}
+
+// reviewer lanza un revisor sin contexto previo: solo su prompt, el formato y
+// el paquete. Su respuesta se entrega literal; si el formato no es válido, el
+// mismo revisor la corrige.
+func (r *run) reviewer(ctx context.Context, p reviewers.PacketInfo, role string) error {
+	man, err := readManifest(r.res.TaskDir)
+	if err != nil {
+		return err
+	}
+	prompt := fmt.Sprintf(`Lee y sigue exactamente estas instrucciones de revisor:
+1. Tu rol: %s
+2. Formato obligatorio de tu respuesta: %s
+3. Paquete de revisión (ID %s): %s
+4. Bóveda de 0_Brain: %s
+Puedes leer los archivos que cita el paquete (documento aprobado y worktree). No modifiques nada.
+Tu respuesta final debe ser ÚNICAMENTE el informe, en el formato de _formato.md, sin texto antes ni después.`,
+		r.skill("4_Revisores/reviewers/"+role+".md"), r.skill("4_Revisores/reviewers/_formato.md"), p.ID,
+		filepath.Join(r.res.TaskDir, "review", "packet.md"), r.o.Vault)
+	feedback := ""
+	for attempt := 0; ; attempt++ {
+		out, err := r.readOnly(ctx, "reviewer:"+role, []string{man.Worktree, r.res.TaskDir, r.o.Vault, r.o.FactoryRoot, filepath.Dir(r.res.Doc)}, prompt+feedback)
+		if err != nil {
+			return err
+		}
+		file := filepath.Join(r.res.TaskDir, "review", role+"_respuesta.md")
+		if err := os.WriteFile(file, []byte(strings.TrimSpace(out)+"\n"), 0o644); err != nil {
+			return err
+		}
+		if _, err := reviewers.Submit(r.res.TaskDir, p.ID, role, file, r.o.Now()); err != nil {
+			if attempt >= r.o.MaxRetries {
+				return fmt.Errorf("review submit (%s): %w", role, err)
+			}
+			feedback = "\n\nTu respuesta anterior fue rechazada por el validador: " + err.Error() + "\nRespóndela de nuevo cumpliendo el formato."
+			continue
+		}
+		return nil
+	}
+}
+
+func (r *run) gate(ctx context.Context) (Result, error) {
+	g, err := riskgate.Check(r.res.TaskDir, nil, r.o.Now())
+	if err != nil {
+		return r.res, fmt.Errorf("gate check: %w", err)
+	}
+	r.event("6_Filtro_de_Riesgo", "gate", g.Route, 0, map[string]any{"reasons": g.Reasons})
+	if g.Route == riskgate.RouteHITL {
+		r.res.Stage = StageHITL
+		r.res.Message = "revisión humana obligatoria: " + strings.Join(g.Reasons, "; ") + ". Una persona ejecuta 6_Filtro_de_Riesgo/gate approve " + r.res.TaskDir + " --by \"…\" en su terminal y después bf resume " + r.recordPath()
+		return r.res, r.save()
+	}
+	return r.integrate(ctx)
+}
+
+func (r *run) integrate(ctx context.Context) (Result, error) {
+	if r.o.Target == "" {
+		r.res.Stage, r.res.Message = StageReady, "vía rápida: lista para gate integrate (indica --target y --test para integrar)"
+		return r.res, r.save()
+	}
+	in, err := riskgate.Integrate(r.res.TaskDir, riskgate.IntegrateOptions{Target: r.o.Target, Tests: r.o.Tests, Apply: true, Now: r.o.Now()})
+	r.event("6_Filtro_de_Riesgo", "integrate", fmt.Sprintf("applied=%v", in.Applied), 0, map[string]any{"actions": in.Actions})
+	switch {
+	case in.Applied:
+		r.res.Stage, r.res.Message = StageIntegrated, fmt.Sprintf("%s avanzó a %s", r.o.Target, in.MergeCommit)
+	case err != nil && !errors.Is(err, riskgate.ErrNotCleared):
+		return r.res, fmt.Errorf("gate integrate: %w", err)
+	default:
+		r.res.Stage, r.res.Message = StageNeedsAction, "gate integrate requiere acción: "+strings.Join(in.Actions, "; ")
+	}
+	return r.res, r.save()
+}
+
+// ---------------------------------------------------------------- registro y reanudación
+
+// Record es el registro de una ejecución (WorkDir/runs/<WI>.json), para bf resume.
+type Record struct {
+	Result
+	Project string `json:"project"`
+}
+
+func (r *run) recordPath() string {
+	return filepath.Join(r.o.WorkDir, "runs", strings.TrimSuffix(filepath.Base(r.res.WorkItem), ".md")+".json")
+}
+
+func (r *run) save() error {
+	if err := os.MkdirAll(filepath.Join(r.o.WorkDir, "runs"), 0o755); err != nil {
+		return err
+	}
+	js, _ := json.MarshalIndent(Record{Result: r.res, Project: r.o.Project}, "", "  ")
+	return os.WriteFile(r.recordPath(), append(js, '\n'), 0o644)
+}
+
+// Resume continúa una ejecución detenida (spec aprobada, aprobación HITL
+// registrada o construcción interrumpida).
+func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
+	if err := o.defaults(); err != nil {
+		return Result{}, err
+	}
+	var rec Record
+	raw, err := os.ReadFile(recordPath)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return Result{}, err
+	}
+	if rec.Project != "" {
+		o.Project = rec.Project
+	}
+	r := &run{o: o, res: rec.Result}
+	switch rec.Stage {
+	case StageHITL:
+		st, err := riskgate.GetStatus(rec.TaskDir)
+		if err != nil {
+			return r.res, err
+		}
+		if !st.Cleared {
+			return r.res, errors.New("la ruta HITL aún no tiene aprobación humana vigente (gate approve)")
+		}
+		return r.integrate(ctx)
+	case StageSpecApproval:
+		rep, err := specwriter.Gate(rec.Doc, false)
+		if err != nil {
+			return r.res, err
+		}
+		if !rep.OK {
+			return r.res, fmt.Errorf("la spec aún no está aprobada o no pasa su gate:\n%s", issueLines(rep.Issues))
+		}
+		plan, err := builder.Plan(rec.Doc, o.Now())
+		if err != nil {
+			return r.res, err
+		}
+		r.res.Stage, r.res.Doc = StagePlanDraft, plan
+		r.res.Message = "spec aprobada: " + rec.Doc
+		if err := r.save(); err != nil {
+			return r.res, err
+		}
+		fallthrough
+	case StagePlanDraft:
+		spec := strings.TrimPrefix(r.res.Message, "spec aprobada: ")
+		if err := r.writePlan(ctx, r.res.Doc, spec); err != nil {
+			return r.res, err
+		}
+		return r.build(ctx, r.res.Doc)
+	}
+	if rec.TaskDir != "" {
+		if st, err := loadState(rec.TaskDir); err != nil || !st.PlanApproved {
+			if err := r.plan(ctx); err != nil {
+				return r.res, err
+			}
+		}
+		return r.afterPlan(ctx)
+	}
+	return r.res, fmt.Errorf("no se puede reanudar desde la etapa %q", rec.Stage)
+}
+
+// Stages lista las etapas finales posibles (para la ayuda del CLI).
+func Stages() []string {
+	s := []string{StageConsulta, StageAclarar, StageSpecApproval, StageAborted, StageIncomplete, StageEscalated, StageHITL, StageReady, StageIntegrated, StageNeedsAction}
+	sort.Strings(s)
+	return s
+}

@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # Windows aún no se ha validado (varios tests usan comandos POSIX): no bloquea.
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 0_Brain/engine/go.mod
+      - name: git identity (tests que crean repos)
+        run: |
+          git config --global user.email ci@example.invalid
+          git config --global user.name ci
+          git config --global init.defaultBranch main
+      - name: vet y tests de los nueve módulos
+        shell: bash
+        run: |
+          set -euo pipefail
+          for m in GengiSWAP 0_Brain 1_Intake 2_Spec_Writer 3_Builder 4_Revisores 5_Cycle_Approver 6_Filtro_de_Riesgo Orchestrator; do
+            echo "::group::$m"
+            (cd "$m/engine" && go vet ./... && go test -count=1 ./...)
+            echo "::endgroup::"
+          done
+
+  vulncheck:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 0_Brain/engine/go.mod
+      - name: govulncheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          for m in GengiSWAP 0_Brain 1_Intake 2_Spec_Writer 3_Builder 4_Revisores 5_Cycle_Approver 6_Filtro_de_Riesgo Orchestrator; do
+            (cd "$m/engine" && "$(go env GOPATH)/bin/govulncheck" ./...)
+          done

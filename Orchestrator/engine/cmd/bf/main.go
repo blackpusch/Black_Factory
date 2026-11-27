@@ -1,0 +1,186 @@
+// Comando bf: orquestador de Black Factory.
+//
+//	bf run    --request "…" --repo R --vault V [--project P] [--workdir D] [--config models.json]
+//	          [--target main --test "cmd"]... [--auto-decide] [--author A] [--title T]
+//	bf resume <runs/WI-….json> [mismas banderas de rutas]
+//	bf check  [--config models.json]   (comprueba CLIs y familias de modelos)
+//
+// Códigos de salida: 0 integrada o lista, 3 detenida para una persona (spec,
+// HITL, escalada, aclarar), 4 consulta, 1 error, 2 uso incorrecto.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"time"
+
+	orchestrator "blackfactory/orchestrator"
+)
+
+const (
+	exitOK       = 0
+	exitError    = 1
+	exitUsage    = 2
+	exitHuman    = 3
+	exitConsulta = 4
+)
+
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, "; ") }
+func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func usage(w io.Writer) {
+	fmt.Fprint(w, `Uso: bf <subcomando> [banderas]
+
+Subcomandos:
+  run     Ejecuta la tubería 1_Intake → 6_Filtro_de_Riesgo para una petición
+  resume  Continúa una ejecución detenida (runs/<WI>.json)
+  check   Comprueba las CLI de agentes y que los revisores no sean de la familia del constructor
+
+Códigos de salida: 0 integrada o lista, 3 detenida para una persona, 4 consulta, 1 error, 2 uso incorrecto.
+`)
+}
+
+func factoryRoot() string {
+	if exe, err := os.Executable(); err == nil {
+		// Orchestrator/bf → raíz de Black Factory
+		if root := filepath.Dir(filepath.Dir(exe)); fileExists(filepath.Join(root, "1_Intake")) {
+			return root
+		}
+	}
+	wd, _ := os.Getwd()
+	for d := wd; ; d = filepath.Dir(d) {
+		if fileExists(filepath.Join(d, "1_Intake")) && fileExists(filepath.Join(d, "0_Brain")) {
+			return d
+		}
+		if filepath.Dir(d) == d {
+			return wd
+		}
+	}
+}
+
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
+	if len(args) == 0 {
+		usage(errOut)
+		return exitUsage
+	}
+	sub, rest := args[0], args[1:]
+	if sub == "-h" || sub == "--help" || sub == "help" {
+		usage(out)
+		return exitOK
+	}
+	fs := flag.NewFlagSet(sub, flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	root := factoryRoot()
+	cfgPath := fs.String("config", filepath.Join(root, "Orchestrator", "workflows", "models.json"), "proveedor por rol")
+	request := fs.String("request", "", "petición")
+	title := fs.String("title", "", "título del WorkItem")
+	repo := fs.String("repo", "", "repositorio destino")
+	vault := fs.String("vault", filepath.Join(root, "0_Brain", "vault"), "bóveda de 0_Brain")
+	project := fs.String("project", "", "proyecto en la bóveda")
+	workdir := fs.String("workdir", "", "estado de bf (por defecto <repo>/../<repo>.blackfactory)")
+	author := fs.String("author", "", "autor de los documentos")
+	target := fs.String("target", "", "rama destino para integrar (vacío = no integrar)")
+	autoDecide := fs.Bool("auto-decide", false, "el Autor de GengiSWAP decide por política (QA PASS → GO_NEXT; si no, reintento)")
+	maxCycles := fs.Int("max-cycles", 0, "máximo de ciclos de revisión")
+	var tests multi
+	fs.Var(&tests, "test", "prueba del proyecto para gate integrate (repetible)")
+	var pos []string
+	for len(rest) > 0 {
+		if err := fs.Parse(rest); err != nil {
+			return exitUsage
+		}
+		rest = fs.Args()
+		if len(rest) > 0 {
+			pos = append(pos, rest[0])
+			rest = rest[1:]
+		}
+	}
+	cfg, err := orchestrator.LoadConfig(*cfgPath)
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	agents, err := orchestrator.BuildAgents(cfg)
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	if sub == "check" {
+		for _, r := range orchestrator.RequiredRoles {
+			fmt.Fprintf(out, "%-18s %s (%s)\n", r, agents[r].Name(), agents[r].Family())
+		}
+		if cfg.EnforceDistinctReviewerFamily {
+			fmt.Fprintln(out, "OK: los revisores no comparten familia con el constructor")
+		} else {
+			fmt.Fprintln(out, "AVISO: enforce_distinct_reviewer_family está desactivado; no se comprueban las familias")
+		}
+		return exitOK
+	}
+	if *repo == "" {
+		fmt.Fprintln(errOut, "falta --repo")
+		return exitUsage
+	}
+	if *workdir == "" {
+		abs, _ := filepath.Abs(*repo)
+		*workdir = filepath.Join(filepath.Dir(abs), filepath.Base(abs)+".blackfactory")
+	}
+	reader := bufio.NewReader(in)
+	opts := orchestrator.Options{
+		FactoryRoot: root, Request: *request, Title: *title, Repo: *repo, Vault: *vault, Project: *project,
+		WorkDir: *workdir, Author: *author, Target: *target, Tests: tests, AutoDecide: *autoDecide, MaxCycles: *maxCycles,
+		Agents: agents, EnforceDistinct: cfg.EnforceDistinctReviewerFamily, Now: time.Now, Log: errOut,
+		Ask: func(q string) (string, error) {
+			fmt.Fprintf(out, "%s: ", q)
+			line, err := reader.ReadString('\n')
+			if err != nil && line == "" {
+				return "", fmt.Errorf("sin respuesta: %w", err)
+			}
+			return strings.TrimSpace(line), nil
+		},
+	}
+	var res orchestrator.Result
+	switch sub {
+	case "run":
+		res, err = orchestrator.Run(ctx, opts)
+	case "resume":
+		if len(pos) != 1 {
+			fmt.Fprintln(errOut, "uso: bf resume <runs/WI-….json>")
+			return exitUsage
+		}
+		res, err = orchestrator.Resume(ctx, opts, pos[0])
+	default:
+		usage(errOut)
+		return exitUsage
+	}
+	js, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Fprintln(out, string(js))
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	switch res.Stage {
+	case orchestrator.StageIntegrated, orchestrator.StageReady:
+		return exitOK
+	case orchestrator.StageConsulta:
+		return exitConsulta
+	}
+	return exitHuman
+}

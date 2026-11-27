@@ -64,3 +64,7 @@ go build -o ../brain ./cmd/brain
 ```
 
 > `gengis` ejecuta cada `Comando de Verificación` con el intérprete del sistema donde corre: `sh -c` en macOS/Linux y `cmd.exe /S /C` en Windows. El comando de cada chunk debe ser válido para ese intérprete (p. ej. `grep -q LISTO app.txt` en macOS/Linux, `findstr LISTO app.txt` en Windows). Ver [`gengis_swap_common.md`](GengiSWAP/gengis_swap_common.md#motor-gengis).
+
+## Orquestador
+
+[`Orchestrator/`](Orchestrator/README.md) — `bf`: ejecuta la tubería completa con un agente por rol (Claude, ChatGPT/Codex, Antigravity/Gemini), con revisores de otra familia de modelos que el constructor.

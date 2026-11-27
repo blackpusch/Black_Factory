@@ -1,0 +1,300 @@
+package orchestrator
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	brain "blackfactory/brain"
+	specwriter "blackfactory/specwriter"
+)
+
+var fixedNow = time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func setFM(t *testing.T, path string, kv map[string]string) {
+	t.Helper()
+	raw, _ := os.ReadFile(path)
+	s := string(raw)
+	for k, v := range kv {
+		re := regexp.MustCompile(`(?m)^` + k + `:.*$`)
+		s = re.ReplaceAllString(s, k+": "+v)
+	}
+	os.WriteFile(path, []byte(s), 0o644)
+}
+
+func replaceSection(path, heading, content string) {
+	raw, _ := os.ReadFile(path)
+	s := string(raw)
+	i := strings.Index(s, heading+"\n")
+	if i < 0 {
+		return
+	}
+	end := len(s)
+	if j := strings.Index(s[i+len(heading):], "\n## "); j >= 0 {
+		end = i + len(heading) + j + 1
+	}
+	os.WriteFile(path, []byte(s[:i]+heading+"\n\n"+content+"\n\n"+s[end:]), 0o644)
+}
+
+var reChunkID = regexp.MustCompile(`Implementa el chunk (\S+) en tu`)
+
+// mockFactory devuelve agentes simulados que hacen lo que haría cada rol.
+// reworkFirst: el revisor de calidad pide una corrección en la primera ronda.
+func mockFactory(t *testing.T, lane string, reworkFirst bool) (map[string]Agent, *int32) {
+	var rounds int32
+	same := func(id string, fn func(AgentRequest) (string, error)) Agent {
+		return MockAgent{ID: id, Fam: "familia-a", Fn: fn}
+	}
+	other := func(id string, fn func(AgentRequest) (string, error)) Agent {
+		return MockAgent{ID: id, Fam: "familia-b", Fn: fn}
+	}
+	agents := map[string]Agent{
+		"intake": same("intake", func(req AgentRequest) (string, error) {
+			if req.Edit {
+				t.Error("intake debe ser de solo lectura")
+			}
+			auth := "yes"
+			if lane == "CONSULTA" {
+				auth = "no"
+			}
+			return `Aquí va: {"authorizes_change":"` + auth + `","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["src/"],"open_decisions":[]}`, nil
+		}),
+		"spec": same("spec", func(req AgentRequest) (string, error) {
+			if req.Edit {
+				t.Error("spec debe ser de solo lectura")
+			}
+			return `{"intent":"Añadir la segunda línea al archivo.","scope":"Dentro: src/a.txt. Fuera: lo demás.","checklist":[{"task":"Añadir la línea dos","check":"el archivo contiene dos"}],"next":"Construir."}`, nil
+		}),
+		"prep": same("prep", func(req AgentRequest) (string, error) {
+			if req.Edit {
+				t.Error("prep debe ser de solo lectura")
+			}
+			ids := regexp.MustCompile(`### (\S+)`).FindAllStringSubmatch(req.Prompt, -1)
+			var parts []string
+			for _, m := range ids {
+				if strings.Contains(m[1], "integracion") {
+					parts = append(parts, `"`+m[1]+`":{"verify":["test -f src/a.txt"],"failure_proof":"sin el archivo, test sale con 1"}`)
+				} else {
+					parts = append(parts, `"`+m[1]+`":{"verify":["grep -q dos src/a.txt"],"red":["grep -q dos src/a.txt"],"failure_proof":"sin la línea, grep sale con 1"}`)
+				}
+			}
+			return `{"chunks":{` + strings.Join(parts, ",") + `}}`, nil
+		}),
+		"chef": same("chef", func(req AgentRequest) (string, error) {
+			if !req.Edit || len(req.AddDirs) > 0 {
+				t.Error("el chef edita solo su worktree, sin directorios adicionales")
+			}
+			m := reChunkID.FindStringSubmatch(req.Prompt)
+			if m == nil {
+				return "", nil
+			}
+			switch {
+			case strings.HasPrefix(m[1], "01_"):
+				os.WriteFile(filepath.Join(req.WorkDir, "src", "a.txt"), []byte("uno\ndos\n"), 0o644)
+			case strings.Contains(m[1], "_rework_"):
+				os.WriteFile(filepath.Join(req.WorkDir, "src", "a.txt"), []byte("uno\ndos\ntres\n"), 0o644)
+			}
+			return "hecho", nil
+		}),
+		"reviewer:quality": other("quality", func(req AgentRequest) (string, error) {
+			if req.Edit {
+				t.Error("un revisor debe ser de solo lectura")
+			}
+			n := atomic.AddInt32(&rounds, 1)
+			if reworkFirst && n == 1 {
+				return "- [P1] src/a.txt:2 — falta la línea tres — el consumidor espera tres líneas", nil
+			}
+			return "[✅ LGTM]", nil
+		}),
+	}
+	for _, r := range []string{"reviewer:security", "reviewer:ux", "reviewer:ui"} {
+		agents[r] = other(r, func(AgentRequest) (string, error) { return "[✅ LGTM]", nil })
+	}
+	return agents, &rounds
+}
+
+func setup(t *testing.T) (repo, vault, work string) {
+	t.Helper()
+	base := t.TempDir()
+	repo = filepath.Join(base, "app")
+	os.MkdirAll(filepath.Join(repo, "src"), 0o755)
+	os.WriteFile(filepath.Join(repo, "src", "a.txt"), []byte("uno\n"), 0o644)
+	git(t, repo, "init", "-q", "-b", "main")
+	git(t, repo, "config", "user.email", "t@t")
+	git(t, repo, "config", "user.name", "t")
+	git(t, repo, "config", "commit.gpgsign", "false")
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "init")
+	vault = filepath.Join(base, "vault")
+	if err := brain.InitVault(vault, filepath.Join("..", "..", "0_Brain", "schemas")); err != nil {
+		t.Fatal(err)
+	}
+	return repo, vault, filepath.Join(base, "bf")
+}
+
+func opts(repo, vault, work string, agents map[string]Agent, log *bytes.Buffer) Options {
+	root, _ := filepath.Abs(filepath.Join("..", ".."))
+	return Options{FactoryRoot: root, Request: "Añade la línea dos a src/a.txt", Title: "Linea dos", Repo: repo, Vault: vault, Project: "demo",
+		WorkDir: work, Target: "main", Tests: []string{"test -f src/a.txt"}, AutoDecide: true, Agents: agents, EnforceDistinct: true,
+		Now: func() time.Time { return fixedNow }, Log: log}
+}
+
+// E2E 1→6 con un REWORK real: el panel pide una corrección, entra al anillo
+// como chunk propio, el segundo panel aprueba y se integra en main.
+func TestRunEndToEndWithRework(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	agents, rounds := mockFactory(t, "FTD", true)
+	var log bytes.Buffer
+	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	if res.Stage != StageIntegrated || res.Cycles != 2 || *rounds != 2 {
+		t.Fatalf("resultado: %+v (rondas %d)\n%s", res, *rounds, log.String())
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, "src", "a.txt")); string(got) != "uno\ndos\ntres\n" {
+		t.Fatalf("main debe tener la corrección integrada: %q", got)
+	}
+	ev, _ := os.ReadFile(filepath.Join(work, "events.jsonl"))
+	for _, w := range []string{`"stage":"1_Intake"`, `"stage":"5_Cycle_Approver"`, `"outcome":"REWORK"`, `"outcome":"APPROVE"`, `"stage":"6_Filtro_de_Riesgo"`} {
+		if !strings.Contains(string(ev), w) {
+			t.Fatalf("falta %s en events.jsonl:\n%s", w, ev)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(work, "runs", filepath.Base(strings.TrimSuffix(res.WorkItem, ".md"))+".json")); err != nil {
+		t.Fatal("debe quedar el registro de la ejecución")
+	}
+}
+
+func TestRunStopsOnConsulta(t *testing.T) {
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "CONSULTA", false)
+	var log bytes.Buffer
+	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+	if err != nil || res.Stage != StageConsulta {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+
+func TestRunRequiresAPersonWithoutAutoDecide(t *testing.T) {
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.AutoDecide = false
+	if _, err := Run(context.Background(), o); err == nil || !strings.Contains(err.Error(), "requiere una persona") {
+		t.Fatalf("sin --auto-decide ni persona debe detenerse: %v", err)
+	}
+}
+
+func TestReviewerMustBeAnotherFamily(t *testing.T) {
+	agents, _ := mockFactory(t, "FTD", false)
+	agents["reviewer:security"] = MockAgent{ID: "x", Fam: "familia-a"}
+	if err := CheckDistinctFamilies(agents); err == nil || !strings.Contains(err.Error(), "reviewer:security") {
+		t.Fatalf("un revisor de la familia del constructor debe rechazarse: %v", err)
+	}
+}
+
+func TestCLIAgentCommands(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		a    CLIAgent
+		edit bool
+		want string
+	}{
+		{CLIAgent{Provider: "claude", Model: "opus"}, true, "--permission-mode acceptEdits --allowedTools Read,Edit,Write,Grep,Glob --disallowedTools Bash"},
+		{CLIAgent{Provider: "claude"}, false, "--setting-sources user --no-session-persistence --allowedTools Read,Grep,Glob --disallowedTools Bash,Edit,Write"},
+		{CLIAgent{Provider: "codex"}, true, "exec --skip-git-repo-check --sandbox workspace-write -C /w"},
+		{CLIAgent{Provider: "codex"}, false, "--sandbox read-only"},
+		{CLIAgent{Provider: "agy", Model: "gemini-pro"}, false, "--mode plan"},
+		{CLIAgent{Provider: "agy"}, true, "--mode accept-edits"},
+	} {
+		req := AgentRequest{WorkDir: "/w", Prompt: "hola", Edit: c.edit}
+		if !c.edit {
+			req.AddDirs = []string{"/x"}
+		}
+		cmd, _, err := c.a.command(ctx, req)
+		if err != nil || !strings.Contains(strings.Join(cmd.Args, " "), c.want) {
+			t.Fatalf("%s: %v %v", c.a.Provider, cmd.Args, err)
+		}
+	}
+	if _, _, err := (CLIAgent{Provider: "otro"}).command(ctx, AgentRequest{}); err == nil {
+		t.Fatal("proveedor desconocido")
+	}
+}
+
+func TestEditRoleRejectsExtraDirs(t *testing.T) {
+	if _, _, err := (CLIAgent{Provider: "codex"}).command(context.Background(), AgentRequest{Role: "chef", WorkDir: "/w", Edit: true, AddDirs: []string{"/tarea"}}); err == nil {
+		t.Fatal("un rol de edición con directorios adicionales podría escribir en ellos")
+	}
+}
+
+func TestApplyHelpersSanitize(t *testing.T) {
+	if inline("# Encabezado\n- [x] hecho") != "Encabezado - [ ] hecho" {
+		t.Fatalf("%q", inline("# Encabezado\n- [x] hecho"))
+	}
+	if _, err := cmdValue("echo `id`"); err == nil {
+		t.Fatal("un comando con acentos graves no es válido")
+	}
+	var a intakeAnswer
+	if err := extractJSON(`{"authorizes_change":"yes","otro":1}`, &a); err == nil {
+		t.Fatal("claves desconocidas deben rechazarse")
+	}
+}
+
+func TestASDDStopsForApprovalThenResumes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		return `{"authorizes_change":"yes","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["src/"],"open_decisions":["Formato de la línea — condiciona: el test de aceptación"]}`, nil
+	}}
+	agents["spec"] = MockAgent{ID: "spec", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		if strings.Contains(req.Prompt, "plan ASDD") {
+			return `{"approach":"Añadir la línea en src/a.txt.","tasks":[{"task":"Añadir la línea dos","check":"el archivo contiene dos"}]}`, nil
+		}
+		return `{"what_user_can_do":"Leer dos líneas.","expected_result":"El archivo tiene la línea dos.","reference":"ejemplo acordado","must_respect":"El formato actual.","proves":"grep de la línea.","out_of_scope":"Otras líneas."}`, nil
+	}}
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageSpecApproval {
+		t.Fatalf("ASDD debe detenerse para la aprobación humana: %+v %v\n%s", res, err, log.String())
+	}
+	raw, _ := os.ReadFile(res.Doc)
+	if strings.Contains(string(raw), "status: approved") {
+		t.Fatal("ningún agente puede aprobar la spec")
+	}
+	// Una persona resuelve la decisión y aprueba.
+	os.WriteFile(res.Doc, []byte(strings.Replace(string(raw), "- [ ] Formato de la línea (condiciona: el test de aceptación)", "- [x] Formato de la línea (condiciona: el test de aceptación) — texto plano", 1)), 0o644)
+	if err := specwriter.Approve(res.Doc, "Ana", fixedNow); err != nil {
+		t.Fatal(err)
+	}
+	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	res2, err := Resume(context.Background(), o, rec)
+	if err != nil || res2.Stage != StageIntegrated || !strings.Contains(res2.Doc, "/plans/") {
+		t.Fatalf("resume: %+v %v\n%s", res2, err, log.String())
+	}
+}

@@ -10,6 +10,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -194,51 +195,20 @@ func cmdTriage(args []string, out, errOut io.Writer, now func() time.Time) int {
 		return exitUsage
 	}
 	path := pos[0]
-	wi, err := intake.Load(path)
+	res, issues, err := intake.Triage(path, *vault, now())
+	if errors.Is(err, intake.ErrInputInvalid) {
+		printIssues(errOut, path, issues)
+		return exitError
+	}
 	if err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
 	}
-	// El triaje recalcula los campos del motor: solo se validan los del agente.
-	if issues := intake.ValidateInput(wi); len(issues) > 0 {
-		printIssues(errOut, path, issues)
-		return exitError
+	if res.Warning != "" {
+		fmt.Fprintln(errOut, "aviso:", res.Warning)
 	}
-	dec := intake.Classify(wi)
-
-	var risk []string
-	if *vault != "" {
-		if info, err := os.Stat(*vault); err != nil || !info.IsDir() {
-			fmt.Fprintf(errOut, "error: la bóveda %q no existe o no es un directorio\n", *vault)
-			return exitError
-		}
-		if _, err := os.Stat(filepath.Join(*vault, "wiki", "risk_zones.md")); err != nil {
-			fmt.Fprintf(errOut, "aviso: %s no tiene wiki/risk_zones.md; no se pueden marcar zonas de riesgo\n", *vault)
-		}
-		zones, err := intake.LoadRiskZones(*vault)
-		if err != nil {
-			fmt.Fprintln(errOut, "error leyendo zonas de riesgo:", err)
-			return exitError
-		}
-		risk = intake.MatchRiskZones(zones, wi.AffectedPaths)
-	}
-
-	ts := now().Format(time.RFC3339)
-	keys := []string{"status", "lane", "lane_reason", "risk_zones", "triaged_at"}
-	updated, err := intake.SetFrontmatter(wi.Raw, keys, map[string]string{
-		"status":      intake.StatusTriaged,
-		"lane":        dec.Lane,
-		"lane_reason": intake.Quote(dec.Reason),
-		"risk_zones":  intake.InlineList(risk),
-		"triaged_at":  intake.Quote(ts),
-	})
-	if err == nil {
-		err = intake.WriteAtomic(path, updated)
-	}
-	if err != nil {
-		fmt.Fprintln(errOut, "error escribiendo el triaje:", err)
-		return exitError
-	}
+	dec, risk, ts := intake.Decision{Lane: res.Lane, Reason: res.Reason}, res.RiskZones, res.TriagedAt
+	wi := struct{ ID string }{res.ID}
 
 	if *asJSON {
 		writeJSON(out, map[string]any{"id": wi.ID, "lane": dec.Lane, "reason": dec.Reason, "risk_zones": risk, "triaged_at": ts})

@@ -1,0 +1,14 @@
+{
+  "_comentario": "Proveedor por rol: claude (Anthropic), codex (OpenAI/ChatGPT), agy (Google/Antigravity-Gemini). model vacío = el predeterminado de la CLI.",
+  "roles": {
+    "intake":            { "provider": "claude", "model": "" },
+    "spec":              { "provider": "claude", "model": "" },
+    "prep":              { "provider": "claude", "model": "" },
+    "chef":              { "provider": "codex",  "model": "" },
+    "reviewer:security": { "provider": "claude", "model": "" },
+    "reviewer:quality":  { "provider": "agy",    "model": "" },
+    "reviewer:ux":       { "provider": "agy",    "model": "" },
+    "reviewer:ui":       { "provider": "claude", "model": "" }
+  },
+  "enforce_distinct_reviewer_family": true
+}
