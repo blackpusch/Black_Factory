@@ -171,10 +171,14 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 		return fail(fmt.Errorf("no se pudo guardar el commit de integración: %s", out))
 	}
 
-	checks, err := builder.VerifyCommands(taskDir)
+	chunkChecks, err := builder.VerifyCommands(taskDir)
 	if err != nil {
 		return fail(err)
 	}
+	// Las pruebas del proyecto van primero: el worktree de la fusión es nuevo y
+	// suelen ser ellas las que preparan el entorno (npm ci, go mod download…)
+	// que necesitan las comprobaciones de los chunks. Todas deben pasar igual.
+	var checks []builder.CheckResult
 	projectTests := 0
 	for _, t := range o.Tests {
 		if t = strings.TrimSpace(t); t != "" {
@@ -182,6 +186,7 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 			projectTests++
 		}
 	}
+	checks = append(checks, chunkChecks...)
 	if in.Checks, _, err = builder.RunChecks(tmp, checks); err != nil {
 		return fail(err)
 	}

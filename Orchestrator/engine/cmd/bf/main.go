@@ -123,7 +123,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		}
 	}
 	if sub == "retro" && *pin+*discard+*activate != "" {
-		return lessonStatus(*workdir, pos, *pin, *discard, *activate, out, errOut)
+		return lessonStatus(*vault, *pin, *discard, *activate, out, errOut)
 	}
 	cfg, err := orchestrator.LoadConfig(*cfgPath)
 	if err != nil {
@@ -146,7 +146,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		return exitOK
 	}
 	if sub == "retro" {
-		return retro(ctx, cfg, *workdir, pos, *allowUserConfig, out, errOut)
+		return retro(ctx, cfg, *vault, *workdir, pos, *allowUserConfig, out, errOut)
 	}
 	agents, err := orchestrator.BuildAgents(cfg)
 	if err != nil {
@@ -241,10 +241,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 }
 
 // lessonStatus aplica --pin/--discard/--activate (sin models.json ni agente).
-func lessonStatus(dir string, pos []string, pin, discard, activate string, out, errOut io.Writer) int {
-	if dir == "" && len(pos) == 1 {
-		dir = pos[0]
-	}
+// lessonStatus aplica una decisión humana sobre una lección de la bóveda.
+func lessonStatus(vault, pin, discard, activate string, out, errOut io.Writer) int {
 	var id, status string
 	n := 0
 	for _, c := range []struct{ id, status string }{{pin, orchestrator.LessonPinned}, {discard, orchestrator.LessonDiscarded}, {activate, orchestrator.LessonActive}} {
@@ -253,11 +251,11 @@ func lessonStatus(dir string, pos []string, pin, discard, activate string, out, 
 			n++
 		}
 	}
-	if dir == "" || n != 1 {
-		fmt.Fprintln(errOut, "uso: bf retro <workdir> --pin|--discard|--activate L-NNN (solo una)")
+	if n != 1 {
+		fmt.Fprintln(errOut, "uso: bf retro [--vault <bóveda>] --pin|--discard|--activate L-NNN (solo una)")
 		return exitUsage
 	}
-	if err := orchestrator.SetLessonStatus(dir, id, status); err != nil {
+	if err := orchestrator.SetLessonStatus(vault, id, status); err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
 	}
@@ -265,12 +263,12 @@ func lessonStatus(dir string, pos []string, pin, discard, activate string, out, 
 	return exitOK
 }
 
-func retro(ctx context.Context, cfg orchestrator.Config, dir string, pos []string, allowUserConfig bool, out, errOut io.Writer) int {
+func retro(ctx context.Context, cfg orchestrator.Config, vault, dir string, pos []string, allowUserConfig bool, out, errOut io.Writer) int {
 	if dir == "" && len(pos) == 1 {
 		dir = pos[0]
 	}
 	if dir == "" {
-		fmt.Fprintln(errOut, "uso: bf retro <workdir> [--pin|--discard|--activate L-NNN]")
+		fmt.Fprintln(errOut, "uso: bf retro [--vault <bóveda>] <workdir>  ·  bf retro [--vault <bóveda>] --pin|--discard|--activate L-NNN")
 		return exitUsage
 	}
 	agent, err := orchestrator.BuildRoleAgent(cfg, "retro", "intake")
@@ -281,14 +279,14 @@ func retro(ctx context.Context, cfg orchestrator.Config, dir string, pos []strin
 	if !auditGate(orchestrator.Providers(map[string]orchestrator.Agent{"retro": agent}), allowUserConfig, errOut) {
 		return exitError
 	}
-	res, err := orchestrator.Retro(ctx, orchestrator.RetroOptions{WorkDir: dir, Agent: agent, Log: errOut})
+	res, err := orchestrator.Retro(ctx, orchestrator.RetroOptions{Vault: vault, WorkDir: dir, Agent: agent, Log: errOut})
 	js, _ := json.MarshalIndent(res, "", "  ")
 	fmt.Fprintln(out, string(js))
 	if err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
 	}
-	fmt.Fprintln(errOut, "vista:", filepath.Join(dir, "lecciones.md"))
+	fmt.Fprintln(errOut, "lecciones:", filepath.Join(vault, filepath.FromSlash(orchestrator.LessonsDocPath)))
 	return exitOK
 }
 

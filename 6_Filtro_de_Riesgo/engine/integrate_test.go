@@ -57,6 +57,11 @@ func TestIntegrateCleanAndApply(t *testing.T) {
 	if head(t, repo) != before {
 		t.Fatal("sin --apply la rama destino no se mueve")
 	}
+	// Las pruebas del proyecto se ejecutan antes que las de los chunks: preparan
+	// el entorno (dependencias) del worktree nuevo de la fusión.
+	if in.Checks[0].Chunk != "proyecto" || in.Checks[1].Chunk == "proyecto" {
+		t.Fatalf("la prueba del proyecto debe ir primero: %+v", in.Checks)
+	}
 	// Sin pruebas del proyecto no queda lista ni se aplica.
 	if in, err := Integrate(task, IntegrateOptions{Target: target, Apply: true, Now: now}); err != nil || in.Ready || in.Applied || head(t, repo) != before ||
 		!strings.Contains(strings.Join(in.Actions, "\n"), "falta al menos una prueba del proyecto") {

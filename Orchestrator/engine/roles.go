@@ -29,7 +29,7 @@ func (r *run) lessons(role string) string {
 	if project == "" {
 		project = projectOf(r.res.Doc)
 	}
-	return lessonsBlock(LessonsFor(r.o.WorkDir, project, role))
+	return lessonsBlock(LessonsFor(r.o.Vault, project, role))
 }
 
 // readOnly ejecuta un rol de solo lectura desde un directorio temporal vacío

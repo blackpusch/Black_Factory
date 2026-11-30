@@ -79,6 +79,33 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 - `runs/<WI>.json`: registro de la ejecución (para `bf resume`).
 - `events.jsonl`: un evento por etapa y por invocación de agente (rol, agente,
   resultado, duración): la base para medir intervenciones, ciclos y lead time.
+- `retro.json`: contabilidad de `bf retro` (qué observaciones de este repositorio
+  ya se procesaron). Las lecciones no viven aquí: están en la bóveda (ver abajo),
+  así que borrar el workdir no las pierde.
+
+## Lecciones aprendidas (`bf retro`)
+
+```bash
+Orchestrator/bf retro [--vault 0_Brain/vault] <workdir>          # destila las tareas terminadas
+Orchestrator/bf retro [--vault 0_Brain/vault] --pin L-003        # o --discard / --activate
+```
+
+- `bf retro` recoge observaciones deterministas de las tareas terminadas del
+  workdir (QA que falló, entregas fuera de alcance, hallazgos corregidos o
+  descartados) y un agente barato las agrupa en lecciones («cuando X → haz Y»).
+  La confianza la calcula bf a partir de la evidencia, no el modelo.
+- Las lecciones son conocimiento de la factoría: viven en la bóveda de `0_Brain`,
+  en `wiki/bf-lecciones.md` (tabla legible y bloque de datos), y solo se escriben
+  con `brain propose` + `apply` (G4, validación OKF y `log.md`). Las rutas de
+  perfil de usuario de las observaciones se redactan antes de guardarlas.
+- Se comparten entre proyectos: una lección es de «proyecto» hasta que la
+  confirma un segundo proyecto y pasa a «global». En cada tarea se inyectan en
+  los prompts del chef, del preparador y de los revisores las globales y las del
+  propio proyecto con confianza ≥ 0,5 (máximo 6 por rol).
+- Las referencias a observaciones llevan el proyecto (`<proyecto>/<tarea>/…`),
+  porque dos repositorios pueden tener tareas con el mismo nombre.
+- Un `lecciones.json` de versiones anteriores se migra solo a la bóveda en la
+  siguiente `bf retro` (queda como `lecciones.json.migrado`).
 
 ## Pruebas
 
