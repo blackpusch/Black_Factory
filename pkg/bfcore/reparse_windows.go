@@ -97,3 +97,6 @@ func checkSinglePathNoReparse(p string) error {
 	}
 	return nil
 }
+
+// trustedSystemLink: en Windows ningún enlace o reparse point es de confianza.
+func trustedSystemLink(os.FileInfo) bool { return false }

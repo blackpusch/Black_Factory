@@ -44,7 +44,7 @@ Explicar qué archivo de la bóveda (`target_path`) se propone crear o actualiza
 ## Compuerta de Aprobación `[AUTOR]`
 
 - Si `target_path` afecta `constitution.md` o `wiki/risk_zones.md`, el campo `requires_autor_approval` **debe** establecerse en `true`.
-- El motor `brain.exe apply` rechazará aplicar cambios sobre dichos archivos críticos si no se especifica explícitamente la bandera `--approve-autor`.
+- El motor `brain apply` (`brain.exe` en Windows) rechazará aplicar cambios sobre dichos archivos críticos si no se especifica explícitamente la bandera `--approve-autor`.
 
 ## Contenido Propuesto
 

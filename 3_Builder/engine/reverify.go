@@ -1,0 +1,117 @@
+package builder
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	ring "gengiswap/ring"
+)
+
+// ReverifyTimeout limita cada comando de reverificación.
+const ReverifyTimeout = 10 * time.Minute
+
+// CheckResult es el resultado de un comando de verificación (sin su salida,
+// que puede contener datos sensibles).
+type CheckResult struct {
+	Chunk    string `json:"chunk"`
+	Command  string `json:"command"`
+	ExitCode int    `json:"exit_code"`
+}
+
+// Reverification registra los comandos de verificación de la tarea ejecutados
+// sobre un commit posterior al anillo (reverify.json).
+type Reverification struct {
+	Head    string        `json:"head"`
+	Results []CheckResult `json:"results"`
+	Passed  bool          `json:"passed"`
+	At      string        `json:"at"`
+}
+
+// VerifyCommands devuelve los comandos de verificación de los chunks vigentes
+// de la tarea (los de .ring/state.json, incluidos los subchunks de un RESPLIT).
+func VerifyCommands(taskDir string) ([]CheckResult, error) {
+	var st ring.State
+	raw, err := os.ReadFile(filepath.Join(taskDir, ".ring", "state.json"))
+	if err != nil {
+		return nil, fmt.Errorf("leyendo .ring/state.json: %w", err)
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, err
+	}
+	var out []CheckResult
+	for _, c := range st.Chunks {
+		for _, cmd := range c.VerifyCommands {
+			out = append(out, CheckResult{Chunk: c.ID, Command: cmd})
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("la tarea no tiene comandos de verificación")
+	}
+	return out, nil
+}
+
+// RunChecks ejecuta los comandos en dir con el mismo intérprete que gengis
+// (sh -c, o cmd.exe en Windows). Devuelve también la salida de cada uno.
+func RunChecks(dir string, checks []CheckResult) ([]CheckResult, []string, error) {
+	runner := ring.ShellRunner{Dir: dir, Timeout: ReverifyTimeout}
+	out := make([]CheckResult, len(checks))
+	outputs := make([]string, len(checks))
+	for i, c := range checks {
+		ev, err := runner.Run(context.Background(), c.Command)
+		if err != nil {
+			return nil, nil, fmt.Errorf("no se pudo ejecutar %q: %w", c.Command, err)
+		}
+		out[i] = CheckResult{Chunk: c.Chunk, Command: c.Command, ExitCode: ev.ExitCode}
+		outputs[i] = ev.Output
+	}
+	return out, outputs, nil
+}
+
+func gitOut(dir string, args ...string) (string, error) {
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+// Reverify ejecuta en el worktree todos los comandos de verificación de la
+// tarea sobre el HEAD actual y lo registra en reverify.json. Exige un worktree
+// limpio: lo que no está commiteado no se puede ligar a la evidencia.
+func Reverify(taskDir string, now time.Time) (Reverification, []string, error) {
+	var man Manifest
+	raw, err := os.ReadFile(filepath.Join(taskDir, "build.json"))
+	if err != nil {
+		return Reverification{}, nil, fmt.Errorf("leyendo build.json: %w", err)
+	}
+	if err := json.Unmarshal(raw, &man); err != nil {
+		return Reverification{}, nil, err
+	}
+	if s, err := gitOut(man.Worktree, "status", "--porcelain"); err != nil || s != "" {
+		return Reverification{}, nil, errors.New("el worktree tiene cambios sin commitear (o no es un repo): commitéalos antes de reverificar")
+	}
+	head, err := gitOut(man.Worktree, "rev-parse", "HEAD")
+	if err != nil {
+		return Reverification{}, nil, err
+	}
+	checks, err := VerifyCommands(taskDir)
+	if err != nil {
+		return Reverification{}, nil, err
+	}
+	res, outputs, err := RunChecks(man.Worktree, checks)
+	if err != nil {
+		return Reverification{}, nil, err
+	}
+	rv := Reverification{Head: head, Results: res, Passed: true, At: now.Format(time.RFC3339)}
+	for _, r := range res {
+		if r.ExitCode != 0 {
+			rv.Passed = false
+		}
+	}
+	js, _ := json.MarshalIndent(rv, "", "  ")
+	return rv, outputs, os.WriteFile(filepath.Join(taskDir, "reverify.json"), append(js, '\n'), 0o644)
+}

@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,6 +38,10 @@ type ShellRunner struct {
 }
 
 func (r ShellRunner) Run(ctx context.Context, command string) (Evidence, error) {
+	// Defensa en profundidad: aunque el plan ya se validó, nada destructivo se ejecuta.
+	if err := CheckCommand(command); err != nil {
+		return Evidence{Command: command}, err
+	}
 	cctx := ctx
 	if r.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -43,23 +50,21 @@ func (r ShellRunner) Run(ctx context.Context, command string) (Evidence, error) 
 	}
 	cmd := shellCommand(cctx, command)
 	cmd.Dir = r.Dir
-	cmd.Env = withUTF8PythonEnv(os.Environ())
+	cmd.Env = withUTF8PythonEnv(SanitizedEnv(os.Environ()))
 	cmd.WaitDelay = 3 * time.Second
 
-	start := time.Now()
-	out, err := cmd.CombinedOutput()
-	ev := Evidence{Command: command, DurationMs: time.Since(start).Milliseconds()}
-
-	text := strings.ToValidUTF8(string(out), "")
 	max := r.MaxOutput
 	if max <= 0 {
 		max = 8000
 	}
-	if len(text) > max {
-		text = strings.ToValidUTF8(text[:max/2], "") + "\n…[truncado]…\n" + strings.ToValidUTF8(text[len(text)-max/2:], "")
-		ev.Truncated = true
-	}
-	ev.Output = text
+	// Solo se retienen el principio y el final mientras se ejecuta: una suite
+	// verbosa no ocupa más memoria que la evidencia que se conserva.
+	buf := &headTail{half: max / 2}
+	cmd.Stdout, cmd.Stderr = buf, buf
+	start := time.Now()
+	err := cmd.Run()
+	ev := Evidence{Command: command, DurationMs: time.Since(start).Milliseconds()}
+	ev.Output, ev.Truncated = buf.text()
 
 	if ctx.Err() != nil {
 		return ev, ctx.Err() // pausa o cancelación del anillo: no es evidencia
@@ -255,4 +260,204 @@ func (g GitWorkspace) Revert(ctx context.Context, base string) error {
 		return err
 	}
 	return nil
+}
+
+// headTail es un io.Writer acotado: guarda los primeros half bytes y los
+// últimos half bytes de todo lo escrito.
+type headTail struct {
+	half  int
+	head  []byte
+	tail  []byte // búfer circular de tamaño half
+	pos   int
+	total int
+	mu    sync.Mutex
+}
+
+func (h *headTail) Write(p []byte) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := len(p)
+	h.total += n
+	if room := h.half - len(h.head); room > 0 {
+		k := min(room, len(p))
+		h.head = append(h.head, p[:k]...)
+		p = p[k:]
+	}
+	for len(p) > 0 && h.half > 0 {
+		if len(h.tail) < h.half {
+			k := min(h.half-len(h.tail), len(p))
+			h.tail = append(h.tail, p[:k]...)
+			p = p[k:]
+			continue
+		}
+		k := min(h.half-h.pos, len(p))
+		copy(h.tail[h.pos:], p[:k])
+		h.pos = (h.pos + k) % h.half
+		p = p[k:]
+	}
+	return n, nil
+}
+
+// text devuelve la salida retenida (UTF-8 válido) e indica si se recortó.
+func (h *headTail) text() (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	tail := append(append([]byte{}, h.tail[h.pos:]...), h.tail[:h.pos]...)
+	if h.total <= len(h.head)+len(h.tail) {
+		return strings.ToValidUTF8(string(h.head)+string(tail), ""), false
+	}
+	return strings.ToValidUTF8(string(h.head), "") + "\n…[truncado]…\n" + strings.ToValidUTF8(string(tail), ""), true
+}
+
+// Entorno de los comandos de verificación: solo variables de sistema y de
+// toolchains; nunca credenciales del operador (tokens, claves, sockets SSH).
+var (
+	envAllowExact = map[string]bool{
+		"PATH": true, "HOME": true, "USER": true, "USERNAME": true, "LOGNAME": true, "SHELL": true,
+		"TMPDIR": true, "TEMP": true, "TMP": true, "LANG": true, "LANGUAGE": true, "TERM": true, "TZ": true, "PWD": true,
+		"CI": true, "NO_COLOR": true, "CC": true, "CXX": true, "CGO_ENABLED": true, "JAVA_HOME": true,
+		"VIRTUAL_ENV": true, "CONDA_PREFIX": true, "SDKROOT": true, "DEVELOPER_DIR": true,
+		// Windows
+		"SYSTEMROOT": true, "SYSTEMDRIVE": true, "COMSPEC": true, "PATHEXT": true, "WINDIR": true, "OS": true,
+		"APPDATA": true, "LOCALAPPDATA": true, "USERPROFILE": true, "PROGRAMDATA": true, "PROGRAMFILES": true,
+		"PROGRAMFILES(X86)": true, "PROGRAMW6432": true, "COMMONPROGRAMFILES": true, "HOMEDRIVE": true, "HOMEPATH": true,
+		"NUMBER_OF_PROCESSORS": true, "PROCESSOR_ARCHITECTURE": true, "PSMODULEPATH": true,
+	}
+	envAllowPrefix = []string{"LC_", "PYTHON", "PIP_", "NODE_", "NPM_CONFIG_", "YARN_", "PNPM_", "CARGO_", "RUSTUP_",
+		"XDG_", "MAVEN_", "GRADLE_", "DOTNET_", "NUGET_", "JAVA_", "HOMEBREW_",
+		"DYLD_", "PYENV_", "NVM_", "ASDF_", "VOLTA_", "MISE_", "BUNDLE_", "GEM_", "RBENV_", "CONDA_"}
+	envDeny = regexp.MustCompile(`(?i)(token|secret|passw|api_?key|private_?key|_key$|^key$|credential|auth|cookie|session|^aws_|^ssh_auth_sock$|^gpg_|^gh_|^github_|^sonar_|^anthropic_|^openai_|^gemini_|^google|^goreleaser)`)
+	// Un valor con credenciales en una URL (https://usuario:clave@host) no se hereda nunca.
+	envCredURL = regexp.MustCompile(`://[^/@\s:]+:[^/@\s]+@`)
+)
+
+func init() {
+	for _, k := range []string{
+		// Go (explícitas: el prefijo GO dejaría pasar GOOGLE_*, GORELEASER_KEY…)
+		"GOPATH", "GOROOT", "GOCACHE", "GOMODCACHE", "GOFLAGS", "GOOS", "GOARCH", "GOAMD64", "GOARM", "GOPROXY",
+		"GONOPROXY", "GONOSUMDB", "GONOSUMCHECK", "GOPRIVATE", "GOSUMDB", "GOINSECURE", "GOTOOLCHAIN", "GOTMPDIR",
+		"GOENV", "GOBIN", "GOEXPERIMENT", "GOWORK", "GODEBUG", "GOMAXPROCS", "GOTELEMETRY",
+		// Proxy y certificados
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+		// Compilación nativa
+		"LD_LIBRARY_PATH", "PKG_CONFIG_PATH", "CPATH", "LIBRARY_PATH", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS",
+		// Windows
+		"COMPUTERNAME", "ALLUSERSPROFILE",
+	} {
+		envAllowExact[k] = true
+	}
+}
+
+// SanitizedEnv filtra el entorno heredado: conserva la allowlist de sistema y
+// toolchains, descarta lo que parezca un secreto aunque esté en ella, y añade
+// las variables nombradas en GENGIS_ENV_ALLOW (lista separada por comas), que
+// tienen prioridad.
+func SanitizedEnv(base []string) []string {
+	extra := map[string]bool{}
+	for _, kv := range base {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "GENGIS_ENV_ALLOW") {
+			for _, n := range strings.Split(v, ",") {
+				if n = strings.ToUpper(strings.TrimSpace(n)); n != "" {
+					extra[n] = true
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(base))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		up := strings.ToUpper(k)
+		if extra[up] {
+			out = append(out, kv)
+			continue
+		}
+		if envDeny.MatchString(k) || envCredURL.MatchString(kv) {
+			continue
+		}
+		allowed := envAllowExact[up]
+		for _, p := range envAllowPrefix {
+			if strings.HasPrefix(up, p) {
+				allowed = true
+				break
+			}
+		}
+		if allowed {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// RedWorkspace ejecuta comprobaciones rojas: comandos que deben fallar sobre
+// la base del intento con solo los archivos de test de la entrega aplicados.
+type RedWorkspace interface {
+	RedCheck(ctx context.Context, base, commit string, cmds []string) ([]Evidence, error)
+}
+
+// reTestFile reconoce archivos de test habituales (Go, Python, JS/TS, carpetas de tests).
+// Incluye datos de prueba (testdata/, fixtures/, conftest.py, configuración
+// de los runners) para que un test no falle en rojo solo porque falta un archivo.
+var reTestFile = regexp.MustCompile(`(?i)(_test\.go$|(^|/)test_[^/]*\.py$|_tests?\.py$|(^|/)tests?\.py$|(^|/)conftest\.py$|(^|/)pytest\.ini$|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)jest\.config\.|(^|/)vitest\.config\.|_test\.(cc|cpp|cxx|c|rs|exs?|rb|php)$|_unittest\.(cc|cpp)$|_spec\.rb$|tests?\.(cs|java|kt|swift|php)$|(^|/)[^/]*\.tests?/|(^|/)(tests?|__tests__|spec|specs|testdata|test_data|fixtures?)/)`)
+
+// RedCheck crea un worktree temporal en base, le aplica los archivos de test
+// cambiados entre base y commit, ejecuta los comandos y lo elimina.
+func (g GitWorkspace) RedCheck(ctx context.Context, base, commit string, cmds []string) ([]Evidence, error) {
+	tmp, err := os.MkdirTemp("", "gengis-red-")
+	if err != nil {
+		return nil, err
+	}
+	os.Remove(tmp)
+	g.git(ctx, "worktree", "prune") // restos de comprobaciones interrumpidas
+	cleanup := func() {
+		g.git(context.Background(), "worktree", "remove", "--force", tmp)
+		os.RemoveAll(tmp)
+		g.git(context.Background(), "worktree", "prune")
+	}
+	defer cleanup()
+	if out, err := g.git(ctx, "-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "--detach", tmp, base); err != nil {
+		return nil, fmt.Errorf("worktree de la comprobación roja: %s", strings.TrimSpace(string(out)))
+	}
+	// Dependencias no versionadas (node_modules, .venv, vendor…): se enlazan
+	// desde el worktree real para que el rojo no sea un «no encontrado».
+	if ign, err := g.git(ctx, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"); err == nil {
+		for _, e := range strings.Split(string(ign), "\x00") {
+			e = strings.TrimSuffix(e, "/")
+			if e == "" || strings.Contains(e, "/") {
+				continue // solo entradas de primer nivel
+			}
+			if _, err := os.Lstat(filepath.Join(tmp, e)); err == nil {
+				continue
+			}
+			_ = os.Symlink(filepath.Join(g.Dir, e), filepath.Join(tmp, e))
+		}
+	}
+	names, err := g.git(ctx, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=AM", base, commit)
+	if err != nil {
+		return nil, err
+	}
+	var tests []string
+	for _, f := range strings.Split(string(names), "\x00") {
+		if f != "" && reTestFile.MatchString(f) {
+			tests = append(tests, f)
+		}
+	}
+	if len(tests) > 0 {
+		args := append([]string{"-C", tmp, "checkout", commit, "--"}, tests...)
+		if out, err := exec.CommandContext(ctx, "git", args...).CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("aplicando los tests de la entrega: %s", strings.TrimSpace(string(out)))
+		}
+	}
+	runner := ShellRunner{Dir: tmp, Timeout: 10 * time.Minute}
+	var out []Evidence
+	for _, c := range cmds {
+		ev, err := runner.Run(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, nil
 }

@@ -48,7 +48,7 @@ Explicar de forma concreta la opción seleccionada, su alcance exacto y los cont
 ## Cobertura y Verificación de Drift
 
 - Mantener `covers_paths` usando separadores `/` y rutas relativas al repositorio del proyecto (sin rutas absolutas personales).
-- Actualizar `verified_head` con el hash corto o completo del commit verificado en el repositorio objetivo para habilitar la detección de *drift* mediante `brain.exe verify`.
+- Actualizar `verified_head` con el hash corto o completo del commit verificado en el repositorio objetivo para habilitar la detección de *drift* mediante `brain verify` (`brain.exe` en Windows).
 
 ## Referencias
 

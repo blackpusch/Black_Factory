@@ -1,62 +1,82 @@
 ---
 name: intake-triage
-description: Normalización determinista de solicitudes e incidencias, frontera G4 en dos niveles, resolución de cuarentena G6 y triaje de carril ASDD/FTD mediante 1_Intake/intake.exe.
-version: "1.0"
-owner: 1_Intake
+description: Recibir una petición, normalizarla en un WorkItem y asignarle carril (FTD, ASDD, CONSULTA o ACLARAR) con el motor determinista `intake`, consultando 0_Brain.
 ---
 
-# Skill: `intake-triage` (Recepción Determinista, Frontera G4 y Triaje ASDD/FTD)
+# Skill `intake-triage` (Equipo `1_Intake`)
 
-## Cuándo Cargar Esta Skill
+## Cuándo usarla
 
-Cargar **siempre que ingrese una nueva solicitud, reporte de bug, hallazgo de auditoría o cambio operativo** a **Black Factory**, o cuando se deba promover un `WorkItem` retenido en cuarentena (`status: "needs_clarification"`).
+Cada vez que llega una petición nueva (incidencia, mejora o pregunta) y antes de
+que intervenga `2_Spec_Writer`.
 
-## Precondiciones (*Read-Before-Act* con `0_Brain`)
-
-`1_Intake/intake.exe` verifica automáticamente en modo solo lectura (`NG2`) que:
-1. `0_Brain/vault/.index/brain.db` exista en disco.
-2. No exista un diario pendiente `0_Brain/vault/.brain-journal.json` (si existe, `intake.exe` aborta con código `4` sin mutar la bóveda e indica ejecutar `0_Brain/brain.exe verify`).
-
-## Comandos Operativos (`1_Intake/intake.exe`)
-
-### 1. Ingestar y Clasificar una Solicitud (`ingest`)
-
-Desde un archivo JSON local (`<= 1 MiB`) o `stdin` (`--input -`), con soporte de sobrescritura por banderas CLI:
+## Comandos (`intake`; `intake.exe` en Windows)
 
 ```text
-1_Intake\intake.exe ingest --input <archivo.json|-> [--project <slug>] [--kind <bug|feature|refactor|audit_fix|ops>] [--source <origen>] [--source-ref <ref>] [--title "<titulo>"] [--description "<desc>"] [--path <ruta/relativa.go>] [--impact-flag <contract|schema|db|auth|security|governance>] [--strict-g4] [--update] [--dry-run] [--json]
+1_Intake/intake new --title "<título>" (--request "<texto>" | --from-file <archivo>) [--dir 1_Intake/work_items]
+1_Intake/intake validate <WorkItem.md> [--json]
+1_Intake/intake triage <WorkItem.md> [--vault 0_Brain/vault] [--json]
 ```
 
-### 2. Resolver un WorkItem en Cuarentena (`resolve`)
+Códigos de salida de `triage`: `0` FTD o ASDD, `1` WorkItem inválido o error,
+`2` uso incorrecto, `3` CONSULTA, `4` ACLARAR. Sin `--dir`, `new` guarda el
+WorkItem en `<raíz del repo>/1_Intake/work_items/`. Con `--vault`, la bóveda
+debe existir: si no, `triage` falla en lugar de omitir las zonas de riesgo.
 
-Completa campos faltantes o reemplaza `affected_paths` para promover atómicamente de `runtime/quarantine/` a `runtime/workitems/`:
+## Procedimiento
 
-```text
-1_Intake\intake.exe resolve --id WI-<hash12> [--project <slug>] [--source-ref <ref>] [--path <ruta/relativa.go>] [--note "<nota>"] [--update] [--dry-run] [--json]
-```
+1. **Crear el WorkItem** con `intake new`. Copia la petición literal; no la
+   reformules.
+2. **Consultar 0_Brain** con la skill `brain-query` (`brain query` y
+   `brain context` sobre las rutas probables). Anota en «Notas de triaje» lo
+   consultado y tus supuestos.
+3. **Rellenar los campos del agente** en el frontmatter, con los criterios
+   siguientes:
+   - `authorizes_change`:
+     - `yes` si la petición autoriza hacer el cambio;
+     - `no` si solo pide evaluar opciones o recomendar un enfoque;
+     - `unclear` si dudas si autoriza implementar. En ese caso escribe en
+       `clarification_question` la pregunta para el usuario.
+   - `scope_size`: `bounded` si el trabajo es acotado; `large` si el cambio es
+     grande. Solo sirve para estimar y dividir el trabajo: **no** abre ASDD.
+   - «Decisiones abiertas»: una viñeta por decisión que el usuario aún debe
+     tomar. Si de ella depende la implementación o un criterio de aceptación,
+     escríbelo: `- <decisión> — condiciona: <qué depende de ella>`. Esa es la
+     razón concreta que abre ASDD. Una decisión sin «condiciona» es
+     independiente y se queda en FTD.
+   - `decisions_interdependent`: `true` si quedan **varias** decisiones
+     abiertas que se condicionan entre sí. El motor exige al menos 2, cada una
+     con «condiciona». En otro caso, `false`.
+   - `affected_paths`: lista inline (`[src/a/, src/b.go]`) con las rutas que
+     probablemente se tocarán. El motor las cruza con `wiki/risk_zones.md`.
+4. **Ejecutar `intake triage`** con `--vault`. El motor asigna el carril y
+   escribe `lane`, `lane_reason`, `risk_zones` y `triaged_at`. **No edites esos
+   campos a mano.**
+5. **Actuar según el carril:**
+   - `FTD`: pasa a `2_Spec_Writer` como documento FTD (alcance, tareas y
+     evidencia de que se completaron).
+   - `ASDD`: pasa a `2_Spec_Writer` para una especificación que el usuario
+     aprueba antes del plan y la implementación.
+   - `CONSULTA`: responde la consulta. No pasa a construcción.
+   - `ACLARAR`: haz al usuario la pregunta de `clarification_question` y vuelve
+     al paso 3 con su respuesta.
 
-### 3. Listar, Consultar y Verificar Integridad (`list`, `show`, `verify`)
+## Ejemplos de referencia
 
-```text
-1_Intake\intake.exe list [--status <ready|needs_clarification>] [--lane <ASDD|FTD>] [--project <slug>] [--risk <NONE|BAJO|MEDIO|ALTO|CRITICO>] [--json]
-1_Intake\intake.exe show --id WI-<hash12> [--format <json|md>] [--json]
-1_Intake\intake.exe verify --vault 0_Brain\vault --data-dir 1_Intake\runtime --repo-root . --json
-```
+- «Añade una columna al CSV de pedidos con el total que ya muestra la
+  pantalla»: `yes`, `bounded`, `false` → **FTD**.
+- «Permite exportar pedidos por organización», cuando aún hay que decidir qué
+  pedidos ve cada rol: `yes`, con «- Qué pedidos ve cada rol — condiciona: la
+  consulta, el archivo exportado y las pruebas de aceptación» → **ASDD**.
+- «Aplica el nuevo estilo de botón en las cuarenta pantallas»: `yes`,
+  `large`, sin decisiones abiertas → **FTD** dividido en tareas. El filtro de
+  riesgo pedirá revisión humana si el diff lo justifica.
 
-## Contrato de Códigos de Salida (`0..5`)
+## Reglas
 
-| Código | Nombre Simbólico | Significado Operativo | Acción del Agente |
-| :---: | :--- | :--- | :--- |
-| **`0`** | `ExitOK` | `WorkItem` clasificado como `ready` (`ASDD` o `FTD`), hit idempotente, o `list`/`show`/`verify` exitoso. | Entregar `WI-<hash12>.json` a `2_Spec_Writer` (`ASDD`) o `3_Builder` (`FTD`). |
-| **`1`** | `ExitUsageOrError` | Banderas inválidas, JSON malformado, entrada `> 1 MiB`, symlink/reparse point, ID inexistente o fallo en `verify`. | Corregir sintaxis o invocación CLI. |
-| **`2`** | `ExitQuarantined` | Retenido en `runtime/quarantine/WI-<hash12>.json` (`needs_clarification`: campos faltantes, ruta inválida/G4, alcance vacío o proyecto inactivo). | Revisar `quarantine_info.resolve_hint`, solicitar aclaración (`G6`) y ejecutar `intake.exe resolve`. |
-| **`3`** | `ExitRejectedG4` | Secreto duro Tier 1 detectado en bytes crudos o strings JSON decodificados (o Tier 2 con `--strict-g4`). `0` archivos creados en `workitems/` o `quarantine/`. | Eliminar la credencial/secreto del payload original antes de reintentar (`G4`). |
-| **`4`** | `ExitBrainOrLockUnavailable` | `0_Brain` no disponible (`.index/brain.db` ausente, `.brain-journal.json` activo o fallo de `brain.exe`) o `.intake.lock` ocupado. | Ejecutar `0_Brain/brain.exe index` o `verify` y reintentar. |
-| **`5`** | `ExitDedupeConflict` | Ya existe `workitems/WI-<hash12>.json` con el mismo `dedupe_key` (`project + source + source_ref`) pero distinto payload y no se pasó `--update`. | Confirmar si corresponde actualizar la revisión existente con `--update`. |
-
-## Cumplimiento Obligatorio (`G1–G6`) y Privacidad (`Opción i`)
-
-- **G1 / G5:** conservar la salida JSON de `intake.exe` y las invocaciones literales de `brain_evidence`.
-- **G2:** usar `intake.exe show --id <WI-ID> --format md` para vistas legibles con tablas ASCII/Unicode Box-Drawing (nunca Mermaid).
-- **G3 / NG2:** usar `--dry-run` cuando se requiera simular el triaje con `0` escrituras en disco.
-- **G4 / Opción i:** nunca versionar en Git `1_Intake/runtime/` ni `1_Intake/intake.exe`; confirmar siempre con `intake.exe verify --json` (`git_ignored: true`, `ok: true`).
+- **G4:** no copies contraseñas, tokens ni cadenas de conexión en el WorkItem.
+  `intake validate` lo bloquea.
+- **Privacidad:** los WorkItems viven en `1_Intake/work_items/`, ignorado por
+  Git.
+- Las zonas de riesgo **no cambian el carril**: solo se marcan para
+  `6_Filtro_de_Riesgo`.

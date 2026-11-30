@@ -51,7 +51,7 @@ La documentación viva de módulos, dominios y contratos reside en `wiki/`.
 
 ## Propuestas Pendientes (`_proposals/`)
 
-Las actualizaciones propuestas por agentes se depositan como documentos `BrainPatch` dentro de `_proposals/` sin mutar los documentos activos hasta superar validación OKF/G4 y `brain.exe apply`.
+Las actualizaciones propuestas por agentes se depositan como documentos `BrainPatch` dentro de `_proposals/` sin mutar los documentos activos hasta superar validación OKF/G4 y `brain apply` (`brain.exe` en Windows).
 
 - Las modificaciones a [constitution.md](constitution.md) o [wiki/risk_zones.md](wiki/risk_zones.md) requieren aprobación explícita del `[AUTOR]` (`--approve-autor`).
 
@@ -60,6 +60,6 @@ Las actualizaciones propuestas por agentes se depositan como documentos `BrainPa
 Para reconstruir de forma atómica el índice local SQLite FTS5 (`.index/brain.db`) y comprobar integridad OKF, enlaces internos, reglas `G4` y *drift* Git:
 
 ```text
-brain.exe index --vault <RUTA_VAULT>
-brain.exe verify --vault <RUTA_VAULT> [--repo <PROYECTO>=<RUTA_REPO>]
+brain index --vault <RUTA_VAULT>
+brain verify --vault <RUTA_VAULT> [--repo <PROYECTO>=<RUTA_REPO>]
 ```

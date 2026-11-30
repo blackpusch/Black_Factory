@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -266,9 +265,10 @@ func TestReparseAndAncestorChain(t *testing.T) {
 	if !IsReparseOrSymlink(fakeFileInfo{name: "junc", mode: os.ModeDir | os.ModeIrregular, isDir: true}) {
 		t.Fatalf("ModeIrregular debe detectarse")
 	}
-	winAttr := &syscall.Win32FileAttributeData{FileAttributes: 0x00000400}
-	if !IsReparseOrSymlink(fakeFileInfo{name: "win_reparse", mode: 0o644, sys: winAttr}) {
-		t.Fatalf("FILE_ATTRIBUTE_REPARSE_POINT (0x400) debe detectarse")
+	if winAttr := winReparseSys(); winAttr != nil {
+		if !IsReparseOrSymlink(fakeFileInfo{name: "win_reparse", mode: 0o644, sys: winAttr}) {
+			t.Fatalf("FILE_ATTRIBUTE_REPARSE_POINT (0x400) debe detectarse")
+		}
 	}
 
 	root := t.TempDir()

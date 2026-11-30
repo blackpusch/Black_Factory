@@ -417,4 +417,3 @@ func TestResolveVaultPath_PriorityAndFallback(t *testing.T) {
 		}
 	}
 }
-

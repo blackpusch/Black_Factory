@@ -1,9 +1,93 @@
 # Equipo 4: `4_Revisores` (Revisión Especializada en Contexto Limpio)
 
-Responsable de evaluar cada entrega de `3_Builder` mediante subagentes independientes con contexto limpio (acceso a `0_Brain` + `git diff` + evidencia `G1`, sin el historial del constructor), cubriendo:
-- Seguridad (`G4`, autenticación, CSRF, exposición de datos).
-- Calidad y Arquitectura (consistencia con `0_Brain` y rigor `G5`).
-- UX y Flujo (recorrido funcional E2E).
-- UI (validación visual responsive y accesibilidad).
+Revisa cada entrega de [`3_Builder`](../3_Builder/README.md) con **revisores
+sin contexto previo**. Cada uno es un subagente nuevo que solo recibe el
+paquete de revisión y su prompt. Los revisores obligatorios dependen del
+**nivel de riesgo** del diff, al estilo `rsc-harness`.
 
-**Estado:** Esqueleto creado; diseño e implementación pendientes tras `3_Builder`.
+**Estado:** v1 operativa (paquete, nivel de riesgo, validación de informes y
+estado del panel).
+
+## Estructura
+
+```text
+4_Revisores/
+├── README.md
+├── reviewers/                     (prompts agnósticos de herramienta)
+│   ├── _formato.md                (contrato binario: [✅ LGTM] o solo hallazgos [P0–P3])
+│   ├── security.md · quality.md · ux.md · ui.md
+├── skills/review-panel/SKILL.md   (cómo lanzar el panel con subagentes sin contexto)
+├── engine/                        (módulo Go blackfactory/reviewers)
+│   ├── packet.go   (review packet: diff, evidencia, zonas de riesgo, nivel y revisores)
+│   ├── submit.go   (review submit / status: validación de informes y estado del panel)
+│   └── cmd/review/ (CLI)
+└── review                         (binario local; review.exe en Windows; ignorado por .gitignore)
+```
+
+## Nivel de riesgo y revisores obligatorios
+
+| Nivel | Cuándo | Revisores |
+| :---: | :--- | :--- |
+| 0 | Sin cambios, o solo documentación (`.md`, `.markdown`, `.rst`, `.adoc`) | ninguno |
+| 1 | Código ordinario (incluidos `.txt`, `CMakeLists.txt`, `docs/conf.py`…) | `quality` |
+| 2 | Zona de riesgo de 0_Brain; rutas sensibles en cualquier parte del nombre (auth/oauth, contraseñas, jwt, cripto, csrf, permisos, sesiones, secretos, tokens, billing, migraciones, alembic, Docker, CI, infraestructura); manifiestos de dependencias; instrucciones o configuración del arnés de agentes (`CLAUDE.md`, `AGENTS.md`, `SKILL.md`, `skills/`, `.claude/`…); posibles secretos en el diff (G4); **operaciones sensibles en las líneas añadidas**, aunque la ruta sea inocua | `security` y `quality` |
+
+### Señales por contenido
+
+Además de las rutas, `review packet` recorre las líneas añadidas del diff
+(incluidos los archivos nuevos, salvo documentación) y busca operaciones
+sensibles con patrones fijos: sesiones y cookies, secretos (variables de
+entorno de secretos, gestores de secretos, claves de API), hash de
+contraseñas, autenticación y tokens, pagos, cambios de esquema (SQL y ORM:
+`create_table`, `createTable`, `mongoose.Schema`, `@Entity`, modelos Prisma…),
+criptografía, ejecución de comandos o código, control de acceso, y CORS o
+CSRF. Por ejemplo,
+`res.cookie('sid', …)` en `src/app.js` sube el cambio a nivel 2. Cada señal
+queda en el paquete con su tipo, `archivo:línea` y el texto de la línea, y el
+motivo del nivel la cita. El texto guardado oculta literales y claves con
+formato conocido. Se guardan como máximo 3 señales por tipo y archivo (200 en
+total); si se recorta, el paquete lo dice. Los patrones son deliberadamente
+amplios: un falso positivo cuesta una revisión de seguridad, no un fallo.
+
+Si el diff toca la interfaz (html, css, jsx, tsx, vue, svelte, plantillas o
+`components/`), se añaden `ux` y `ui`.
+
+## Garantías del motor
+
+- La base es el commit del que partió la rama del build (`base_commit`, que
+  `build task` registra en `build.json`). No depende del repo principal: un
+  merge posterior no vacía el diff.
+- El paquete incluye el diff completo (sin detección de renombrados, de modo
+  que cuentan el origen y el destino), el **contenido** de los archivos sin
+  seguimiento (también en G4) y la evidencia de `gengis`. Las rutas se leen con
+  `-z`, así que las que no son ASCII aparecen literales.
+- `--vault` es obligatorio y la bóveda debe tener `wiki/risk_zones.md`.
+- Un diff de más de 400 KB no se incluye en el paquete: se listan los archivos
+  y se pide revisarlos en el worktree.
+- Cada paquete tiene un **ID** (huella de `packet.md`, del documento aprobado
+  y de `wiki/risk_zones.md`). `review submit --packet <ID>` exige el ID del
+  paquete que recibió el revisor: un informe de un paquete anterior se
+  rechaza, y los ya entregados quedan obsoletos si el paquete cambia.
+- `review submit` aplica el contrato binario: `[✅ LGTM]` exacto o solo
+  hallazgos `- [Pn] archivo:línea — resumen — escenario`. Además:
+  - los hallazgos solo pueden citar archivos cambiados;
+  - el informe no puede contener secretos (G4);
+  - solo se acepta contra el paquete vigente.
+- Si el worktree cambia (un commit, una edición sin commitear o el contenido
+  de un archivo sin seguimiento), el paquete y los informes anteriores dejan de
+  valer, y `review status` no da el panel por completo hasta repetir la
+  revisión.
+
+## Compilación y uso
+
+```bash
+cd 4_Revisores/engine
+export CGO_ENABLED=0
+go vet ./... && go test -count=1 ./...
+go build -o ../review ./cmd/review      # Windows: go build -o ..\review.exe .\cmd\review
+
+cd ../..
+4_Revisores/review packet GengiSWAP/gengis_task/<slug> --vault 0_Brain/vault
+4_Revisores/review submit GengiSWAP/gengis_task/<slug> --packet <ID> --reviewer quality --file informe_quality.md
+4_Revisores/review status GengiSWAP/gengis_task/<slug>
+```

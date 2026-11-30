@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -42,6 +43,10 @@ var (
 	reValidProjectSlug      = regexp.MustCompile(`^[a-z0-9_-]+$`)
 	reValidProposalFilename = regexp.MustCompile(`^patch-([0-9]{8}-[0-9]{6}-)?[a-z0-9_-]+\.md$`)
 )
+
+// projectDocKinds son las subcarpetas de projects/<proyecto>/ donde la tubería
+// guarda FTD, specs ASDD y planes.
+var projectDocKinds = map[string]bool{"ftd": true, "specs": true, "plans": true}
 
 func isDOSDeviceName(name string) bool {
 	switch strings.ToLower(name) {
@@ -79,12 +84,20 @@ func isAllowedCanonicalTarget(norm string) bool {
 	}
 
 	if strings.HasPrefix(norm, "projects/") {
-		slug := strings.TrimPrefix(norm, "projects/")
-		if !strings.HasSuffix(slug, ".md") || strings.Contains(slug, "/") {
+		rest := strings.TrimPrefix(norm, "projects/")
+		if !strings.HasSuffix(rest, ".md") {
 			return false
 		}
-		name := strings.TrimSuffix(slug, ".md")
-		return reValidProjectSlug.MatchString(name) && !isDOSDeviceName(name)
+		parts := strings.Split(strings.TrimSuffix(rest, ".md"), "/")
+		switch len(parts) {
+		case 1: // projects/<proyecto>.md
+			return reValidProjectSlug.MatchString(parts[0]) && !isDOSDeviceName(parts[0])
+		case 3: // projects/<proyecto>/{ftd,specs,plans}/<documento>.md (2_Spec_Writer, 3_Builder)
+			project, kind, name := parts[0], parts[1], parts[2]
+			return reValidProjectSlug.MatchString(project) && !isDOSDeviceName(project) &&
+				projectDocKinds[kind] && reValidWikiSlug.MatchString(name) && !isDOSDeviceName(name)
+		}
+		return false
 	}
 
 	return false
@@ -340,7 +353,7 @@ func ProposeUpdate(vaultRoot string, req ProposeRequest) (ProposeResult, error) 
 	}
 
 	today := time.Now().Format("2006-01-02")
-	targetContent := buildProposedTargetContent(req.Content, Frontmatter{
+	targetFM := Frontmatter{
 		ID:           docID,
 		Title:        title,
 		Type:         docType,
@@ -350,7 +363,22 @@ func ProposeUpdate(vaultRoot string, req ProposeRequest) (ProposeResult, error) 
 		CoversPaths:  covers,
 		VerifiedHead: verifiedHead,
 		UpdatedAt:    today,
-	}, normTarget)
+	}
+	if hasExisting {
+		// Al actualizar solo el cuerpo se conservan los campos propios del
+		// documento (work_item, approval_hash, decisions_seeded…). Si el
+		// cuerpo cambia, una approval_hash conservada deja de coincidir y la
+		// aprobación queda invalidada, como debe.
+		targetFM.Extra = map[string]string{}
+		targetFM.ExtraLists = map[string][]string{}
+		for k, val := range existingDoc.Meta.Extra {
+			targetFM.Extra[k] = val
+		}
+		for k, val := range existingDoc.Meta.ExtraLists {
+			targetFM.ExtraLists[k] = append([]string{}, val...)
+		}
+	}
+	targetContent := buildProposedTargetContent(req.Content, targetFM, normTarget)
 
 	proposalsDir := filepath.Join(absVault, "_proposals")
 	if err := os.MkdirAll(proposalsDir, 0o755); err != nil {
@@ -406,6 +434,7 @@ func ProposeUpdate(vaultRoot string, req ProposeRequest) (ProposeResult, error) 
 	pb.WriteString("\n" + fence + "\n")
 
 	if err := writeFileAtomic(propAbs, []byte(pb.String())); err != nil {
+		os.Remove(propAbs) // libera el nombre reservado
 		return ProposeResult{}, err
 	}
 
@@ -712,17 +741,17 @@ func ApplyUpdate(vaultRoot string, opts ApplyOptions) (ApplyResult, error) {
 	} else if opts.ApproveAutor {
 		approval = "autor-flag"
 	}
+	// 13. Reindexar SQLite FTS5 antes de registrar el éxito: si la
+	// reindexación falla, no hay línea OK y el reintento registra una sola.
+	idxStats, err := BuildIndex(absVault)
+	if err != nil {
+		return ApplyResult{}, fmt.Errorf("reindexando boveda tras apply (el documento se escribió y el journal se conserva; el siguiente apply completa el índice y el registro): %w", err)
+	}
 	nowStr := time.Now().Format("2006-01-02 15:04:05")
 	logLine := fmt.Sprintf("- [%s] [APPLY] proposal=%s target=%s base=%s content=%s approval=%s status=OK\n",
 		nowStr, proposalID, normTarget, baseSHA256, contentSHA256, approval)
 	if err := appendVaultLog(filepath.Join(absVault, "log.md"), logLine); err != nil {
 		return ApplyResult{}, fmt.Errorf("registrando log.md: %w", err)
-	}
-
-	// 13. Reindexar SQLite FTS5
-	idxStats, err := BuildIndex(absVault)
-	if err != nil {
-		return ApplyResult{}, fmt.Errorf("reindexando boveda tras apply: %w", err)
 	}
 
 	// 14. Eliminar Journal completado con exito
@@ -769,8 +798,12 @@ func recoverJournal(absVault string) error {
 	}
 
 	if currentHash == rec.ContentSHA256 {
-		// Forward recovery: el destino se escribio completamente
-		_, _ = BuildIndex(absVault)
+		// Forward recovery: el destino se escribio completamente. El éxito solo
+		// se registra con el índice al día: si reindexar falla, el journal se
+		// conserva y el siguiente apply vuelve a intentarlo.
+		if _, err := BuildIndex(absVault); err != nil {
+			return fmt.Errorf("recuperando %s: reindexando boveda: %w", rec.ProposalID, err)
+		}
 		propAbs := filepath.Join(absVault, "_proposals", rec.ProposalID+".md")
 		if _, statErr := os.Stat(propAbs); statErr == nil {
 			_ = markProposalApplied(propAbs, rec.Timestamp)
@@ -1108,7 +1141,15 @@ func resolveProposalFile(absVault, propPath string) (string, error) {
 	}
 
 	// F4: Prohibir caracteres de Alternate Data Stream (:), short names (~), wildcards, control chars
+	// en la parte que aporta quien llama: en una ruta absoluta dentro de la
+	// bóveda solo se revisa lo relativo a ella (el prefijo de la bóveda puede
+	// llevar un nombre corto de Windows, p. ej. C:\Users\RUNNER~1\...).
 	check := trimmed
+	if filepath.IsAbs(trimmed) {
+		if rel, err := filepath.Rel(absVault, filepath.Clean(trimmed)); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			check = rel
+		}
+	}
 	if len(check) >= 2 && check[1] == ':' {
 		check = check[2:]
 	}
@@ -1313,13 +1354,57 @@ func renderFrontmatter(fm Frontmatter) string {
 	b.WriteString(fmt.Sprintf("verified_head: %q\n", fm.VerifiedHead))
 	b.WriteString(fmt.Sprintf("updated_at: %q\n", fm.UpdatedAt))
 
-	for _, k := range []string{"target_path", "operation", "requires_autor_approval", "author_role"} {
+	fixed := []string{"target_path", "operation", "requires_autor_approval", "author_role"}
+	for _, k := range fixed {
 		if v, ok := fm.Extra[k]; ok {
 			b.WriteString(fmt.Sprintf("%s: %s\n", k, v))
 		}
 	}
+	// Resto de campos propios del documento, en orden estable.
+	var keys []string
+	for k := range fm.Extra {
+		if !containsString(fixed, k) && validYAMLKey(k) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if items, ok := fm.ExtraLists[k]; ok {
+			quoted := make([]string, len(items))
+			for i, it := range items {
+				quoted[i] = yamlScalar(it)
+			}
+			b.WriteString(k + ": [" + strings.Join(quoted, ", ") + "]\n")
+			continue
+		}
+		b.WriteString(k + ": " + yamlScalar(fm.Extra[k]) + "\n")
+	}
 	b.WriteString("---\n")
 	return b.String()
+}
+
+var (
+	reYAMLKey   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+	reYAMLPlain = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_./-]*$`)
+)
+
+func validYAMLKey(k string) bool { return reYAMLKey.MatchString(k) }
+
+// yamlScalar escribe un valor que el parser OKF vuelve a leer igual.
+func yamlScalar(v string) string {
+	if reYAMLPlain.MatchString(v) && !strings.EqualFold(v, "true") && !strings.EqualFold(v, "false") && !strings.EqualFold(v, "null") {
+		return v
+	}
+	return fmt.Sprintf("%q", v)
+}
+
+func containsString(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
 
 func writeYAMLList(b *strings.Builder, key string, items []string) {
@@ -1342,8 +1427,14 @@ func allocateProposalPath(proposalsDir, normTarget string) (string, string, erro
 			id = fmt.Sprintf("%s-%d", id, n+1)
 		}
 		cand := filepath.Join(proposalsDir, id+".md")
-		if _, err := os.Stat(cand); errors.Is(err, os.ErrNotExist) {
+		// Reserva exclusiva: dos propuestas simultáneas no comparten nombre.
+		f, err := os.OpenFile(cand, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			f.Close()
 			return id, cand, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", "", err
 		}
 	}
 	return "", "", errors.New("no se pudo asignar nombre unico de propuesta en _proposals/")

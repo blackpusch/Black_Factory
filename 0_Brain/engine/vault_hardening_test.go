@@ -153,7 +153,9 @@ func TestLockConcurrency_OSLevel(t *testing.T) {
 // 5. Bordes del Journal y Resiliencia (J2)
 func TestJournalEdgeCases_RecoveryAndFailClosed(t *testing.T) {
 	vault := t.TempDir()
-	_ = InitVault(vault, "C:\\Black Factory\\0_Brain\\schemas")
+	if err := InitVault(vault, filepath.Join("..", "schemas")); err != nil {
+		t.Fatal(err)
+	}
 
 	// 5.1 Journal truncado -> ErrJournalCorrupt
 	journalPath := filepath.Join(vault, ".brain-journal.json")
@@ -189,7 +191,9 @@ func TestJournalEdgeCases_RecoveryAndFailClosed(t *testing.T) {
 // 6. Vector Criptográfico N1 Corregido con Reloj Inyectado (M1)
 func TestCorrectedVectorN1_WithInjectedClock(t *testing.T) {
 	vault := t.TempDir()
-	_ = InitVault(vault, "C:\\Black Factory\\0_Brain\\schemas")
+	if err := InitVault(vault, filepath.Join("..", "schemas")); err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. Configurar clave publica en vault/.autor/autor.pub
 	autorDir := filepath.Join(vault, ".autor")
@@ -386,7 +390,9 @@ func TestJ3_DifferentialParserCases(t *testing.T) {
 // 8. Generación y Firma con brain sign
 func TestSignProposalAndVerifyRoundTrip(t *testing.T) {
 	vault := t.TempDir()
-	_ = InitVault(vault, "C:\\Black Factory\\0_Brain\\schemas")
+	if err := InitVault(vault, filepath.Join("..", "schemas")); err != nil {
+		t.Fatal(err)
+	}
 
 	// Generar keypair determinista
 	seed := sha256.Sum256([]byte("brain-test-seed-2026-11-20"))

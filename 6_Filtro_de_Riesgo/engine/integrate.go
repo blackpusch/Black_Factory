@@ -1,0 +1,308 @@
+package riskgate
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	builder "blackfactory/builder"
+)
+
+// Integration es el resultado de gate integrate (gate/integration.json).
+type Integration struct {
+	Target         string                `json:"target"`
+	TargetCommit   string                `json:"target_commit"`
+	ReviewedHead   string                `json:"reviewed_head"`
+	MergeBase      string                `json:"merge_base"`
+	MergeCommit    string                `json:"merge_commit,omitempty"`
+	AlreadyMerged  bool                  `json:"already_merged"`
+	TargetAdvanced bool                  `json:"target_advanced"` // la rama destino avanzó desde que partió la rama
+	TargetFiles    []string              `json:"target_files,omitempty"`
+	Overlap        []string              `json:"overlap,omitempty"` // archivos revisados que la sincronización modifica
+	Conflict       string                `json:"conflict,omitempty"`
+	Checks         []builder.CheckResult `json:"checks,omitempty"`
+	ChecksPassed   bool                  `json:"checks_passed"`
+	Ready          bool                  `json:"ready"` // sin conflicto, sin re-revisión y comprobaciones en 0
+	Applied        bool                  `json:"applied"`
+	Actions        []string              `json:"actions,omitempty"` // qué hay que repetir o resolver
+	At             string                `json:"at"`
+}
+
+// IntegrateOptions configura gate integrate.
+type IntegrateOptions struct {
+	Target string   // rama destino (p. ej. main)
+	Tests  []string // pruebas del proyecto, ejecutadas sobre el resultado de la fusión
+	Apply  bool     // si todo pasa, avanzar la rama destino al commit de integración
+	Now    time.Time
+}
+
+// ErrNotCleared indica que el filtro no permite integrar todavía.
+var ErrNotCleared = errors.New("el filtro no permite integrar: gate status no está despejado (HITL pendiente de aprobación humana)")
+
+func gitC(dir string, args ...string) (string, error) {
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func gitFiles(dir string, args ...string) ([]string, error) {
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, f := range strings.Split(string(out), "\x00") {
+		if f != "" {
+			files = append(files, f)
+		}
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+// Integrate sincroniza el commit revisado con la rama destino en un worktree
+// temporal, ejecuta las comprobaciones de la tarea y las pruebas del proyecto
+// sobre el resultado de la fusión y, con Apply, avanza la rama destino solo si
+// todo pasa. El worktree revisado no se modifica.
+func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
+	if strings.TrimSpace(o.Target) == "" {
+		return Integration{}, errors.New("falta la rama destino (--target)")
+	}
+	st, err := GetStatus(taskDir)
+	if err != nil {
+		return Integration{}, err
+	}
+	if !st.Cleared {
+		return Integration{}, ErrNotCleared
+	}
+	var man builder.Manifest
+	if err := readJSON(filepath.Join(taskDir, "build.json"), &man); err != nil {
+		return Integration{}, fmt.Errorf("build.json ilegible: %w", err)
+	}
+	if s, err := gitC(man.Worktree, "status", "--porcelain"); err != nil || s != "" {
+		return Integration{}, errors.New("el worktree de la tarea tiene cambios sin commitear: lo revisado debe estar commiteado para integrarse")
+	}
+	in := Integration{Target: o.Target, ReviewedHead: st.Result.Head, At: o.Now.Format(time.RFC3339)}
+	// Todo error a partir de aquí deja un informe que lo dice (nunca uno anterior).
+	fail := func(err error) (Integration, error) {
+		in.Ready = false
+		in.Actions = append(in.Actions, "error: "+err.Error())
+		save(taskDir, in)
+		return in, err
+	}
+	gitC(man.Repo, "worktree", "prune") // restos de integraciones interrumpidas
+	if in.TargetCommit, err = gitC(man.Repo, "rev-parse", "--verify", "refs/heads/"+o.Target+"^{commit}"); err != nil {
+		return fail(fmt.Errorf("la rama destino %q no existe en %s", o.Target, man.Repo))
+	}
+	if in.MergeBase, err = gitC(man.Repo, "merge-base", in.ReviewedHead, in.TargetCommit); err != nil {
+		return fail(fmt.Errorf("sin historia común entre la rama revisada y %s: %s", o.Target, in.MergeBase))
+	}
+	if in.MergeBase == in.ReviewedHead {
+		in.AlreadyMerged, in.Ready = true, true
+		in.Actions = []string{"la rama revisada ya está integrada en " + o.Target + ": no hay nada que hacer"}
+		return in, save(taskDir, in)
+	}
+	in.TargetAdvanced = in.MergeBase != in.TargetCommit
+	branchFiles, err := gitFiles(man.Repo, "diff", "--name-only", "-z", "--no-renames", in.MergeBase, in.ReviewedHead)
+	if err != nil {
+		return fail(err)
+	}
+	if in.TargetAdvanced {
+		if in.TargetFiles, err = gitFiles(man.Repo, "diff", "--name-only", "-z", "--no-renames", in.MergeBase, in.TargetCommit); err != nil {
+			return fail(err)
+		}
+		mine := map[string]bool{}
+		for _, f := range branchFiles {
+			mine[f] = true
+		}
+		for _, f := range in.TargetFiles {
+			if mine[f] {
+				in.Overlap = append(in.Overlap, f)
+			}
+		}
+	}
+
+	// Fusión de prueba en un worktree temporal, desde la rama destino.
+	tmp, err := os.MkdirTemp("", "bf-integrate-")
+	if err != nil {
+		return fail(err)
+	}
+	os.Remove(tmp) // git worktree add crea el directorio
+	if out, err := gitC(man.Repo, "worktree", "add", "-q", "--detach", tmp, in.TargetCommit); err != nil {
+		return fail(fmt.Errorf("no se pudo crear el worktree de integración: %s", out))
+	}
+	cleanup := func() {
+		gitC(man.Repo, "worktree", "remove", "--force", tmp)
+		os.RemoveAll(tmp)
+	}
+	defer cleanup()
+	// Una interrupción (Ctrl+C) durante pruebas largas no deja el worktree temporal.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
+	defer func() { signal.Stop(sig); close(done) }()
+	go func() {
+		select {
+		case <-sig:
+			cleanup()
+			os.Exit(130)
+		case <-done:
+		}
+	}()
+	msg := fmt.Sprintf("Integra %s en %s (Black Factory)", man.Branch, o.Target)
+	if out, err := gitC(tmp, "merge", "--no-ff", "--no-edit", "-m", msg, in.ReviewedHead); err != nil {
+		gitC(tmp, "merge", "--abort")
+		in.Conflict = out
+		in.Actions = append(in.Actions, fmt.Sprintf("conflicto al fusionar con %s: una persona debe resolverlo en la rama de la tarea (merge de %s en el worktree), y repetir build reverify, review packet, el panel, cycle decide y gate check", o.Target, o.Target))
+		return in, save(taskDir, in)
+	}
+	if in.MergeCommit, err = gitC(tmp, "rev-parse", "HEAD"); err != nil {
+		return fail(err)
+	}
+	slug := filepath.Base(filepath.Clean(taskDir))
+	if out, err := gitC(man.Repo, "update-ref", "refs/blackfactory/integration/"+slug, in.MergeCommit); err != nil {
+		return fail(fmt.Errorf("no se pudo guardar el commit de integración: %s", out))
+	}
+
+	chunkChecks, err := builder.VerifyCommands(taskDir)
+	if err != nil {
+		return fail(err)
+	}
+	// Las pruebas del proyecto van primero: el worktree de la fusión es nuevo y
+	// suelen ser ellas las que preparan el entorno (npm ci, go mod download…)
+	// que necesitan las comprobaciones de los chunks. Todas deben pasar igual.
+	var checks []builder.CheckResult
+	projectTests := 0
+	for _, t := range o.Tests {
+		if t = strings.TrimSpace(t); t != "" {
+			checks = append(checks, builder.CheckResult{Chunk: "proyecto", Command: t})
+			projectTests++
+		}
+	}
+	checks = append(checks, chunkChecks...)
+	if in.Checks, _, err = builder.RunChecks(tmp, checks); err != nil {
+		return fail(err)
+	}
+	in.ChecksPassed = true
+	for _, c := range in.Checks {
+		if c.ExitCode != 0 {
+			in.ChecksPassed = false
+			in.Actions = append(in.Actions, fmt.Sprintf("la comprobación `%s` (%s) falla sobre el resultado de la fusión con %s", c.Command, c.Chunk, o.Target))
+		}
+	}
+	if len(in.Overlap) > 0 {
+		in.Actions = append(in.Actions, fmt.Sprintf("la sincronización con %s modifica contenido revisado (%s): fusiona %s en la rama de la tarea, ejecuta build reverify y repite review packet, el panel (al menos sobre esos archivos), cycle decide y gate check", o.Target, strings.Join(in.Overlap, ", "), o.Target))
+	}
+	if projectTests == 0 {
+		in.Actions = append(in.Actions, "falta al menos una prueba del proyecto (--test): las comprobaciones de esta tarea no cubren lo que ya integraron otras")
+	}
+	in.Ready = in.ChecksPassed && len(in.Overlap) == 0 && projectTests > 0
+	if in.Ready && o.Apply {
+		// La autorización se vuelve a comprobar justo antes de avanzar: un
+		// --hitl, un cambio de código o de decisión durante las pruebas lo impide.
+		st2, err := GetStatus(taskDir)
+		if err != nil {
+			return fail(fmt.Errorf("el filtro ya no es válido: %w", err))
+		}
+		if !st2.Cleared || !SameResult(st.Result, st2.Result) {
+			return fail(errors.New("el filtro cambió durante la integración (motivos, ruta o código): no se avanza; vuelve a ejecutar gate integrate"))
+		}
+		if err := advance(man.Repo, o.Target, in.TargetCommit, in.MergeCommit); err != nil {
+			return fail(err)
+		}
+		in.Applied = true
+	}
+	return in, save(taskDir, in)
+}
+
+// advance mueve la rama destino de old a next solo si sigue en old. Si la
+// rama está activa en algún worktree, exige que esté limpio y avanza con
+// merge --ff-only para que sus archivos no queden desincronizados.
+func advance(repo, target, old, next string) error {
+	list, err := gitC(repo, "worktree", "list", "--porcelain")
+	if err != nil {
+		return err
+	}
+	wt := ""
+	cur := ""
+	for _, l := range strings.Split(list, "\n") {
+		switch {
+		case strings.HasPrefix(l, "worktree "):
+			cur = strings.TrimPrefix(l, "worktree ")
+		case l == "branch refs/heads/"+target:
+			wt = cur
+		}
+	}
+	if wt == "" {
+		if out, err := gitC(repo, "update-ref", "refs/heads/"+target, next, old); err != nil {
+			return fmt.Errorf("%s cambió durante la integración (o no se pudo actualizar): %s; repite gate integrate", target, out)
+		}
+		return nil
+	}
+	if s, err := gitC(wt, "status", "--porcelain"); err != nil || s != "" {
+		return fmt.Errorf("%s está activa en %s con cambios sin commitear: no se avanza", target, wt)
+	}
+	if h, _ := gitC(wt, "rev-parse", "HEAD"); h != old {
+		return fmt.Errorf("%s cambió durante la integración: repite gate integrate", target)
+	}
+	if out, err := gitC(wt, "merge", "--ff-only", "-q", next); err != nil {
+		return fmt.Errorf("no se pudo avanzar %s: %s", target, out)
+	}
+	return nil
+}
+
+func save(taskDir string, in Integration) error {
+	dir := filepath.Join(taskDir, "gate")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "integration.md"), []byte(renderIntegration(in)), 0o644); err != nil {
+		return err
+	}
+	js, _ := json.MarshalIndent(in, "", "  ")
+	return os.WriteFile(filepath.Join(dir, "integration.json"), append(js, '\n'), 0o644)
+}
+
+func renderIntegration(in Integration) string {
+	var b strings.Builder
+	state := "lista para integrarse"
+	switch {
+	case in.Applied:
+		state = "integrada"
+	case in.AlreadyMerged:
+		state = "ya integrada"
+	case !in.Ready:
+		state = "requiere acción"
+	}
+	fmt.Fprintf(&b, "# Integración en %s: %s\n\n", in.Target, state)
+	fmt.Fprintf(&b, "- Commit revisado: `%s`\n- %s: `%s` (base común `%s`)\n", in.ReviewedHead, in.Target, in.TargetCommit, in.MergeBase)
+	if in.MergeCommit != "" {
+		fmt.Fprintf(&b, "- Commit de integración: `%s`\n", in.MergeCommit)
+	}
+	if in.TargetAdvanced {
+		fmt.Fprintf(&b, "- %s avanzó desde que partió la rama: %d archivo(s) cambiados allí\n", in.Target, len(in.TargetFiles))
+	}
+	if len(in.Overlap) > 0 {
+		fmt.Fprintf(&b, "- Contenido revisado modificado por la sincronización: %s\n", strings.Join(in.Overlap, ", "))
+	}
+	if len(in.Checks) > 0 {
+		b.WriteString("\n## Comprobaciones sobre el resultado de la fusión\n\n")
+		for _, c := range in.Checks {
+			fmt.Fprintf(&b, "- %s: `%s` → %d\n", c.Chunk, c.Command, c.ExitCode)
+		}
+	}
+	if len(in.Actions) > 0 {
+		b.WriteString("\n## Qué hay que hacer\n\n")
+		for _, a := range in.Actions {
+			fmt.Fprintf(&b, "- %s\n", a)
+		}
+	}
+	return b.String()
+}

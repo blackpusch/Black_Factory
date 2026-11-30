@@ -1,6 +1,6 @@
 # Skills Modulares de `0_Brain` (Carga Progresiva RSC)
 
-Catálogo oficial de *skills* de memoria persistente para los equipos de **Black Factory**, inspirado en el patrón modular `SKILL.md` de `ericrisco/rsc-harness` y acoplado al motor determinista `0_Brain/brain.exe`.
+Catálogo oficial de *skills* de memoria persistente para los equipos de **Black Factory**, inspirado en el patrón modular `SKILL.md` de `ericrisco/rsc-harness` y acoplado al motor determinista `0_Brain/brain` (`0_Brain/brain.exe` en Windows).
 
 ## Índice de Skills
 
@@ -46,4 +46,4 @@ Catálogo oficial de *skills* de memoria persistente para los equipos de **Black
   - **G4:** cero secretos, credenciales, tokens HTTP, API keys, claves privadas PEM/SSH, correos sensibles o rutas absolutas de perfiles personales de usuario.
   - **G5:** citar `archivo:línea` reales y separar `HECHOS` observados de `HIPÓTESIS`.
   - **G6:** detenerse y reportar al `[AUTOR]` ante cualquier ambigüedad, enlace roto o violación de alcance.
-- **Privacidad `Opción i`:** las skills y los esquemas se versionan en Git (`0_Brain/skills/`, `0_Brain/schemas/`), mientras que la bóveda real `0_Brain/vault/`, el binario `0_Brain/brain.exe` y el índice `.index/brain.db` (`*.db`) permanecen excluidos mediante `.gitignore`.
+- **Privacidad `Opción i`:** las skills y los esquemas se versionan en Git (`0_Brain/skills/`, `0_Brain/schemas/`), mientras que la bóveda real `0_Brain/vault/`, el binario `0_Brain/brain` (`0_Brain/brain.exe` en Windows) y el índice `.index/brain.db` (`*.db`) permanecen excluidos mediante `.gitignore`.

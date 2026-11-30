@@ -274,7 +274,7 @@ func CheckNoReparseUpToNearestExisting(rootPath, targetPath string) error {
 		}
 		fi, lstatErr := os.Lstat(cur)
 		if lstatErr == nil {
-			if IsReparseOrSymlink(fi) {
+			if IsReparseOrSymlink(fi) && !trustedSystemLink(fi) {
 				return fmt.Errorf("%w: %s", ErrReparsePoint, cur)
 			}
 			return CheckNoReparseChain(rootPath, cur)

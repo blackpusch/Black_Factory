@@ -26,8 +26,8 @@ Ningún agente debe proponer especificaciones, editar código fuente o emitir di
 2. **Consultar [index.md](index.md)** para localizar proyectos registrados, ADRs relevantes, páginas de wiki y propuestas abiertas.
 3. **Leer [constitution.md](constitution.md)** para cargar las invariantes de ingeniería, carriles metodológicos (`ASDD`/`SDD`, `FTD`, `TDD`) y reglas de gobernanza.
 4. **Revisar [wiki/risk_zones.md](wiki/risk_zones.md)** para identificar zonas críticas que exigen verificación reforzada o compuerta humana `[AUTOR]`.
-5. **Ejecutar consultas focalizadas con `brain.exe`** (`brain.exe query` y `brain.exe context`) usando la skill `brain-query` antes de abrir archivos masivos del repositorio.
-6. **Proponer cambios solo por vía gobernada** mediante `brain.exe propose` y `brain.exe apply` (skill `brain-update`), dejando registro *append-only* en [log.md](log.md).
+5. **Ejecutar consultas focalizadas con `brain`** (`brain.exe` en Windows): `brain query` y `brain context`, usando la skill `brain-query` antes de abrir archivos masivos del repositorio.
+6. **Proponer cambios solo por vía gobernada** mediante `brain propose` y `brain apply` (skill `brain-update`), dejando registro *append-only* en [log.md](log.md).
 
 ## Flujo de Arquitectura Híbrida (Opción 3C + Opción i)
 
@@ -40,11 +40,11 @@ Ningún agente debe proponer especificaciones, editar código fuente o emitir di
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                 MOTOR DETERMINISTA GO (0_Brain/brain.exe)               │
+│             MOTOR DETERMINISTA GO (0_Brain/brain[.exe])                 │
 │                                                                         │
-│  • brain.exe query / context  ──► Índice local SQLite FTS5 (.index/)    │
-│  • brain.exe verify           ──► Esquema OKF + Enlaces + G4 + Drift    │
-│  • brain.exe propose / apply  ──► _proposals/ + [AUTOR] + log.md        │
+│  • brain query / context      ──► Índice local SQLite FTS5 (.index/)    │
+│  • brain verify               ──► Esquema OKF + Enlaces + G4 + Drift    │
+│  • brain propose / apply      ──► _proposals/ + [AUTOR] + log.md        │
 └───────────────────────────────────┬─────────────────────────────────────┘
                                     │
           ┌─────────────────────────┴─────────────────────────┐
@@ -52,7 +52,7 @@ Ningún agente debe proponer especificaciones, editar código fuente o emitir di
 ┌───────────────────────────┐                       ┌───────────────────────┐
 │  VERSIONADO EN GIT        │                       │  UNTRACKED (Opción i) │
 │  • 0_Brain/schemas/       │                       │  • 0_Brain/vault/     │
-│  • 0_Brain/skills/        │                       │  • 0_Brain/brain.exe  │
+│  • 0_Brain/skills/        │                       │  • 0_Brain/brain[.exe]│
 │  • 0_Brain/engine/        │                       │  • *.db / .index/     │
 └───────────────────────────┘                       └───────────────────────┘
 ```
@@ -63,8 +63,8 @@ Ningún agente debe proponer especificaciones, editar código fuente o emitir di
 | :--- | :--- | :--- | :--- |
 | `1_Intake` | Triaje de incidencias (`WorkItem`) y asignación de carril | `brain-query` | `AGENTS.md`, [index.md](index.md), [constitution.md](constitution.md) |
 | `2_Spec_Writer` | Redacción de especificaciones SDD/ASDD o FTD | `brain-query`, `brain-update` | [index.md](index.md), [constitution.md](constitution.md), [wiki/risk_zones.md](wiki/risk_zones.md) |
-| `3_Builder` | Construcción TDD en worktrees aislados bajo `gengis` | `brain-query`, `brain-verify` | [constitution.md](constitution.md), [wiki/risk_zones.md](wiki/risk_zones.md), resultados de `brain.exe context` |
-| `4_Revisores` | Auditoría en contexto limpio (Seguridad, Calidad, UX, UI) | `brain-query`, `brain-verify` | [constitution.md](constitution.md), [wiki/risk_zones.md](wiki/risk_zones.md), salida literal de `brain.exe verify` |
+| `3_Builder` | Construcción TDD en worktrees aislados bajo `gengis` | `brain-query`, `brain-verify` | [constitution.md](constitution.md), [wiki/risk_zones.md](wiki/risk_zones.md), resultados de `brain context` |
+| `4_Revisores` | Auditoría en contexto limpio (Seguridad, Calidad, UX, UI) | `brain-query`, `brain-verify` | [constitution.md](constitution.md), [wiki/risk_zones.md](wiki/risk_zones.md), salida literal de `brain verify` |
 | `5_Cycle_Approver` | Consolidación de hallazgos y rebote controlado | `brain-query`, `brain-verify` | [constitution.md](constitution.md), [log.md](log.md) |
 | `6_Filtro_de_Riesgo` | Compuerta híbrida HITL y clasificación de impacto | `brain-query`, `brain-verify` | [wiki/risk_zones.md](wiki/risk_zones.md), [constitution.md](constitution.md) |
 
@@ -76,4 +76,4 @@ Ningún agente debe proponer especificaciones, editar código fuente o emitir di
 - **G4 (Cero secretos o datos sensibles):** queda prohibido almacenar en la bóveda o en plantillas claves privadas PEM/SSH, tokens de autorización HTTP, API keys, contraseñas en cadenas de conexión, correos personales/corporativos o rutas absolutas de perfiles personales de usuario del sistema operativo.
 - **G5 (Rigor de evidencia):** citar `archivo:línea` reales y separar explícitamente `HECHOS` observados de `HIPÓTESIS`.
 - **G6 (Detención ante ambigüedad):** ante contradicción, enlace roto o riesgo no cubierto, detener el flujo y escalar al `[AUTOR]`.
-- **Privacidad Opción i:** `0_Brain/vault/`, `.index/brain.db`, `*.db` y `0_Brain/brain.exe` permanecen excluidos del control de versiones en `.gitignore`.
+- **Privacidad Opción i:** `0_Brain/vault/`, `.index/brain.db`, `*.db` y `0_Brain/brain` (`0_Brain/brain.exe` en Windows) permanecen excluidos del control de versiones en `.gitignore`.

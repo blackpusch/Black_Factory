@@ -1,0 +1,4 @@
+# Finales de línea LF en todas las plataformas: varias pruebas comparan
+# archivos del repo (plantillas, esquemas) byte a byte con su copia embebida,
+# y el checkout de Windows con core.autocrlf los convertiría a CRLF.
+* text=auto eol=lf

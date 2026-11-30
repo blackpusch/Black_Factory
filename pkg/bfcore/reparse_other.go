@@ -76,8 +76,15 @@ func checkSinglePathNoReparse(p string) error {
 		}
 		return err
 	}
-	if IsReparseOrSymlink(fi) {
+	if IsReparseOrSymlink(fi) && !trustedSystemLink(fi) {
 		return fmt.Errorf("%w: %s", ErrReparsePoint, p)
 	}
 	return nil
+}
+
+// trustedSystemLink acepta solo enlaces simbólicos propiedad de root: los del
+// sistema operativo (en macOS /var → /private/var, /tmp, /etc). Un atacante sin
+// privilegios no puede plantarlos, así que se siguen rechazando los demás.
+func trustedSystemLink(fi os.FileInfo) bool {
+	return fi.Mode()&os.ModeSymlink != 0 && ownedByRoot(fi)
 }

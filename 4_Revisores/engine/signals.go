@@ -1,0 +1,129 @@
+package reviewers
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// Signal es una operación sensible encontrada en una línea añadida por el
+// diff. Vale aunque la ruta del archivo no diga nada (p. ej. una cookie de
+// sesión en src/app.js): el criterio de riesgo es lo que hace el código.
+type Signal struct {
+	Kind string `json:"kind"`
+	File string `json:"file"`
+	Line int    `json:"line"` // línea en la versión nueva del archivo
+	Text string `json:"text"`
+}
+
+// Límites de las señales guardadas: por tipo y archivo (para que un archivo
+// ruidoso no oculte otros tipos u otros archivos) y en total.
+const (
+	MaxSignalsPerKindFile = 3
+	MaxSignals            = 200
+)
+
+var signalRules = []struct {
+	kind string
+	re   *regexp.Regexp
+}{
+	{"sesión o cookie", regexp.MustCompile(`(?i)(set-cookie|\.cookies?\s*\(|set_?cookie\s*\(|cookies\.set\s*\(|document\.cookie|cookie-parser|http\.cookie\b|req\.session|request\.session|\bsession\s*\[|\bsession\s*\(\s*\{|express-session|session_start\s*\(|session_cookie|httponly|samesite)`)},
+	{"secretos", regexp.MustCompile(`(?i)(process\.env\.[a-z0-9_]*(secret|token|key|passw|pwd|credential)|os\.(getenv|environ)\s*[\[(.]\s*(get\s*\(\s*)?["'][a-z0-9_]*(secret|token|key|passw|pwd|credential)|env::var\s*\(\s*"[a-z0-9_]*(secret|token|key|passw)|secretsmanager|keyvault|secretmanager|vault\.(read|kv)|\b(api|secret|private|access|signing)[_-]?key\b|\bclient[_-]?secret\b|\b(sk|rk)_(live|test)_|\bwhsec_)`)},
+	{"hash de contraseñas", regexp.MustCompile(`(?i)(bcrypt|argon2|\bscrypt\b|pbkdf2|hashpw|password_hash\s*\(|password_verify\s*\(|check_password|make_password)`)},
+	{"autenticación o tokens", regexp.MustCompile(`(?i)(jwt\.(sign|verify|decode|parse)|jsonwebtoken|authorization["']?\s*[:,=].*bearer|passport\.authenticate|\boauth2?\b|login_required|requires_auth|verify_password)`)},
+	{"pagos", regexp.MustCompile(`(?i)(\bstripe\b|\bpaypal\b|braintree|\badyen\b|payment_?intent|\.charges?\.create)`)},
+	{"cambio de esquema", regexp.MustCompile(`(?i)(\b(create|alter|drop|truncate)\s+(table|index|column|schema|database)\b|\b(create|drop|alter|rename)_?table\b|\b(add|remove|change|rename|drop)_?column\b|\bmigrations?\.(create|alter|add|run)|\bschema\.(create|alter|drop)|mongoose\.schema\s*\(|new\s+schema\s*\(\s*\{|@entity\b|@column\b|@table\b|^\s*model\s+\w+\s*\{|models\.model\b|db\.column\s*\(|sa\.column\s*\()`)},
+	{"criptografía", regexp.MustCompile(`(?i)(createcipheriv|createdecipheriv|crypto\.create(hash|hmac)|crypto/(aes|rsa|cipher|hmac)|hashlib\.(md5|sha1)|\bdes\b.*cipher|\bmath/rand\b|secrets\.token|getrandomvalues)`)},
+	{"ejecución de comandos o código", regexp.MustCompile(`(?i)(\beval\s*\(|exec\.command\s*\(|child_process|\bsubprocess\.|os\.system\s*\(|runtime\.getruntime\(\)\.exec|shell\s*=\s*true|\bpickle\.loads?\s*\(|yaml\.load\s*\()`)},
+	{"control de acceso", regexp.MustCompile(`(?i)(\bis_?admin\b|\bis_?superuser\b|permission_classes|@preauthorize|\bauthorize\s*\(|has_?permission|chmod\s+0?777)`)},
+	{"CORS o protección CSRF", regexp.MustCompile(`(?i)(access-control-allow-(origin|credentials)|\bcors\s*\(|csrf_exempt|csrf\s*[:=]\s*false|x-frame-options|content-security-policy)`)},
+}
+
+var reHunk = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+
+// ScanSignals recorre las líneas añadidas de un diff unificado (incluidos los
+// archivos nuevos) y devuelve las operaciones sensibles con su archivo y
+// línea. Los archivos de documentación no cuentan. truncated indica que se
+// alcanzó un límite y hay señales sin listar.
+func ScanSignals(diff string) (out []Signal, truncated bool) {
+	file, line, skip, header := "", 0, true, false
+	perKey := map[string]int{}
+	for _, l := range strings.Split(diff, "\n") {
+		switch {
+		case strings.HasPrefix(l, "diff --git ") || strings.HasPrefix(l, "diff --cc ") || strings.HasPrefix(l, "diff --combined "):
+			file, skip, header = "", true, true
+		case header && strings.HasPrefix(l, "+++ "):
+			p := strings.TrimSuffix(strings.TrimPrefix(l, "+++ "), "\t")
+			if p == "/dev/null" {
+				file, skip = "", true
+				continue
+			}
+			if uq, err := strconv.Unquote(p); err == nil {
+				p = uq
+			}
+			p = strings.TrimPrefix(p, "b/")
+			file, skip = p, reDocFile.MatchString(p)
+		case header && !strings.HasPrefix(l, "@@"):
+			// resto de la cabecera (index, ---, modos, Binary files…)
+		case strings.HasPrefix(l, "@@"):
+			header = false
+			if m := reHunk.FindStringSubmatch(l); m != nil {
+				line, _ = strconv.Atoi(m[1])
+			}
+		case strings.HasPrefix(l, "+"):
+			if !skip && file != "" {
+				for _, r := range signalRules {
+					if !r.re.MatchString(l[1:]) {
+						continue
+					}
+					k := r.kind + "\x00" + file
+					if perKey[k] >= MaxSignalsPerKindFile || len(out) >= MaxSignals {
+						truncated = true
+						continue
+					}
+					perKey[k]++
+					out = append(out, Signal{Kind: r.kind, File: file, Line: line, Text: redact(clip(strings.TrimSpace(l[1:]), 160))})
+				}
+			}
+			line++
+		case strings.HasPrefix(l, " "):
+			line++
+		}
+	}
+	return out, truncated
+}
+
+var (
+	reQuoted  = regexp.MustCompile("([\"'`])[^\"'`]{3,}([\"'`])")
+	reKeyLike = regexp.MustCompile(`(?i)\b((sk|rk|pk)_(live|test)_|whsec_|ghp_|gho_|xox[bpas]-|akia)[a-z0-9_-]+`)
+)
+
+// redact oculta literales y claves con formato conocido del texto de una
+// señal: basta con el tipo y la línea para revisarla en el diff.
+func redact(s string) string {
+	s = reKeyLike.ReplaceAllString(s, "‹redactado›")
+	return reQuoted.ReplaceAllString(s, "${1}…${2}")
+}
+
+func clip(s string, n int) string {
+	if len([]rune(s)) <= n {
+		return s
+	}
+	return string([]rune(s)[:n]) + "…"
+}
+
+// signalReasons resume las señales por tipo y archivo, citando la primera línea.
+func signalReasons(sig []Signal) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range sig {
+		k := s.Kind + "\x00" + s.File
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, fmt.Sprintf("operación sensible en el código añadido (%s): %s:%d", s.Kind, s.File, s.Line))
+	}
+	return out
+}

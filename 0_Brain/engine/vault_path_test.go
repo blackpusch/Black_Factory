@@ -3,7 +3,6 @@ package brain
 import (
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -226,12 +225,11 @@ func TestIsReparseOrSymlink_ModesAndAttributes(t *testing.T) {
 	}
 
 	// 5. Atributo nativo Win32 FILE_ATTRIBUTE_REPARSE_POINT (0x400)
-	winReparseData := &syscall.Win32FileAttributeData{
-		FileAttributes: 0x00000400, // FILE_ATTRIBUTE_REPARSE_POINT
-	}
-	winReparseFile := mockFileInfo{name: "reparse.md", mode: 0o644, isDir: false, sysData: winReparseData}
-	if !isReparseOrSymlink(winReparseFile) {
-		t.Errorf("reparse point con atributo Win32 0x400 no fue detectado")
+	if winReparseData := winReparseSys(); winReparseData != nil { // FILE_ATTRIBUTE_REPARSE_POINT
+		winReparseFile := mockFileInfo{name: "reparse.md", mode: 0o644, isDir: false, sysData: winReparseData}
+		if !isReparseOrSymlink(winReparseFile) {
+			t.Errorf("reparse point con atributo Win32 0x400 no fue detectado")
+		}
 	}
 }
 

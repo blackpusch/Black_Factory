@@ -1,5 +1,6 @@
-# Binarios compilados (reproducibles vía `go build -o ../gengis.exe ./cmd/gengis`)
+# Binarios compilados (reproducibles vía `go build -o ../gengis ./cmd/gengis`; `gengis.exe` en Windows)
 GengiSWAP/gengis.exe
+GengiSWAP/gengis
 *.exe
 
 # Bitácora operativa local
@@ -22,13 +23,30 @@ Thumbs.db
 # 0_Brain, 1_Intake y 2_Spec_Writer: bóveda privada, runtime operativo e índices/binarios locales (Opción i: untracked por defecto)
 0_Brain/vault/
 0_Brain/brain.exe
-1_Intake/runtime/
-1_Intake/intake.exe
-2_Spec_Writer/runtime/
-2_Spec_Writer/specwriter.exe
+0_Brain/brain
 *.db
 *.db-wal
 *.db-shm
+
+# Artefactos locales del plugin EGM (Elephant-Goldfish Model)
+egm_lite_*.md
+goldfish_review_report.md
+
+# 1_Intake: WorkItems con peticiones reales (privados) y binario local
+1_Intake/work_items/
+1_Intake/intake
+
+# 2_Spec_Writer: binario local (los documentos viven en la bóveda privada de 0_Brain)
+2_Spec_Writer/spec
+
+# 3_Builder: binario local (las tareas viven en GengiSWAP/gengis_task/, ya ignorado)
+3_Builder/build
+
+# 4_Revisores: binario local (los informes viven en <tarea>/review/)
+4_Revisores/review
+5_Cycle_Approver/cycle
+6_Filtro_de_Riesgo/gate
+Orchestrator/bf
 
 # Borradores y reportes temporales de EGM (antes de aprobar en Docs/designs/)
 .dev/docs/

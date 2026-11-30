@@ -16,14 +16,14 @@ Cargar cuando un equipo necesite inicializar la bóveda local, registrar una nue
 - Nunca sobrescribir de forma directa documentos existentes de la bóveda sin pasar por el flujo de propuesta (`propose`) y validación (`apply`).
 - Las modificaciones sobre `constitution.md` o `wiki/risk_zones.md` quedan bloqueadas por el motor a menos que exista aprobación explícita del `[AUTOR]` (`--approve-autor`).
 
-## Comandos Operativos (`brain.exe`)
+## Comandos Operativos (`brain`; `brain.exe` en Windows)
 
 ### 1. Inicializar Bóveda Base (Idempotente)
 
 Instancia la estructura inicial (`AGENTS.md`, `index.md`, `constitution.md`, `log.md`, `wiki/risk_zones.md`, `adr/`, `wiki/`, `projects/`, `_proposals/`, `.index/`) sin sobrescribir archivos existentes:
 
 ```text
-0_Brain\brain.exe init-vault --vault <RUTA_VAULT> --schemas <RUTA_SCHEMAS>
+0_Brain/brain init-vault --vault <RUTA_VAULT> --schemas <RUTA_SCHEMAS>
 ```
 
 ### 2. Proponer Actualización (`BrainPatch` en `_proposals/`)
@@ -31,7 +31,7 @@ Instancia la estructura inicial (`AGENTS.md`, `index.md`, `constitution.md`, `lo
 Genera un archivo de propuesta estructurado en `_proposals/` sin mutar todavía los documentos activos:
 
 ```text
-0_Brain\brain.exe propose --vault <RUTA_VAULT> --target <RUTA_RELATIVA> --title "<título>" --project <PROYECTO> [--body-file <RUTA_CONTENIDO>]
+0_Brain/brain propose --vault <RUTA_VAULT> --target <RUTA_RELATIVA> --title "<título>" --project <PROYECTO> [--body-file <RUTA_CONTENIDO>]
 ```
 
 - Para propuestas que cubran código real, actualizar `covers_paths` (rutas relativas con `/`) y `verified_head` con el hash verificado en el repositorio objetivo.
@@ -41,10 +41,10 @@ Genera un archivo de propuesta estructurado en `_proposals/` sin mutar todavía 
 Valida el patch contra el esquema OKF y el escáner determinista **G4**; si aprueba, aplica el cambio, añade una línea *append-only* en `log.md` y reconstruye `.index/brain.db`:
 
 ```text
-0_Brain\brain.exe apply --vault <RUTA_VAULT> --proposal <RUTA_PROPUESTA> [--approve-autor]
+0_Brain/brain apply --vault <RUTA_VAULT> --proposal <RUTA_PROPUESTA> [--approve-autor]
 ```
 
-- **Compuerta `[AUTOR]`:** si `--target` apunta a `constitution.md` o `wiki/risk_zones.md`, `brain.exe apply` rechazará la operación si no se incluye `--approve-autor` tras la decisión humana correspondiente.
+- **Compuerta `[AUTOR]`:** si `--target` apunta a `constitution.md` o `wiki/risk_zones.md`, `brain apply` rechazará la operación si no se incluye `--approve-autor` tras la decisión humana correspondiente.
 
 ## Cumplimiento Obligatorio (`G1–G6`) y Privacidad (`Opción i`)
 

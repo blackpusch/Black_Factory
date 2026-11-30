@@ -290,8 +290,14 @@ func extractTargetRepo(lines []string) string {
 }
 
 func extractConcretePath(text string) string {
-	for _, m := range reBackticked.FindAllStringSubmatch(text, -1) {
-		if p := sanitizeRepoCandidate(m[1]); p != "" {
+	for i, m := range reBackticked.FindAllStringSubmatch(text, -1) {
+		// Un marcador sin completar como primer valor deja el destino sin
+		// resolver: no se toma otro texto entre acentos graves de la línea
+		// (p. ej. «Modo QA» en una nota) como si fuera el repositorio.
+		if i == 0 && strings.ContainsAny(m[1], "<>") {
+			return ""
+		}
+		if p := sanitizeRepoCandidate(m[1]); p != "" && looksLikePath(p) {
 			return p
 		}
 	}
@@ -306,6 +312,15 @@ func extractConcretePath(text string) string {
 	}
 	return ""
 }
+
+// looksLikePath exige forma de ruta: absoluta, con letra de unidad, UNC, ~ o
+// con un separador.
+func looksLikePath(p string) bool {
+	return strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~") || strings.HasPrefix(p, `\\`) ||
+		reDriveLetter.MatchString(p) || strings.ContainsAny(p, `/\`)
+}
+
+var reDriveLetter = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
 
 func sanitizeRepoCandidate(raw string) string {
 	s := strings.TrimSpace(raw)
@@ -374,6 +389,8 @@ func parseChunkFile(chunkPath, targetRepo string) (Chunk, error) {
 	var acceptance []string
 	var verifyRaw []string
 	var failureParts []string
+	var redRaw []string
+	redSkip := ""
 	var scope Scope
 
 	field := ""
@@ -413,6 +430,12 @@ func parseChunkFile(chunkPath, targetRepo string) (Chunk, error) {
 			verifyRaw = append(verifyRaw, splitVerifyCommands(val)...)
 		case "failure":
 			failureParts = append(failureParts, val)
+		case "red":
+			if strings.HasPrefix(strings.ToLower(strings.Trim(val, "`* ")), "ninguna") {
+				redSkip = strings.Trim(val, "` ")
+			} else {
+				redRaw = append(redRaw, splitVerifyCommands(val)...)
+			}
 		case "forbidden":
 			scope.Forbidden = append(scope.Forbidden, cleanPathTokensOnly(val, targetRepo)...)
 		case "can_modify":
@@ -502,6 +525,8 @@ func parseChunkFile(chunkPath, targetRepo string) (Chunk, error) {
 		Acceptance:     nonEmptyStrings(acceptance),
 		VerifyCommands: nonEmptyStrings(verifyRaw),
 		FailureProof:   strings.TrimSpace(strings.Join(failureParts, "; ")),
+		RedChecks:      nonEmptyStrings(redRaw),
+		RedSkip:        redSkip,
 		Scope:          scope,
 		Status:         StatusPending,
 	}, nil
@@ -518,6 +543,8 @@ func classifyChunkField(label string, fromHeading bool) string {
 		return "verify"
 	case nk == "prueba de que puede fallar" || nk == "prueba que puede fallar" || nk == "prueba de fallo" || nk == "condicion de fallo":
 		return "failure"
+	case nk == "comprobacion roja" || nk == "comprobaciones rojas" || nk == "red check":
+		return "red"
 	case nk == "fuera de alcance" || nk == "no tocar" || nk == "prohibido":
 		return "forbidden"
 	case nk == "puede modificar":
@@ -1198,20 +1225,36 @@ func warnIfNoGit(out io.Writer, ws Workspace, repo string) {
 	fmt.Fprintln(out, "ADVERTENCIA: destino sin Git (repositorio no configurado o no resuelto) → alcance NO verificado, sin commit ni revert.")
 }
 
-func saveBaseRef(taskDir, ref string) {
+func saveBaseRef(taskDir, ref string) error {
 	if strings.TrimSpace(ref) == "" {
-		return
+		return nil
 	}
 	ringDir := filepath.Join(taskDir, ".ring")
-	_ = os.MkdirAll(ringDir, 0o755)
-	_ = os.WriteFile(filepath.Join(ringDir, "base_ref"), []byte(ref+"\n"), 0o644)
+	if err := os.MkdirAll(ringDir, 0o755); err != nil {
+		return fmt.Errorf("guardando base_ref: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(ringDir, "base_ref"), []byte(ref+"\n"), 0o644); err != nil {
+		return fmt.Errorf("guardando base_ref: %w", err)
+	}
+	return nil
 }
 
-func loadBaseRef(ctx context.Context, taskDir string, ws Workspace) (string, error) {
-	if b, err := os.ReadFile(filepath.Join(taskDir, ".ring", "base_ref")); err == nil {
+// loadBaseRef devuelve la base del siguiente intento: la guardada en el
+// estado con la decisión (next_base), o la de .ring/base_ref en estados
+// anteriores, o el HEAD si no hay ninguna. Un error de lectura no se toma
+// como ausencia: ampliaría los commits que revertiría un reintento.
+func loadBaseRef(ctx context.Context, taskDir string, st *State, ws Workspace) (string, error) {
+	if st != nil && strings.TrimSpace(st.NextBase) != "" {
+		return strings.TrimSpace(st.NextBase), nil
+	}
+	b, err := os.ReadFile(filepath.Join(taskDir, ".ring", "base_ref"))
+	switch {
+	case err == nil:
 		if ref := strings.TrimSpace(string(b)); ref != "" {
 			return ref, nil
 		}
+	case !errors.Is(err, os.ErrNotExist):
+		return "", fmt.Errorf("leyendo .ring/base_ref: %w", err)
 	}
 	return ws.Head(ctx)
 }
@@ -1284,7 +1327,13 @@ func PlanTask(ctx context.Context, cfg CLIConfig) error {
 	planErr := eng.planStep(ctx, st)
 	if st.PlanApproved {
 		if head, headErr := ws.Head(ctx); headErr == nil {
-			saveBaseRef(cfg.TaskDir, head)
+			st.NextBase = head
+			if err := eng.save(st); err != nil {
+				return err
+			}
+			if err := saveBaseRef(cfg.TaskDir, head); err != nil {
+				return err
+			}
 		}
 	}
 	if syncErr := SyncFiles(cfg.GengisRoot, cfg.TaskDir, st, prevEvents); syncErr != nil {
@@ -1332,7 +1381,7 @@ func CheckChunk(ctx context.Context, cfg CLIConfig) error {
 	c := &st.Chunks[i]
 
 	if n := len(c.Attempts); n == 0 || c.Attempts[n-1].Verdict != nil {
-		base, headErr := loadBaseRef(ctx, cfg.TaskDir, ws)
+		base, headErr := loadBaseRef(ctx, cfg.TaskDir, st, ws)
 		if headErr != nil {
 			return fmt.Errorf("leyendo HEAD base: %w", headErr)
 		}
@@ -1434,14 +1483,15 @@ func DecideChunk(ctx context.Context, cfg CLIConfig, opts DecideOptions) error {
 	warnIfNoGit(cfg.Out, ws, repo)
 	auditErr := eng.auditStep(ctx, st, i)
 	if auditErr == nil {
-		if st.Index >= len(st.Chunks) {
-			st.Status = "DONE"
-			eng.event(st, "MOTOR", "FIN", "", "todos los chunks aprobados")
+		if markDone(eng, st) {
+			// Estado de una versión anterior (decisión guardada sin cierre).
 			if err := eng.save(st); err != nil {
 				return err
 			}
-		} else if head, headErr := ws.Head(ctx); headErr == nil {
-			saveBaseRef(cfg.TaskDir, head)
+		} else if st.Index < len(st.Chunks) && st.NextBase != "" {
+			if err := saveBaseRef(cfg.TaskDir, st.NextBase); err != nil {
+				return err
+			}
 		}
 	}
 

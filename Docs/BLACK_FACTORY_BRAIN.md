@@ -1,5 +1,7 @@
 # Black Factory — Documentación Técnica de `0_Brain`
 
+> **Nota de plataforma (2026-11-26):** las evidencias, rutas (`C:\...`) y comandos PowerShell de este documento se verificaron en Windows y se conservan como registro histórico. En macOS/Linux los binarios no llevan `.exe` (`gengis`, `brain`) y los comandos equivalentes están en [`0_Brain/README.md`](../0_Brain/README.md#compilación-pruebas-y-uso-cli-verificado) y el [`README.md`](../README.md#macos--linux) raíz.
+
 > **Versión verificada:** `2026-11-19` (`bf_00_brain_v1`, rama `feat/0-brain`)  
 > **Alcance del documento:** Arquitectura **Opción 3C**, modelo de privacidad **Opción i**, estándar documental OKF/RSC, motor determinista Go (`0_Brain/engine/` → `0_Brain/brain.exe`) con SQLite FTS5 sin CGO, validación `G4`/enlaces, detección de *drift* Git, flujo gobernado (`propose`/`apply`) y hoja de ruta **MCP** (Fase 2).
 

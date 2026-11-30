@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -181,7 +182,9 @@ type Attempt struct {
 	ChefOutput      string     `json:"chef_output"`
 	ChangedFiles    []string   `json:"changed_files"`
 	ScopeViolations []string   `json:"scope_violations"`
-	Evidence        []Evidence `json:"evidence"` // capturada por el motor, no por un modelo
+	Evidence        []Evidence `json:"evidence"`               // capturada por el motor, no por un modelo
+	RedEvidence     []Evidence `json:"red_evidence,omitempty"` // comprobación roja: sin la entrega (solo sus tests) debe fallar
+	RedNote         string     `json:"red_note,omitempty"`     // por qué no se ejecutó la comprobación roja
 	PrepPassed      bool       `json:"prep_passed"`
 	PrepNotes       string     `json:"prep_notes"`
 	QADone          bool       `json:"qa_done"`
@@ -195,8 +198,10 @@ type Chunk struct {
 	Spec           string    `json:"spec"`
 	Acceptance     []string  `json:"acceptance"`
 	VerifyCommands []string  `json:"verify_commands"`
-	FailureProof   string    `json:"failure_proof"` // qué cambio haría fallar la verificación
-	Scope          Scope     `json:"scope"`         // solo puede restringir el alcance de la tarea
+	FailureProof   string    `json:"failure_proof"`        // qué cambio haría fallar la verificación
+	RedChecks      []string  `json:"red_checks,omitempty"` // deben FALLAR sobre la base del intento con solo los tests de la entrega
+	RedSkip        string    `json:"red_skip,omitempty"`   // «ninguna — motivo»: comprobación roja no aplicable
+	Scope          Scope     `json:"scope"`                // solo puede restringir el alcance de la tarea
 	Status         Status    `json:"status"`
 	Attempts       []Attempt `json:"attempts"`
 	Feedback       []string  `json:"feedback"`
@@ -220,7 +225,8 @@ type State struct {
 	Index        int     `json:"index"`
 	Status       string  `json:"status"` // PLAN_PENDING | RUNNING | DONE | ABORTED
 	Chunks       []Chunk `json:"chunks"`
-	Replaced     []Chunk `json:"replaced,omitempty"` // chunks sustituidos por un REPLAN
+	Replaced     []Chunk `json:"replaced,omitempty"`  // chunks sustituidos por un REPLAN
+	NextBase     string  `json:"next_base,omitempty"` // HEAD base del siguiente chunk, guardado con la decisión que lo fija
 	Events       []Event `json:"events"`
 }
 
@@ -363,7 +369,11 @@ func (f FileStore) Save(st *State) error {
 		os.Remove(tmp.Name())
 		return err
 	}
-	return os.Rename(tmp.Name(), f.Path)
+	if err := os.Rename(tmp.Name(), f.Path); err != nil {
+		os.Remove(tmp.Name()) // un renombrado fallido no deja temporales
+		return err
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------- motor
@@ -415,6 +425,20 @@ func validateChunks(chunks []Chunk, existing map[string]bool) error {
 		for _, cmd := range c.VerifyCommands {
 			if strings.TrimSpace(cmd) != "" {
 				blank = false
+			}
+		}
+		for _, cmd := range append(append([]string{}, c.VerifyCommands...), c.RedChecks...) {
+			if rePlaceholderCmd.MatchString(cmd) {
+				return fmt.Errorf("%w: %s tiene un marcador sin completar en %q", ErrInvalidChunk, c.ID, cmd)
+			}
+			if err := CheckCommand(cmd); err != nil {
+				return fmt.Errorf("%w: %s: %v", ErrInvalidChunk, c.ID, err)
+			}
+		}
+		if c.RedSkip != "" {
+			reason := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.RedSkip)), "ninguna")), "—-:– "))
+			if len([]rune(reason)) < 5 {
+				return fmt.Errorf("%w: %s declara la comprobación roja como «ninguna» sin motivo («ninguna — motivo»)", ErrInvalidChunk, c.ID)
 			}
 		}
 		if blank {
@@ -551,9 +575,34 @@ func (e *Engine) Run(ctx context.Context, task Task, scope Scope, maxRetries int
 		}
 	}
 
-	st.Status = "DONE"
-	e.event(st, "MOTOR", "FIN", "", "todos los chunks aprobados")
+	markDone(e, st)
 	return st, e.save(st)
+}
+
+// markDone cierra la tarea si todos los chunks están aprobados. Es idempotente:
+// el evento FIN se registra una sola vez aunque se reanude varias veces.
+func markDone(e *Engine, st *State) bool {
+	if st.Status == "DONE" || st.Status == "ABORTED" || st.Index < len(st.Chunks) {
+		return false
+	}
+	for _, c := range st.Chunks {
+		if c.Status != StatusDone {
+			return false
+		}
+	}
+	st.Status = "DONE"
+	// Un único FIN por cierre: tras una reapertura (REOPEN, p. ej. un REWORK)
+	// el siguiente cierre registra el suyo.
+	for i := len(st.Events) - 1; i >= 0; i-- {
+		if st.Events[i].Kind == "REOPEN" {
+			break
+		}
+		if st.Events[i].Kind == "FIN" {
+			return true
+		}
+	}
+	e.event(st, "MOTOR", "FIN", "", "todos los chunks aprobados")
+	return true
 }
 
 func (e *Engine) planStep(ctx context.Context, st *State) error {
@@ -681,6 +730,26 @@ func (e *Engine) qaStep(ctx context.Context, st *State, i int) error {
 	}
 	e.event(st, "MOTOR", "VERIFICACION", c.ID, fmt.Sprintf("%d comandos, todos ok: %v", len(att.Evidence), cmdsOK))
 
+	// Red antes de verde: las comprobaciones rojas deben fallar sin la entrega.
+	att.RedEvidence, att.RedNote = nil, ""
+	if len(c.RedChecks) > 0 {
+		rw, ok := e.WS.(RedWorkspace)
+		switch {
+		case !ok:
+			att.RedNote = "el destino no es un repositorio Git"
+		case att.CommitRef == "":
+			att.RedNote = "la entrega no tiene commit (sin cambios dentro del alcance)"
+		}
+		if ok && att.CommitRef != "" {
+			red, err := rw.RedCheck(ctx, att.BaseRef, att.CommitRef, c.RedChecks)
+			if err != nil {
+				return fmt.Errorf("comprobación roja de %s: %w", c.ID, err)
+			}
+			att.RedEvidence = red
+		}
+		e.event(st, "MOTOR", "COMPROBACION_ROJA", c.ID, fmt.Sprintf("%d comando(s) ejecutados sin la entrega", len(att.RedEvidence)))
+	}
+
 	semOK, semNotes, err := e.Prep.Verify(ctx, *c, *att)
 	if err != nil {
 		return fmt.Errorf("QA del Preparador: %w", err)
@@ -701,6 +770,31 @@ func (e *Engine) applyQAResult(st *State, c *Chunk, att *Attempt) error {
 	var notes []string
 	if len(att.ScopeViolations) > 0 {
 		notes = append(notes, "fuera de alcance: "+strings.Join(att.ScopeViolations, ", "))
+	}
+	if len(c.RedChecks) > 0 {
+		if len(att.RedEvidence) == 0 {
+			cmdsOK = false
+			notes = append(notes, "RED_CHECK_NOT_RUN: "+orDash(att.RedNote))
+		}
+		verify := map[string]bool{}
+		for _, v := range c.VerifyCommands {
+			verify[strings.TrimSpace(v)] = true
+		}
+		for _, ev := range att.RedEvidence {
+			switch {
+			case !verify[strings.TrimSpace(ev.Command)]:
+				cmdsOK = false
+				notes = append(notes, fmt.Sprintf("RED_CHECK_NOT_IN_VERIFY: `%s` no es un comando de verificación del chunk (el mismo comando debe fallar sin el cambio y pasar con él)", ev.Command))
+			case ev.ExitCode == 0:
+				cmdsOK = false
+				notes = append(notes, fmt.Sprintf("RED_CHECK_DID_NOT_FAIL: `%s` pasa sin la entrega (solo con sus tests): la verificación no demuestra el cambio", ev.Command))
+			case ev.ExitCode == 126 || ev.ExitCode == 127 || ev.ExitCode < 0 || rePlaceholderCmd.MatchString(ev.Command):
+				cmdsOK = false
+				notes = append(notes, fmt.Sprintf("RED_CHECK_INVALID: `%s` no llegó a ejecutar un test (código %d: comando no encontrado, sin permisos, marcador o tiempo agotado)", ev.Command, ev.ExitCode))
+			}
+		}
+	} else if c.RedSkip != "" {
+		notes = append(notes, "comprobación roja no aplicable: "+c.RedSkip)
 	}
 	for _, ev := range att.Evidence {
 		if ev.ExitCode != 0 {
@@ -787,13 +881,28 @@ func (e *Engine) auditStep(ctx context.Context, st *State, i int) error {
 	}
 	v.At = e.Now()
 	att.Verdict = &v
-	e.event(st, "AUTOR", "DECISION", c.ID, fmt.Sprintf("Decisión: %s | Motivo: %s", v.Decision, v.Comment))
+	decision := fmt.Sprint(v.Decision)
+	if v.Decision == RetryChunk {
+		if v.Revert {
+			decision += " (con reversión)"
+		} else {
+			decision += " (sin reversión)"
+		}
+	}
+	e.event(st, "AUTOR", "DECISION", c.ID, fmt.Sprintf("Decisión: %s | Motivo: %s", decision, v.Comment))
 
 	switch v.Decision {
 	case GoNext:
 		c.Status = StatusDone
 		c.ApprovedOutput = att.ChefOutput
 		st.Index++
+		// La base del siguiente chunk y el cierre se guardan con la decisión.
+		if e.WS != nil {
+			if head, err := e.WS.Head(ctx); err == nil {
+				st.NextBase = head
+			}
+		}
+		markDone(e, st)
 
 	case RetryChunk:
 		if v.Revert {
@@ -816,10 +925,8 @@ func (e *Engine) auditStep(ctx context.Context, st *State, i int) error {
 		c.Status = StatusPartial
 
 	case Resplit:
-		if err := e.WS.Revert(ctx, att.BaseRef); err != nil {
-			att.Verdict = nil
-			return fmt.Errorf("revirtiendo %s: %w", c.ID, err)
-		}
+		// Primero se obtienen y validan los subchunks; Git solo se toca si la
+		// división es válida (cancelarla conserva HEAD y los archivos).
 		subs, err := e.Prep.Resplit(ctx, *c)
 		if err != nil {
 			att.Verdict = nil
@@ -835,7 +942,15 @@ func (e *Engine) auditStep(ctx context.Context, st *State, i int) error {
 			att.Verdict = nil
 			return fmt.Errorf("resplit de %s: %w", c.ID, err)
 		}
+		if err := e.WS.Revert(ctx, att.BaseRef); err != nil {
+			att.Verdict = nil
+			return fmt.Errorf("revirtiendo %s: %w", c.ID, err)
+		}
 		for k := range subs {
+			// Los subchunks heredan la comprobación roja del chunk dividido.
+			if len(subs[k].RedChecks) == 0 && subs[k].RedSkip == "" {
+				subs[k].RedChecks, subs[k].RedSkip = c.RedChecks, c.RedSkip
+			}
 			subs[k].Status = StatusPending
 			subs[k].Attempts = nil
 			subs[k].Feedback = nil
@@ -1002,3 +1117,6 @@ func RenderStatusMD(st *State) string {
 	}
 	return b.String()
 }
+
+// rePlaceholderCmd reconoce marcadores sin completar (<COMANDO_ROJO>…).
+var rePlaceholderCmd = regexp.MustCompile(`<[A-Z][A-Z0-9_]{2,}>`)
