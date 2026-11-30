@@ -1141,7 +1141,15 @@ func resolveProposalFile(absVault, propPath string) (string, error) {
 	}
 
 	// F4: Prohibir caracteres de Alternate Data Stream (:), short names (~), wildcards, control chars
+	// en la parte que aporta quien llama: en una ruta absoluta dentro de la
+	// bóveda solo se revisa lo relativo a ella (el prefijo de la bóveda puede
+	// llevar un nombre corto de Windows, p. ej. C:\Users\RUNNER~1\...).
 	check := trimmed
+	if filepath.IsAbs(trimmed) {
+		if rel, err := filepath.Rel(absVault, filepath.Clean(trimmed)); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			check = rel
+		}
+	}
 	if len(check) >= 2 && check[1] == ':' {
 		check = check[2:]
 	}

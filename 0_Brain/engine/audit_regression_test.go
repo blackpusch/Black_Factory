@@ -112,3 +112,28 @@ func TestAllowlistProjectDocs(t *testing.T) {
 		}
 	}
 }
+
+// Una bóveda bajo un directorio con nombre corto de Windows (RUNNER~1) acepta
+// sus propuestas por ruta absoluta; una ~ en la parte relativa a la bóveda se
+// sigue rechazando.
+func TestProposalPathUnderShortNameVault(t *testing.T) {
+	v := filepath.Join(t.TempDir(), "RUNNER~1", "vault")
+	if err := InitVault(v, filepath.Join("..", "schemas")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ProposeUpdate(v, ProposeRequest{TargetPath: "wiki/nota.md", Title: "Nota", Project: "p", Content: "# Nota\n\nTexto.\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(res.ProposalPath) {
+		t.Fatalf("se esperaba una ruta absoluta: %s", res.ProposalPath)
+	}
+	if _, err := ApplyUpdate(v, ApplyOptions{ProposalPath: res.ProposalPath}); err != nil {
+		t.Fatalf("la ruta absoluta dentro de la bóveda debe aceptarse: %v", err)
+	}
+	abs, _ := filepath.Abs(v)
+	bad := filepath.Join(abs, "_proposals", "PATCH~1.md")
+	if _, err := resolveProposalFile(abs, bad); err == nil || !strings.Contains(err.Error(), "caracteres prohibidos") {
+		t.Fatalf("una ~ dentro de la bóveda debe rechazarse: %v", err)
+	}
+}
