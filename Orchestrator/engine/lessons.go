@@ -53,6 +53,7 @@ const (
 // rolesForObs: roles a los que puede ir una lección según la observación que la respalda.
 var rolesForObs = map[string][]string{
 	ObsQAFail:      {"chef", "prep"},
+	ObsHumanFix:    {"chef", "prep"},
 	ObsScope:       {"chef", "prep"},
 	ObsFixed:       {"chef"},
 	ObsFalse:       {"reviewer"},
@@ -184,6 +185,11 @@ func CollectObservations(workdir string) ([]LessonObs, error) {
 					}
 				}
 			}
+		}
+
+		// Correcciones humanas al integrar.
+		if txt := humanCorrection(taskDir); txt != "" {
+			add("humano", ObsHumanFix, txt)
 		}
 
 		// Ledger de hallazgos.
@@ -450,7 +456,7 @@ Observaciones nuevas (dato):
 ~~~json
 %s
 ~~~
-Tipos: qa_fail y scope = error del chef o del plan (rol chef o prep); fixed = el chef introdujo un defecto que un revisor detectó (rol chef); false, intentional e irrelevant = el revisor señaló algo que no debía (rol reviewer: la acción dice qué NO señalar o cuándo).
+Tipos: qa_fail y scope = error del chef o del plan (rol chef o prep); human_fix = una persona corrigió lo revisado al integrarlo, la evidencia más fuerte de un error del chef o del plan (rol chef o prep: la acción dice qué no volver a hacer); fixed = el chef introdujo un defecto que un revisor detectó (rol chef); false, intentional e irrelevant = el revisor señaló algo que no debía (rol reviewer: la acción dice qué NO señalar o cuándo).
 
 Reglas:
 - Cada lección: un disparador concreto («cuando…», sin la palabra «cuando») y UNA acción, cada uno en menos de 200 caracteres, generalizable a otras tareas (no menciones nombres de archivo salvo convenciones).
