@@ -36,6 +36,8 @@ type AgentRequest struct {
 	Prompt  string
 	Edit    bool          // puede editar archivos en WorkDir (solo el chef)
 	Timeout time.Duration // 0 = 30 min
+	// Meta va solo a la telemetría (p. ej. chunk e intento del chef), nunca al agente.
+	Meta map[string]any
 }
 
 // Usage es el consumo de una invocación, según lo informa cada CLI.

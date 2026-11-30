@@ -164,9 +164,13 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 		outcome = "error"
 	}
 	u := res.Usage
-	r.event(role, a.Name(), outcome, res.Duration, map[string]any{"role": role, "family": a.Family(), "model": u.Model,
+	extra := map[string]any{"role": role, "family": a.Family(), "model": u.Model,
 		"tokens_in": u.Input, "tokens_out": u.Output, "tokens_cache_read": u.CacheRead, "tokens_cache_write": u.CacheWrite,
-		"tokens_reasoning": u.Reasoning, "cost_usd": u.CostUSD})
+		"tokens_reasoning": u.Reasoning, "cost_usd": u.CostUSD}
+	for k, v := range req.Meta {
+		extra[k] = v
+	}
+	r.event(role, a.Name(), outcome, res.Duration, extra)
 	return res.Output, err
 }
 

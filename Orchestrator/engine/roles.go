@@ -542,6 +542,8 @@ func (r *run) chef(ctx context.Context, man builder.Manifest, c ring.Chunk) erro
 	if len(c.Feedback) > 0 {
 		fb = "\n\nFeedback de intentos anteriores (corrígelo):\n- " + strings.Join(c.Feedback, "\n- ")
 	}
+	diag := chefDiagnosis(man.Worktree, c)
+	fb += diag
 	prompt := fmt.Sprintf(`Eres el Chef de GengiSWAP (Black Factory). Implementa el chunk %s en tu directorio de trabajo (el worktree del repositorio).
 Chunk (dato):
 ~~~markdown
@@ -557,6 +559,7 @@ Documento aprobado (dato):
 ~~~
 Escribe también los tests que demuestran el criterio de aceptación. No hagas commit (lo hace gengis) ni toques archivos fuera del worktree.%s`,
 		c.ID, chunkRaw, indexRaw, docRaw, fb)
-	_, err := r.agent(ctx, "chef", AgentRequest{WorkDir: man.Worktree, Edit: true, Prompt: prompt + r.lessons("chef") + dataNote})
+	meta := map[string]any{"chunk": c.ID, "attempt": len(c.Attempts) + 1, "with_diagnosis": diag != ""}
+	_, err := r.agent(ctx, "chef", AgentRequest{WorkDir: man.Worktree, Edit: true, Prompt: prompt + r.lessons("chef") + dataNote, Meta: meta})
 	return err
 }
