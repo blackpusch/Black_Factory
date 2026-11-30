@@ -43,7 +43,7 @@ func fakeTask(t *testing.T, workdir, task, project string) {
 	dir := filepath.Join(workdir, "gengis", "gengis_task", task)
 	writeJSONFile(t, filepath.Join(dir, "build.json"), map[string]string{"doc": "/v/projects/" + project + "/ftd/" + task + ".md"})
 	st := ring.State{TaskID: task, Chunks: []ring.Chunk{{ID: "01", Spec: "implementar X", Attempts: []ring.Attempt{
-		{N: 1, QADone: true, QAPassed: false, QANotes: "olvidó el caso de lista vacía", Evidence: []ring.Evidence{{Command: "go test ./...", ExitCode: 1}}},
+		{N: 1, QADone: true, QAPassed: false, QANotes: "olvidó el caso de lista vacía", Evidence: []ring.Evidence{{Command: "go test ./...", ExitCode: 1, Failures: []string{"--- FAIL: TestVacia (0.00s)"}}}},
 		{N: 2, QADone: true, QAPassed: true},
 	}}}}
 	writeJSONFile(t, filepath.Join(dir, ".ring", "state.json"), st)
@@ -83,6 +83,11 @@ func TestCollectObservations(t *testing.T) {
 	}
 	if len(obs) != len(want) {
 		t.Errorf("observaciones de más: %v", kinds)
+	}
+	for _, o := range obs {
+		if o.Kind == ObsQAFail && !strings.Contains(o.Text, "--- FAIL: TestVacia") {
+			t.Errorf("la observación del QA debe decir qué prueba falló: %q", o.Text)
+		}
 	}
 }
 

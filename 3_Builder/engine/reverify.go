@@ -23,6 +23,10 @@ type CheckResult struct {
 	Chunk    string `json:"chunk"`
 	Command  string `json:"command"`
 	ExitCode int    `json:"exit_code"`
+	// Failures son las líneas de fallo de la salida (qué prueba falló), si las hay.
+	Failures []string `json:"failures,omitempty"`
+	// Flaky: falló y, repetida sobre el mismo código, pasó (prueba intermitente).
+	Flaky bool `json:"flaky,omitempty"`
 }
 
 // Reverification registra los comandos de verificación de la tarea ejecutados
@@ -68,7 +72,7 @@ func RunChecks(dir string, checks []CheckResult) ([]CheckResult, []string, error
 		if err != nil {
 			return nil, nil, fmt.Errorf("no se pudo ejecutar %q: %w", c.Command, err)
 		}
-		out[i] = CheckResult{Chunk: c.Chunk, Command: c.Command, ExitCode: ev.ExitCode}
+		out[i] = CheckResult{Chunk: c.Chunk, Command: c.Command, ExitCode: ev.ExitCode, Failures: ev.Failures}
 		outputs[i] = ev.Output
 	}
 	return out, outputs, nil

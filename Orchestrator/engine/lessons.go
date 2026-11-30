@@ -168,7 +168,11 @@ func CollectObservations(workdir string) ([]LessonObs, error) {
 							var failed []string
 							for _, e := range a.Evidence {
 								if e.ExitCode != 0 {
-									failed = append(failed, fmt.Sprintf("%s (exit %d)", e.Command, e.ExitCode))
+									f := fmt.Sprintf("%s (exit %d)", e.Command, e.ExitCode)
+									if len(e.Failures) > 0 {
+										f += ": " + strings.Join(e.Failures[:min(3, len(e.Failures))], " | ")
+									}
+									failed = append(failed, f)
 								}
 							}
 							txt := "Chunk «" + clip(c.Spec, 120) + "»: QA FAIL. " + a.QANotes

@@ -155,6 +155,32 @@ func TestIntegrateUnknownTarget(t *testing.T) {
 	}
 }
 
+// Una prueba que falla y, repetida sobre el mismo código, pasa, es intermitente:
+// no se integra, pero el informe lo dice en vez de culpar al cambio.
+func TestIntegrateFlagsFlakyChecks(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	task, repo, target := cleared(t)
+	before := head(t, repo)
+	flaky := "test -f .bf-flaky || { touch .bf-flaky; echo '--- FAIL: TestAzar (0.01s)'; exit 1; }"
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{flaky, "false"}, Apply: true, Now: now})
+	if err != nil || in.Ready || in.Applied || head(t, repo) != before {
+		t.Fatalf("con una prueba intermitente no se integra: %+v %v", in, err)
+	}
+	if !in.Checks[0].Flaky || in.Checks[1].Flaky {
+		t.Fatalf("solo la que pasa al repetirla es intermitente: %+v", in.Checks[:2])
+	}
+	if len(in.Checks[0].Failures) != 1 || in.Checks[0].Failures[0] != "--- FAIL: TestAzar (0.01s)" {
+		t.Fatalf("la línea de fallo debe guardarse: %+v", in.Checks[0])
+	}
+	md, _ := os.ReadFile(filepath.Join(task, "gate", "integration.md"))
+	if !strings.Contains(string(md), "intermitente") || !strings.Contains(string(md), "--- FAIL: TestAzar") {
+		t.Fatalf("el informe debe decir que es intermitente y qué falló:\n%s", md)
+	}
+}
+
 func TestIntegrateApplyFailureIsReported(t *testing.T) {
 	t.Parallel()
 	task, repo, target := cleared(t)
