@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -403,5 +404,105 @@ func TestFamilyFollowsModel(t *testing.T) {
 	agents := map[string]Agent{"chef": CLIAgent{Provider: "agy", Model: "claude-sonnet-5-5-low"}, "reviewer:security": CLIAgent{Provider: "claude"}}
 	if CheckDistinctFamilies(agents) == nil {
 		t.Fatal("un revisor Claude no es independiente de un chef Claude servido por agy")
+	}
+}
+
+// bf resume desde una parada en la integración no repite los revisores si la
+// aprobación del ciclo sigue valiendo para el código actual.
+func TestResumeFromIntegrationSkipsReviewersWhileApprovalHolds(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var mu sync.Mutex
+	reviews := 0
+	for role, a := range agents {
+		if !strings.HasPrefix(role, "reviewer:") {
+			continue
+		}
+		inner := a.(MockAgent)
+		fn := inner.Fn
+		inner.Fn = func(req AgentRequest) (string, error) {
+			mu.Lock()
+			reviews++
+			mu.Unlock()
+			return fn(req)
+		}
+		agents[role] = inner
+	}
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Tests = []string{"false"} // la prueba del proyecto falla: parada en la integración
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageNeedsAction {
+		t.Fatalf("%+v %v\n%s", res, err, log.String())
+	}
+	before := reviews
+	if before == 0 {
+		t.Fatal("el panel debe haber revisado una vez")
+	}
+	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	o.Tests = []string{"test -f src/a.txt"}
+	res2, err := Resume(context.Background(), o, rec)
+	if err != nil || res2.Stage != StageIntegrated {
+		t.Fatalf("%+v %v\n%s", res2, err, log.String())
+	}
+	if reviews != before {
+		t.Fatalf("con la aprobación vigente no se repiten los revisores: %d → %d", before, reviews)
+	}
+	if !strings.Contains(log.String(), "sin repetir los revisores") {
+		t.Fatalf("el registro debe decirlo:\n%s", log.String())
+	}
+}
+
+// Si el código cambió tras la aprobación, la aprobación ya no vale y bf resume
+// vuelve a pasar por el panel.
+func TestResumeReviewsAgainWhenCodeChangedAfterApproval(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var mu sync.Mutex
+	reviews := 0
+	for role, a := range agents {
+		if !strings.HasPrefix(role, "reviewer:") {
+			continue
+		}
+		inner := a.(MockAgent)
+		fn := inner.Fn
+		inner.Fn = func(req AgentRequest) (string, error) {
+			mu.Lock()
+			reviews++
+			mu.Unlock()
+			return fn(req)
+		}
+		agents[role] = inner
+	}
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Tests = []string{"false"}
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageNeedsAction {
+		t.Fatalf("%+v %v\n%s", res, err, log.String())
+	}
+	before := reviews
+	// Una persona cambia el código revisado en el worktree de la tarea.
+	man, err := readManifest(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(man.Worktree, "src", "a.txt"), []byte("uno\ndos\ntres\n"), 0o644)
+	git(t, man.Worktree, "commit", "-qam", "cambio tras la aprobación")
+	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	o.Tests = []string{"test -f src/a.txt"}
+	if _, err := Resume(context.Background(), o, rec); err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	if reviews == before {
+		t.Fatalf("con el código cambiado hay que volver a revisar (revisores: %d)", reviews)
 	}
 }

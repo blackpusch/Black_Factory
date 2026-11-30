@@ -736,6 +736,19 @@ func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
 		}
 		return r.build(ctx, r.res.Doc)
 	}
+	// Parada en la integración (o lista sin --target): si la aprobación del ciclo
+	// sigue valiendo para el código actual (approver.Verify: mismo HEAD, worktree
+	// limpio, misma decisión al recalcularla), se retoma desde el filtro de riesgo
+	// sin repetir anillo ni revisores. El filtro y la integración comprueban todo
+	// de nuevo; si el código cambió, se hace el recorrido completo.
+	if rec.TaskDir != "" && (rec.Stage == StageNeedsAction || rec.Stage == StageReady) {
+		if d, err := approver.Verify(rec.TaskDir); err == nil && d.Verdict == approver.VerdictApprove {
+			r.logf("la aprobación del ciclo %d sigue valiendo para el código actual: se retoma desde el filtro de riesgo, sin repetir los revisores", d.Cycle)
+			r.event("5_Cycle_Approver", "resume", "approve-vigente", 0, map[string]any{"cycle": d.Cycle})
+			r.res.Cycles = d.Cycle
+			return r.gate(ctx)
+		}
+	}
 	if rec.TaskDir != "" {
 		if st, err := loadState(rec.TaskDir); err != nil || !st.PlanApproved {
 			if err := r.plan(ctx); err != nil {
