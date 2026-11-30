@@ -74,7 +74,7 @@ const retroMaxSightings = 3
 
 // LessonObs es un hecho observado en una tarea.
 type LessonObs struct {
-	Ref     string `json:"ref"` // <tarea>/<F-NNN> o <tarea>/<chunk>#<intento>
+	Ref     string `json:"ref"` // <proyecto>/<tarea>/<F-NNN> o <proyecto>/<tarea>/<chunk>#<intento>
 	Project string `json:"project"`
 	Task    string `json:"task"`
 	Kind    string `json:"kind"`
@@ -97,7 +97,9 @@ type Lesson struct {
 	UpdatedAt  string   `json:"updated_at"`
 }
 
-// LessonStore es <workdir>/lecciones.json.
+// LessonStore es la vista combinada con la que trabaja bf retro: las lecciones
+// y sus observaciones citadas viven en la bóveda de 0_Brain (compartidas entre
+// proyectos); Processed y Seen son contabilidad del workdir de cada repositorio.
 type LessonStore struct {
 	Next      int      `json:"next"`
 	Lessons   []Lesson `json:"lessons"`
@@ -106,33 +108,6 @@ type LessonStore struct {
 	Seen map[string]int `json:"seen,omitempty"`
 	// Obs guarda las observaciones citadas, para recalcular sin releer tareas borradas.
 	Obs map[string]LessonObs `json:"obs"`
-}
-
-func lessonsPath(workdir string) string { return filepath.Join(workdir, "lecciones.json") }
-
-// LoadLessons lee el almacén (vacío si no existe).
-func LoadLessons(workdir string) (LessonStore, error) {
-	st := LessonStore{Next: 1, Obs: map[string]LessonObs{}, Seen: map[string]int{}}
-	raw, err := os.ReadFile(lessonsPath(workdir))
-	if errors.Is(err, os.ErrNotExist) {
-		return st, nil
-	}
-	if err != nil {
-		return st, err
-	}
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return st, fmt.Errorf("%s: %w", lessonsPath(workdir), err)
-	}
-	if st.Obs == nil {
-		st.Obs = map[string]LessonObs{}
-	}
-	if st.Seen == nil {
-		st.Seen = map[string]int{}
-	}
-	if st.Next < 1 {
-		st.Next = 1
-	}
-	return st, nil
 }
 
 func clip(s string, n int) string {
@@ -175,7 +150,7 @@ func CollectObservations(workdir string) ([]LessonObs, error) {
 		project := projectOf(man.Doc)
 		add := func(ref, kind, text string) {
 			if t := clip(text, obsTextMax); t != "" {
-				out = append(out, LessonObs{Ref: task + "/" + ref, Project: project, Task: task, Kind: kind, Text: t})
+				out = append(out, LessonObs{Ref: obsRef(project, task, ref), Project: project, Task: task, Kind: kind, Text: t})
 			}
 		}
 
@@ -244,6 +219,15 @@ func CollectObservations(workdir string) ([]LessonObs, error) {
 	return out, nil
 }
 
+// obsRef identifica una observación en todas las bóvedas: las lecciones se comparten
+// entre proyectos y dos repositorios pueden tener tareas con el mismo nombre.
+func obsRef(project, task, ref string) string {
+	if project == "" {
+		return task + "/" + ref
+	}
+	return project + "/" + task + "/" + ref
+}
+
 // taskFinished: la tarea tiene APPROVE del 5_Cycle_Approver o el anillo abortó.
 func taskFinished(taskDir string) bool {
 	var d struct {
@@ -266,7 +250,7 @@ func scoreLessons(st *LessonStore) {
 		tasks, projects := map[string]bool{}, map[string]bool{}
 		for _, ref := range l.Evidence {
 			if o, ok := st.Obs[ref]; ok {
-				tasks[o.Task] = true
+				tasks[o.Project+"/"+o.Task] = true
 				if o.Project != "" {
 					projects[o.Project] = true
 				}
@@ -275,7 +259,7 @@ func scoreLessons(st *LessonStore) {
 		against := map[string]bool{}
 		for _, ref := range l.Contradicts {
 			if o, ok := st.Obs[ref]; ok {
-				against[o.Task] = true
+				against[o.Project+"/"+o.Task] = true
 			}
 		}
 		c := 0.3 + 0.2*float64(len(tasks)-1) - 0.2*float64(len(against))
@@ -299,9 +283,10 @@ func scoreLessons(st *LessonStore) {
 	}
 }
 
-// LessonsFor devuelve las lecciones a inyectar para un rol y proyecto.
-func LessonsFor(workdir, project, role string) []Lesson {
-	st, err := LoadLessons(workdir)
+// LessonsFor devuelve las lecciones de la bóveda a inyectar para un rol y proyecto:
+// las globales y las del propio proyecto.
+func LessonsFor(vault, project, role string) []Lesson {
+	st, err := LoadLessons(vault, "")
 	if err != nil {
 		return nil
 	}
@@ -346,7 +331,8 @@ func lessonsBlock(ls []Lesson) string {
 
 // RetroOptions configura bf retro.
 type RetroOptions struct {
-	WorkDir    string
+	Vault      string // bóveda de 0_Brain: dónde viven las lecciones
+	WorkDir    string // workdir del repositorio: tareas, telemetría y contabilidad de la retro
 	Agent      Agent
 	MaxRetries int
 	Now        func() time.Time
@@ -385,7 +371,10 @@ func Retro(ctx context.Context, o RetroOptions) (RetroResult, error) {
 	if o.MaxRetries == 0 {
 		o.MaxRetries = 2
 	}
-	st, err := LoadLessons(o.WorkDir)
+	if _, err := MigrateLegacyLessons(o.Vault, o.WorkDir); err != nil {
+		return res, err
+	}
+	st, err := LoadLessons(o.Vault, o.WorkDir)
 	if err != nil {
 		return res, err
 	}
@@ -415,7 +404,7 @@ func Retro(ctx context.Context, o RetroOptions) (RetroResult, error) {
 		}
 	}
 	// Una decisión humana (--pin/--discard) tomada mientras esperaba al agente gana.
-	if cur, err := LoadLessons(o.WorkDir); err == nil {
+	if cur, err := LoadLessons(o.Vault, o.WorkDir); err == nil {
 		for _, c := range cur.Lessons {
 			for i := range st.Lessons {
 				if st.Lessons[i].ID == c.ID && loaded[c.ID] != c.Status {
@@ -425,7 +414,7 @@ func Retro(ctx context.Context, o RetroOptions) (RetroResult, error) {
 		}
 	}
 	scoreLessons(&st)
-	if err := saveLessons(o.WorkDir, st); err != nil {
+	if err := saveLessons(o.Vault, o.WorkDir, st); err != nil {
 		return res, err
 	}
 	res.Total = len(st.Lessons)
@@ -614,45 +603,4 @@ func logEvent(o RetroOptions, r AgentResult, err error) {
 		fmt.Fprintln(f, string(js))
 		f.Close()
 	}
-}
-
-// SetLessonStatus fija, descarta o reactiva una lección (decisión humana).
-func SetLessonStatus(workdir, id, status string) error {
-	if status != LessonActive && status != LessonPinned && status != LessonDiscarded {
-		return fmt.Errorf("estado %q no válido (activa | fijada | descartada)", status)
-	}
-	st, err := LoadLessons(workdir)
-	if err != nil {
-		return err
-	}
-	for i := range st.Lessons {
-		if st.Lessons[i].ID == id {
-			st.Lessons[i].Status = status
-			scoreLessons(&st)
-			return saveLessons(workdir, st)
-		}
-	}
-	return fmt.Errorf("no existe la lección %s", id)
-}
-
-// saveLessons escribe lecciones.json y la vista lecciones.md.
-func saveLessons(workdir string, st LessonStore) error {
-	if err := os.MkdirAll(workdir, 0o755); err != nil {
-		return err
-	}
-	if err := approver.WriteJSONAtomic(lessonsPath(workdir), st); err != nil {
-		return err
-	}
-	var b strings.Builder
-	b.WriteString("# Lecciones aprendidas\n\nGenerado por `bf retro` (no editar: usa `bf retro --pin|--discard|--activate L-NNN`).\n")
-	fmt.Fprintf(&b, "Se inyectan las de confianza ≥ %.1f (máximo %d por rol).\n\n", LessonMinConfidence, LessonMaxInjected)
-	b.WriteString("| ID | Rol | Confianza | Estado | Alcance | Cuando… | Acción | Evidencia |\n|---|---|---|---|---|---|---|---|\n")
-	ls := append([]Lesson{}, st.Lessons...)
-	sort.SliceStable(ls, func(i, j int) bool { return ls[i].Confidence > ls[j].Confidence })
-	esc := func(s string) string { return strings.ReplaceAll(s, "|", "\\|") }
-	for _, l := range ls {
-		fmt.Fprintf(&b, "| %s | %s | %.1f | %s | %s | %s | %s | %s |\n", l.ID, l.Role, l.Confidence, l.Status, l.Scope,
-			esc(l.Trigger), esc(l.Action), esc(strings.Join(l.Evidence, ", ")))
-	}
-	return os.WriteFile(filepath.Join(workdir, "lecciones.md"), []byte(b.String()), 0o644)
 }
