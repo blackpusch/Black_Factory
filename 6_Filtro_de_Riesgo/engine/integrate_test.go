@@ -177,8 +177,22 @@ func TestIntegrateSquashesByDefault(t *testing.T) {
 	if msg := gitOut(repo, "log", "-1", "--format=%B"); !strings.Contains(msg, "Integrado por Black Factory") || strings.HasPrefix(msg, "Integra ") {
 		t.Fatalf("el mensaje lleva el título del documento y su origen:\n%s", msg)
 	}
+	// El FTD queda cerrado con la evidencia de la integración.
+	var man builder.Manifest
+	raw, _ := os.ReadFile(filepath.Join(task, "build.json"))
+	json.Unmarshal(raw, &man)
+	doc, _ := os.ReadFile(man.Doc)
+	for _, want := range []string{"status: done", `verified_head: "` + in.MergeCommit + `"`, "(integración " + in.MergeCommit[:10] + ")",
+		"`git ls-files --error-unmatch src/a.go` → 0", "Integrado en " + target} {
+		if !strings.Contains(string(doc), want) {
+			t.Fatalf("el FTD debe cerrarse al integrar (falta %q):\n%s", want, doc)
+		}
+	}
 	if again, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"true"}, Apply: true, Now: now}); err != nil || !again.AlreadyMerged {
 		t.Fatalf("repetir debe detectar que ya está integrada (squash): %+v %v", again, err)
+	}
+	if doc2, _ := os.ReadFile(man.Doc); strings.Count(string(doc2), "(integración ") != 1 {
+		t.Fatalf("la evidencia de integración no se duplica:\n%s", doc2)
 	}
 
 	task2, repo2, target2 := cleared(t)

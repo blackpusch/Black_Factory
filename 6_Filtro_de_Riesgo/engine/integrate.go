@@ -250,6 +250,17 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 			return fail(err)
 		}
 		in.Applied = true
+		// El documento de la tarea se cierra con la evidencia de la integración.
+		// La integración ya está hecha: si esto falla, se avisa sin deshacerla.
+		var project []builder.CheckResult
+		for _, c := range in.Checks {
+			if c.Chunk == "proyecto" {
+				project = append(project, c)
+			}
+		}
+		if err := builder.RecordIntegration(taskDir, o.Target, in.MergeCommit, project, o.Now); err != nil {
+			in.Actions = append(in.Actions, "aviso: la integración se aplicó, pero no se pudo cerrar el documento de la tarea: "+err.Error())
+		}
 	}
 	return in, save(taskDir, in)
 }
