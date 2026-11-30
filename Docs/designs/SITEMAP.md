@@ -9,10 +9,10 @@
 | `0_Brain` | [../BLACK_FACTORY_BRAIN.md](../BLACK_FACTORY_BRAIN.md) | Implementado (`main` `8316011`, endurecimiento en `fix/0-brain-hardening`) | Memoria persistente OKF/RSC, índice SQLite FTS5, validación G4, drift Git y gobernanza Ed25519 |
 | `1_Intake` | [../../1_Intake/README.md](../../1_Intake/README.md) | Implementado (motor `intake` v1) | WorkItem OKF y triaje determinista de carril `ASDD`/`FTD` |
 | `2_Spec_Writer` | [../../2_Spec_Writer/README.md](../../2_Spec_Writer/README.md) | Implementado (motor `spec` v1) | FTD / spec ASDD en la bóveda, gate, aprobación y `spec promote` |
-| `3_Builder` | [../PROYECTO_TUNGSTENO.md](../PROYECTO_TUNGSTENO.md) | Motor base operativo (`GengiSWAP/`) | Construcción TDD aislada sobre el anillo determinista `gengis.exe` |
-| `4_Revisores` | *(pendiente)* | Planificado | Auditoría multi-lente en contexto limpio (Seguridad, Calidad/G5, UX, UI) |
-| `5_Cycle_Approver` | *(pendiente)* | Planificado | Consolidación de hallazgos y rebote controlado hacia `3_Builder` |
-| `6_Filtro_de_Riesgo` | *(pendiente)* | Planificado | Compuerta híbrida HITL (`[AUTOR]`) sobre diffs reales y `wiki/risk_zones.md` |
+| `3_Builder` | [../../3_Builder/README.md](../../3_Builder/README.md) | Implementado (motor `build` v1) | Plan ASDD, tarea gengis en worktree aislado, evidencia, REWORK y `build reverify` sobre el anillo de [`GengiSWAP`](../PROYECTO_TUNGSTENO.md) |
+| `4_Revisores` | [../../4_Revisores/README.md](../../4_Revisores/README.md) | Implementado (motor `review` v1) | Paquete de revisión con ID, nivel de riesgo, señales por contenido y panel en contexto limpio (Seguridad, Calidad/G5, UX, UI) |
+| `5_Cycle_Approver` | [../../5_Cycle_Approver/README.md](../../5_Cycle_Approver/README.md) | Implementado (motor `cycle` v1) | Consolidación de hallazgos con ID estable entre rondas, rebote a `3_Builder` y escalada |
+| `6_Filtro_de_Riesgo` | [../../6_Filtro_de_Riesgo/README.md](../../6_Filtro_de_Riesgo/README.md) | Implementado (motor `gate` v1) | Reglas deterministas, vía rápida o HITL (`[AUTOR]`) sobre `wiki/risk_zones.md` y `gate integrate` |
 
 ## Flujo EGM → GengiSWAP
 
