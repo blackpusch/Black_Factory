@@ -205,28 +205,17 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 	if in.Checks, _, err = builder.RunChecks(tmp, checks); err != nil {
 		return fail(err)
 	}
-	// Una comprobación que falla se repite una vez sobre el mismo código: si pasa,
-	// es intermitente. Sigue sin integrarse (hay que arreglarla), pero el informe
-	// no culpa al cambio de algo que falla al azar.
-	for i, c := range in.Checks {
-		if c.ExitCode == 0 {
-			continue
-		}
-		again, _, err := builder.RunChecks(tmp, []builder.CheckResult{{Chunk: c.Chunk, Command: c.Command}})
-		if err != nil {
-			return fail(err)
-		}
-		in.Checks[i].Flaky = again[0].ExitCode == 0
+	// Lo que falla se diagnostica repitiéndolo en copias LIMPIAS (no en este
+	// worktree, cuyo estado heredaría una segunda ejecución): del cambio y de la
+	// base. La salida original se conserva; nada de esto permite integrar.
+	if err := diagnoseFailures(man.Repo, in.MergeCommit, in.TargetCommit, in.Checks); err != nil {
+		return fail(err)
 	}
 	in.ChecksPassed = true
 	for _, c := range in.Checks {
 		if c.ExitCode != 0 {
 			in.ChecksPassed = false
-			if c.Flaky {
-				in.Actions = append(in.Actions, fmt.Sprintf("la comprobación `%s` (%s) es intermitente: falló sobre el resultado de la fusión con %s y, repetida sobre el mismo código, pasó; arregla la prueba (no el cambio) y repite gate integrate", c.Command, c.Chunk, o.Target))
-				continue
-			}
-			in.Actions = append(in.Actions, fmt.Sprintf("la comprobación `%s` (%s) falla sobre el resultado de la fusión con %s", c.Command, c.Chunk, o.Target))
+			in.Actions = append(in.Actions, failureAction(c, o.Target))
 		}
 	}
 	if len(in.Overlap) > 0 {
@@ -375,11 +364,11 @@ func renderIntegration(in Integration) string {
 	if len(in.Checks) > 0 {
 		b.WriteString("\n## Comprobaciones sobre el resultado de la fusión\n\n")
 		for _, c := range in.Checks {
-			flaky := ""
-			if c.Flaky {
-				flaky = " (intermitente: repetida, pasó)"
+			diag := ""
+			if c.Diagnosis != "" {
+				diag = " (" + diagnosisLabel[c.Diagnosis] + ")"
 			}
-			fmt.Fprintf(&b, "- %s: `%s` → %d%s\n", c.Chunk, c.Command, c.ExitCode, flaky)
+			fmt.Fprintf(&b, "- %s: `%s` → %d%s\n", c.Chunk, c.Command, c.ExitCode, diag)
 			for _, f := range c.Failures {
 				fmt.Fprintf(&b, "  - fallo: `%s`\n", strings.ReplaceAll(f, "`", "'"))
 			}

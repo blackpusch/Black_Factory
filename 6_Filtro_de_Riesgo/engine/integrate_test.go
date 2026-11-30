@@ -155,8 +155,6 @@ func TestIntegrateUnknownTarget(t *testing.T) {
 	}
 }
 
-// Una prueba que falla y, repetida sobre el mismo código, pasa, es intermitente:
-// no se integra, pero el informe lo dice en vez de culpar al cambio.
 // Por defecto se integra un solo commit (no los «intento N» de la tarea), con el
 // título del documento; repetir detecta que ya está integrada. KeepHistory
 // conserva los commits con un merge --no-ff.
@@ -205,27 +203,44 @@ func TestIntegrateSquashesByDefault(t *testing.T) {
 	}
 }
 
-func TestIntegrateFlagsFlakyChecks(t *testing.T) {
+// Lo que falla se diagnostica en copias limpias del cambio y de la base:
+// regresión, preexistente o intermitente. Nada de eso se integra.
+func TestIntegrateDiagnosesFailuresInCleanCopies(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("comandos POSIX")
 	}
 	task, repo, target := cleared(t)
 	before := head(t, repo)
-	flaky := "test -f .bf-flaky || { touch .bf-flaky; echo '--- FAIL: TestAzar (0.01s)'; exit 1; }"
-	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{flaky, "false"}, Apply: true, Now: now})
+	counter := filepath.Join(t.TempDir(), "contador")
+	// Intermitente de verdad: el estado está FUERA de los worktrees (falla solo la primera vez).
+	flaky := "n=$(cat '" + counter + "' 2>/dev/null || echo 0); echo $((n+1)) > '" + counter + "'; [ $n -ge 1 ] || { echo '--- FAIL: TestAzar (0.01s)'; exit 1; }"
+	regression := "! test -f src/a.go"                        // pasa en la base; el cambio añade src/a.go
+	stateful := "test -f .marca || { touch .marca; exit 1; }" // falla la primera vez en cada copia nueva
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{flaky, regression, "false", stateful}, Apply: true, Now: now})
 	if err != nil || in.Ready || in.Applied || head(t, repo) != before {
-		t.Fatalf("con una prueba intermitente no se integra: %+v %v", in, err)
+		t.Fatalf("con comprobaciones fallidas no se integra: %+v %v", in, err)
 	}
-	if !in.Checks[0].Flaky || in.Checks[1].Flaky {
-		t.Fatalf("solo la que pasa al repetirla es intermitente: %+v", in.Checks[:2])
+	want := map[string]string{flaky: DiagFlaky, regression: DiagRegression, "false": DiagPreexisting, stateful: DiagPreexisting}
+	for _, c := range in.Checks {
+		if w, ok := want[c.Command]; ok && c.Diagnosis != w {
+			t.Errorf("`%s`: diagnóstico %q, esperaba %q", c.Command, c.Diagnosis, w)
+		}
 	}
+	// Repetir en el MISMO directorio la habría dado por intermitente (heredando .marca):
+	// en una copia limpia vuelve a fallar.
 	if len(in.Checks[0].Failures) != 1 || in.Checks[0].Failures[0] != "--- FAIL: TestAzar (0.01s)" {
-		t.Fatalf("la línea de fallo debe guardarse: %+v", in.Checks[0])
+		t.Fatalf("se conserva la salida original del fallo: %+v", in.Checks[0])
 	}
 	md, _ := os.ReadFile(filepath.Join(task, "gate", "integration.md"))
-	if !strings.Contains(string(md), "intermitente") || !strings.Contains(string(md), "--- FAIL: TestAzar") {
-		t.Fatalf("el informe debe decir que es intermitente y qué falló:\n%s", md)
+	for _, w := range []string{"regresión", "preexistente", "intermitente o indeterminada", "--- FAIL: TestAzar"} {
+		if !strings.Contains(string(md), w) {
+			t.Fatalf("el informe debe explicar cada diagnóstico (falta %q):\n%s", w, md)
+		}
+	}
+	// Los worktrees de diagnóstico no quedan registrados en el repositorio.
+	if out, _ := exec.Command("git", "-C", repo, "worktree", "list").Output(); strings.Contains(string(out), "bf-diagnose-") {
+		t.Fatalf("worktree de diagnóstico sin limpiar:\n%s", out)
 	}
 }
 

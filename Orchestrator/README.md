@@ -101,9 +101,12 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   integración y, en un FTD, lo pasa a `done` con `verified_head` al commit
   integrado.
 - Ejecuta primero las pruebas del proyecto (preparan el entorno del worktree de
-  la fusión) y repite una vez la comprobación que falla: si al repetirla pasa,
-  la marca como **intermitente** (no se integra, pero el informe no culpa al
-  cambio). Cada comprobación fallida lleva sus líneas de fallo.
+  la fusión). Lo que falla se repite en copias **limpias** del cambio y de la
+  base (nunca en el mismo worktree, cuyo estado heredaría) y se diagnostica:
+  **regresión** (falla con el cambio y pasa en la base), **preexistente** (falla
+  también en la base) o **intermitente/indeterminada** (no se reproduce en
+  limpio). Nada de eso se integra, pero el informe no culpa al cambio de lo que
+  no es suyo. Cada comprobación fallida conserva sus líneas de fallo.
 - `bf resume` desde una parada en la integración no repite los revisores si la
   aprobación del ciclo sigue valiendo para el código actual.
 

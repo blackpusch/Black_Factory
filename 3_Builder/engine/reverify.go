@@ -25,8 +25,9 @@ type CheckResult struct {
 	ExitCode int    `json:"exit_code"`
 	// Failures son las líneas de fallo de la salida (qué prueba falló), si las hay.
 	Failures []string `json:"failures,omitempty"`
-	// Flaky: falló y, repetida sobre el mismo código, pasó (prueba intermitente).
-	Flaky bool `json:"flaky,omitempty"`
+	// Diagnosis clasifica un fallo al repetirlo en copias limpias (ver
+	// 6_Filtro_de_Riesgo): regresion, preexistente, intermitente o reproducible.
+	Diagnosis string `json:"diagnosis,omitempty"`
 }
 
 // Reverification registra los comandos de verificación de la tarea ejecutados
