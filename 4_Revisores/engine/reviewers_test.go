@@ -468,3 +468,44 @@ func TestSubmitRequiresTheDispatchedPacket(t *testing.T) {
 		t.Fatalf("el informe del paquete anterior queda obsoleto: %+v", st)
 	}
 }
+
+// Calibración: idempotencia, webhooks y concurrencia exigen al revisor de
+// seguridad aunque el archivo tenga un nombre inocuo. Caso real: la
+// deduplicación de webhooks de un MVP solo activó al revisor de calidad.
+func TestSignalsIdempotencyWebhooksAndConcurrency(t *testing.T) {
+	t.Parallel()
+	cases := map[string]string{
+		"idempotencia o deduplicación":      "  'INSERT INTO webhook_events (provider, event_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',",
+		"webhooks o verificación de firmas": "  return a.length === b.length && timingSafeEqual(a, b);",
+		"concurrencia o bloqueos":           "  `SELECT a.id FROM agents a WHERE a.status = 'available' FOR NO KEY UPDATE OF a SKIP LOCKED`,",
+	}
+	for kind, line := range cases {
+		diff := "diff --git a/src/engine.ts b/src/engine.ts\n+++ b/src/engine.ts\n@@ -1,1 +1,2 @@\n const x = 1\n+" + line + "\n"
+		sig, _ := ScanSignals(diff)
+		found := false
+		for _, s := range sig {
+			found = found || s.Kind == kind
+		}
+		if !found {
+			t.Errorf("%s: no se detectó en %q (señales: %+v)", kind, line, sig)
+			continue
+		}
+		if tier, _, _, req := classify([]string{"src/engine.ts"}, nil, nil, sig); tier != 2 || !strings.Contains(strings.Join(req, ","), RoleSecurity) {
+			t.Errorf("%s: debe exigir al revisor de seguridad (tier %d, %v)", kind, tier, req)
+		}
+	}
+	// Redis SET ... NX y rutas con webhook/idempotencia también cuentan.
+	if sig, _ := ScanSignals("diff --git a/r.ts b/r.ts\n+++ b/r.ts\n@@ -1,1 +1,1 @@\n+  await redis.set(key, '1', 'EX', ttl, 'NX');\n"); len(sig) == 0 {
+		t.Error("SET … NX es deduplicación")
+	}
+	for _, f := range []string{"src/webhooks/stripe.ts", "app/idempotency.py", "lib/dedup.go"} {
+		if tier, _, _, _ := classify([]string{f}, nil, nil, nil); tier != 2 {
+			t.Errorf("%s debe ser ruta sensible", f)
+		}
+	}
+	// Sin falsos positivos en código ordinario.
+	plain := "diff --git a/s.ts b/s.ts\n+++ b/s.ts\n@@ -1,1 +1,3 @@\n+const total = items.reduce((a, b) => a + b, 0)\n+export function update(user) { return { ...user, name } }\n+// actualiza la tabla de precios\n"
+	if sig, _ := ScanSignals(plain); len(sig) != 0 {
+		t.Errorf("falsos positivos: %+v", sig)
+	}
+}

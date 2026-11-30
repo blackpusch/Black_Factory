@@ -38,6 +38,13 @@ var signalRules = []struct {
 	{"ejecución de comandos o código", regexp.MustCompile(`(?i)(\beval\s*\(|exec\.command\s*\(|child_process|\bsubprocess\.|os\.system\s*\(|runtime\.getruntime\(\)\.exec|shell\s*=\s*true|\bpickle\.loads?\s*\(|yaml\.load\s*\()`)},
 	{"control de acceso", regexp.MustCompile(`(?i)(\bis_?admin\b|\bis_?superuser\b|permission_classes|@preauthorize|\bauthorize\s*\(|has_?permission|chmod\s+0?777)`)},
 	{"CORS o protección CSRF", regexp.MustCompile(`(?i)(access-control-allow-(origin|credentials)|\bcors\s*\(|csrf_exempt|csrf\s*[:=]\s*false|x-frame-options|content-security-policy)`)},
+	// Idempotencia y deduplicación: un fallo aquí duplica o pierde operaciones
+	// (cobros, pedidos, llamadas) sin que ninguna prueba ordinaria lo note.
+	{"idempotencia o deduplicación", regexp.MustCompile(`(?i)(idempoten|\bdedup|on\s+conflict\s+(\([^)]*\)\s+)?do\s+nothing|\bsetnx\b|["']nx["']|\bset\b[^\n]*\bnx\b|exactly[-_ ]once)`)},
+	// Webhooks y firmas: entrada no confiable que se autentica por una firma.
+	{"webhooks o verificación de firmas", regexp.MustCompile(`(?i)(webhook|x-hub-signature|stripe-signature|x-twilio-signature|telnyx-signature|verify_?signature|timingsafeequal|compare_digest|hmac\.equal)`)},
+	// Concurrencia: carreras y bloqueos (asignación única, doble gasto, interbloqueos).
+	{"concurrencia o bloqueos", regexp.MustCompile(`(?i)(\bfor\s+(no\s+key\s+)?update\b|\bskip\s+locked\b|\bfor\s+share\b|pg_(try_)?advisory|advisory_lock|\bsync\.(rw)?mutex\b|\bredlock\b|isolation\s+level|\bserializable\b|\b(begin|start)\s+transaction\b|\bselect\s+[^\n]*\bfor\s+update)`)},
 }
 
 var reHunk = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
