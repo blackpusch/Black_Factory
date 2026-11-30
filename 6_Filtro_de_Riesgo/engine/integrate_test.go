@@ -46,6 +46,7 @@ func head(t *testing.T, dir string) string {
 }
 
 func TestIntegrateCleanAndApply(t *testing.T) {
+	t.Parallel()
 	task, repo, target := cleared(t)
 	before := head(t, repo)
 	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"git ls-files --error-unmatch README.md src/a.go"}, Now: now})
@@ -73,6 +74,7 @@ func TestIntegrateCleanAndApply(t *testing.T) {
 }
 
 func TestIntegrateTargetAdvancedUnrelated(t *testing.T) {
+	t.Parallel()
 	task, repo, target := cleared(t)
 	commitOnTarget(t, repo, map[string]string{"lib/b.go": "package b\n"})
 	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"git ls-files --error-unmatch src/a.go"}, Apply: true, Now: now})
@@ -82,6 +84,7 @@ func TestIntegrateTargetAdvancedUnrelated(t *testing.T) {
 }
 
 func TestIntegrateTogetherBreaksTarget(t *testing.T) {
+	t.Parallel()
 	task, repo, target := cleared(t)
 	before := head(t, repo)
 	// Otra tarea elimina README.md en destino; la prueba del proyecto lo necesita.
@@ -97,6 +100,7 @@ func TestIntegrateTogetherBreaksTarget(t *testing.T) {
 }
 
 func TestIntegrateOverlapRequiresRereview(t *testing.T) {
+	t.Parallel()
 	task, repo, target := cleared(t)
 	// Otra tarea añade el mismo archivo con el mismo contenido: fusión limpia,
 	// pero el archivo revisado también cambia en destino.
@@ -109,6 +113,7 @@ func TestIntegrateOverlapRequiresRereview(t *testing.T) {
 }
 
 func TestIntegrateConflict(t *testing.T) {
+	t.Parallel()
 	task, repo, target := cleared(t)
 	before := head(t, repo)
 	commitOnTarget(t, repo, map[string]string{"src/a.go": "package otro\n"})
@@ -125,6 +130,7 @@ func TestIntegrateConflict(t *testing.T) {
 }
 
 func TestIntegrateRequiresClearedGate(t *testing.T) {
+	t.Parallel()
 	task, repo, target := cleared(t)
 	if _, err := Check(task, []string{"riesgo visto por el agente"}, now); err != nil {
 		t.Fatal(err)
@@ -136,6 +142,7 @@ func TestIntegrateRequiresClearedGate(t *testing.T) {
 }
 
 func TestIntegrateUnknownTarget(t *testing.T) {
+	t.Parallel()
 	task, _, _ := cleared(t)
 	if _, err := Integrate(task, IntegrateOptions{Target: "no-existe", Now: now}); err == nil || !strings.Contains(err.Error(), "no existe") {
 		t.Fatalf("rama destino inexistente: %v", err)
@@ -143,6 +150,7 @@ func TestIntegrateUnknownTarget(t *testing.T) {
 }
 
 func TestIntegrateApplyFailureIsReported(t *testing.T) {
+	t.Parallel()
 	task, repo, target := cleared(t)
 	os.WriteFile(filepath.Join(repo, "sucio.txt"), []byte("x\n"), 0o644) // destino activo y sucio
 	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"git ls-files --error-unmatch src/a.go"}, Apply: true, Now: now})
@@ -156,6 +164,7 @@ func TestIntegrateApplyFailureIsReported(t *testing.T) {
 }
 
 func TestIntegrateRechecksGateBeforeAdvancing(t *testing.T) {
+	t.Parallel()
 	task, repo, target := cleared(t)
 	before := head(t, repo)
 	var man builder.Manifest

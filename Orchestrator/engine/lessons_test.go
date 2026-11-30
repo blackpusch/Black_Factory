@@ -50,6 +50,7 @@ func fakeTask(t *testing.T, workdir, task, project string) {
 }
 
 func TestCollectObservations(t *testing.T) {
+	t.Parallel()
 	wd := t.TempDir()
 	fakeTask(t, wd, "t1", "demo")
 	obs, err := CollectObservations(wd)
@@ -75,6 +76,7 @@ func TestCollectObservations(t *testing.T) {
 }
 
 func TestRetroScoresInCodeAndInjects(t *testing.T) {
+	t.Parallel()
 	wd := t.TempDir()
 	fakeTask(t, wd, "t1", "demo")
 	fakeTask(t, wd, "t2", "demo")
@@ -162,6 +164,7 @@ func TestRetroScoresInCodeAndInjects(t *testing.T) {
 }
 
 func TestRetroUpdatesAndContradicts(t *testing.T) {
+	t.Parallel()
 	wd := t.TempDir()
 	fakeTask(t, wd, "t1", "demo")
 	n := 0
@@ -192,6 +195,7 @@ func TestRetroUpdatesAndContradicts(t *testing.T) {
 // Las lecciones llegan a los prompts del chef, del preparador y de los revisores
 // en una ejecución real (simulada); la retro posterior ve el REWORK como «fixed».
 func TestLessonsReachPromptsAndRetroSeesRework(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("comandos POSIX en los chunks de prueba")
 	}
@@ -249,6 +253,7 @@ func TestLessonsReachPromptsAndRetroSeesRework(t *testing.T) {
 }
 
 func TestLangPacks(t *testing.T) {
+	t.Parallel()
 	root, _ := filepath.Abs(filepath.Join("..", ".."))
 	got := langPacks(root, []string{"calc/calc.go", "calc/calc_test.go", "README.md", "web/app.ts"})
 	if len(got) != 1 || !strings.HasSuffix(got[0], filepath.Join("lang", "go.md")) {
@@ -260,6 +265,7 @@ func TestLangPacks(t *testing.T) {
 }
 
 func TestRetroRespectsDiscardAndContradictsReviewer(t *testing.T) {
+	t.Parallel()
 	wd := t.TempDir()
 	fakeTask(t, wd, "t1", "demo")
 	step := 0

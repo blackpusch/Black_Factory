@@ -3,6 +3,7 @@ package approver
 import "testing"
 
 func TestAuditRepeatKeepsOutcome(t *testing.T) {
+	t.Parallel()
 	task, _, vault := fixture(t, map[string]string{"src/demo.go": "package demo\n"})
 	panel(t, task, vault, map[string]string{"quality": "- [P3] src/demo.go:1 — ejemplo de estilo — nombre del paquete"})
 	d, err := Decide(task, 0, now)

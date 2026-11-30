@@ -64,6 +64,7 @@ func emptyVault(t *testing.T) string {
 }
 
 func TestPacketTiersAndRequiredReviewers(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		files    map[string]string
@@ -103,6 +104,7 @@ func TestPacketTiersAndRequiredReviewers(t *testing.T) {
 }
 
 func TestPacketRiskZonesFromVault(t *testing.T) {
+	t.Parallel()
 	task, _ := fixture(t, map[string]string{"src/export/orders.go": "package export"})
 	vault := t.TempDir()
 	os.MkdirAll(filepath.Join(vault, "wiki"), 0o755)
@@ -126,6 +128,7 @@ func TestPacketRiskZonesFromVault(t *testing.T) {
 }
 
 func TestParseReport(t *testing.T) {
+	t.Parallel()
 	if v, f, err := ParseReport("\n[✅ LGTM]\n"); err != nil || v != VerdictLGTM || len(f) != 0 {
 		t.Fatalf("LGTM: %v %v %v", v, f, err)
 	}
@@ -157,6 +160,7 @@ func writeReport(t *testing.T, content string) string {
 }
 
 func TestSubmitAndStatus(t *testing.T) {
+	t.Parallel()
 	task, wt := fixture(t, map[string]string{"src/auth/login.go": "package auth\n"})
 	v := emptyVault(t)
 	if _, err := Submit(task, pid(t, task), RoleQuality, writeReport(t, lgtmLine), now); err == nil {
@@ -205,6 +209,7 @@ func TestSubmitAndStatus(t *testing.T) {
 }
 
 func TestUntrackedContentEntersDiffG4AndStaleness(t *testing.T) {
+	t.Parallel()
 	task, wt := fixture(t, nil)
 	v := emptyVault(t)
 	os.WriteFile(filepath.Join(wt, "conf.go"), []byte(`var dsn = "postgres://admin:hunter2@db:5432/app"`+"\n"), 0o644)
@@ -228,6 +233,7 @@ func TestUntrackedContentEntersDiffG4AndStaleness(t *testing.T) {
 }
 
 func TestBaseIsFixedEvenIfMainRepoMergesTheBranch(t *testing.T) {
+	t.Parallel()
 	task, _ := fixture(t, map[string]string{"src/auth/m.go": "package auth\n"})
 	man, _ := readManifest(task)
 	runGit(t, man.Repo, "merge", "-q", "--ff-only", "bf/x")
@@ -241,6 +247,7 @@ func TestBaseIsFixedEvenIfMainRepoMergesTheBranch(t *testing.T) {
 }
 
 func TestClassifyPathsGaps(t *testing.T) {
+	t.Parallel()
 	tier2 := []string{"src/oauth.go", "src/user_auth.go", "src/reset_password.go", "src/jwt.go", "internal/crypto/aes.go",
 		"src/csrf.go", "src/permissions.go", "db/migrate/001.rb", "alembic/versions/a.py", "Dockerfile", ".circleci/config.yml",
 		".github/actions/x/action.yml", "requirements.txt", "package.json", "go.sum", "CLAUDE.md", "0_Brain/skills/x/SKILL.md", ".claude/settings.json"}
@@ -260,6 +267,7 @@ func TestClassifyPathsGaps(t *testing.T) {
 }
 
 func TestRenameCountsSourceAndNonASCIIPaths(t *testing.T) {
+	t.Parallel()
 	task, wt := fixture(t, map[string]string{"src/auth/middleware.go": "package auth\n// check\n"})
 	man, _ := readManifest(task)
 	// La rama base del revisión es la del build: rehace la base para que el archivo esté en ella.
@@ -287,6 +295,7 @@ func TestRenameCountsSourceAndNonASCIIPaths(t *testing.T) {
 }
 
 func TestHugeDiffIsNotInlined(t *testing.T) {
+	t.Parallel()
 	task, _ := fixture(t, map[string]string{"data/big.csv": strings.Repeat("a,b,c,d,e,f,g,h\n", 40000)})
 	p, err := Packet(task, emptyVault(t), now)
 	if err != nil {
@@ -299,6 +308,7 @@ func TestHugeDiffIsNotInlined(t *testing.T) {
 }
 
 func TestSignalsFromAddedLines(t *testing.T) {
+	t.Parallel()
 	// Una cookie de sesión en un archivo de nombre inocuo sube a nivel 2.
 	task, wt := fixture(t, map[string]string{"src/app.js": "const x = 1\nres.cookie('sid', token, { httpOnly: true })\n"})
 	p, err := Packet(task, emptyVault(t), now)
@@ -332,6 +342,7 @@ func TestSignalsFromAddedLines(t *testing.T) {
 }
 
 func TestSignalsIgnoreDocsAndRemovedLines(t *testing.T) {
+	t.Parallel()
 	diff := "diff --git a/docs/guia.md b/docs/guia.md\n--- a/docs/guia.md\n+++ b/docs/guia.md\n@@ -0,0 +1 @@\n+Usamos bcrypt y cookies de sesión\n" +
 		"diff --git a/src/a.go b/src/a.go\n--- a/src/a.go\n+++ b/src/a.go\n@@ -1,2 +1,1 @@\n-res.cookie('x')\n ok\n"
 	if s, _ := ScanSignals(diff); len(s) != 0 {
@@ -343,6 +354,7 @@ func TestSignalsIgnoreDocsAndRemovedLines(t *testing.T) {
 }
 
 func TestSignalsReviewFixes(t *testing.T) {
+	t.Parallel()
 	kinds := func(code string) string {
 		d := "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -0,0 +1 @@\n+" + code + "\n"
 		sig, _ := ScanSignals(d)
@@ -396,6 +408,7 @@ func TestSignalsReviewFixes(t *testing.T) {
 }
 
 func TestPacketListsPriorFindings(t *testing.T) {
+	t.Parallel()
 	task, _ := fixture(t, map[string]string{"src/a.go": "package a\n"})
 	os.MkdirAll(filepath.Join(task, "cycle"), 0o755)
 	os.WriteFile(filepath.Join(task, "cycle", "ledger.json"), []byte(`{"next":3,"items":[
@@ -423,6 +436,7 @@ func pid(t *testing.T, task string) string {
 }
 
 func TestSubmitRequiresTheDispatchedPacket(t *testing.T) {
+	t.Parallel()
 	task, wt := fixture(t, map[string]string{"src/a.go": "package a\n"})
 	v := emptyVault(t)
 	p1, _ := Packet(task, v, now)

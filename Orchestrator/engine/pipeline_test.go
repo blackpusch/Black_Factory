@@ -161,6 +161,7 @@ func opts(repo, vault, work string, agents map[string]Agent, log *bytes.Buffer) 
 // E2E 1→6 con un REWORK real: el panel pide una corrección, entra al anillo
 // como chunk propio, el segundo panel aprueba y se integra en main.
 func TestRunEndToEndWithRework(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("comandos POSIX en los chunks de prueba")
 	}
@@ -189,6 +190,7 @@ func TestRunEndToEndWithRework(t *testing.T) {
 }
 
 func TestRunStopsOnConsulta(t *testing.T) {
+	t.Parallel()
 	repo, vault, work := setup(t)
 	agents, _ := mockFactory(t, "CONSULTA", false)
 	var log bytes.Buffer
@@ -199,6 +201,7 @@ func TestRunStopsOnConsulta(t *testing.T) {
 }
 
 func TestRunRequiresAPersonWithoutAutoDecide(t *testing.T) {
+	t.Parallel()
 	repo, vault, work := setup(t)
 	agents, _ := mockFactory(t, "FTD", false)
 	var log bytes.Buffer
@@ -210,6 +213,7 @@ func TestRunRequiresAPersonWithoutAutoDecide(t *testing.T) {
 }
 
 func TestReviewerMustBeAnotherFamily(t *testing.T) {
+	t.Parallel()
 	agents, _ := mockFactory(t, "FTD", false)
 	agents["reviewer:security"] = MockAgent{ID: "x", Fam: "familia-a"}
 	if err := CheckDistinctFamilies(agents); err == nil || !strings.Contains(err.Error(), "reviewer:security") {
@@ -218,6 +222,7 @@ func TestReviewerMustBeAnotherFamily(t *testing.T) {
 }
 
 func TestCLIAgentCommands(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, c := range []struct {
 		a    CLIAgent
@@ -249,12 +254,14 @@ func TestCLIAgentCommands(t *testing.T) {
 }
 
 func TestEditRoleRejectsExtraDirs(t *testing.T) {
+	t.Parallel()
 	if _, _, err := (CLIAgent{Provider: "codex"}).command(context.Background(), AgentRequest{Role: "chef", WorkDir: "/w", Edit: true, AddDirs: []string{"/tarea"}}); err == nil {
 		t.Fatal("un rol de edición con directorios adicionales podría escribir en ellos")
 	}
 }
 
 func TestApplyHelpersSanitize(t *testing.T) {
+	t.Parallel()
 	if inline("# Encabezado\n- [x] hecho") != "Encabezado - [ ] hecho" {
 		t.Fatalf("%q", inline("# Encabezado\n- [x] hecho"))
 	}
@@ -268,6 +275,7 @@ func TestApplyHelpersSanitize(t *testing.T) {
 }
 
 func TestASDDStopsForApprovalThenResumes(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("comandos POSIX en los chunks de prueba")
 	}
@@ -305,6 +313,7 @@ func TestASDDStopsForApprovalThenResumes(t *testing.T) {
 }
 
 func TestParseOutputUsageAndQuota(t *testing.T) {
+	t.Parallel()
 	txt, u, perr := parseOutput("claude", `{"result":"hola","is_error":false,"total_cost_usd":0.08,"usage":{"input_tokens":2,"output_tokens":4,"cache_read_input_tokens":9,"cache_creation_input_tokens":10},"modelUsage":{"claude-opus-5-5":{}}}`)
 	if txt != "hola" || u.Output != 4 || u.CostUSD != 0.08 || u.Model != "claude-opus-5-5" || perr != "" {
 		t.Fatalf("claude: %q %+v %q", txt, u, perr)
@@ -324,6 +333,7 @@ func TestParseOutputUsageAndQuota(t *testing.T) {
 }
 
 func TestQuotaRegexNoFalsePositives(t *testing.T) {
+	t.Parallel()
 	for _, msg := range []string{"API Error: 529 overloaded_error", "panic at main.go:429", "request id req_429abc failed"} {
 		if quotaErr("x", "spec", msg) != nil {
 			t.Errorf("no es cuota: %q", msg)
@@ -337,6 +347,7 @@ func TestQuotaRegexNoFalsePositives(t *testing.T) {
 }
 
 func TestAgyRejectsOversizedPrompt(t *testing.T) {
+	t.Parallel()
 	big := strings.Repeat("a", agyMaxPrompt(runtime.GOOS)+1)
 	_, _, err := CLIAgent{Provider: "agy"}.command(context.Background(), AgentRequest{Role: "reviewer:ux", WorkDir: t.TempDir(), Prompt: big})
 	if err == nil || errors.Is(err, ErrQuota) || !strings.Contains(err.Error(), "supera el máximo") {
@@ -348,6 +359,7 @@ func TestAgyRejectsOversizedPrompt(t *testing.T) {
 }
 
 func TestQuotaPausesAndFallbackResumes(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("comandos POSIX")
 	}
@@ -381,6 +393,7 @@ func TestQuotaPausesAndFallbackResumes(t *testing.T) {
 }
 
 func TestFamilyFollowsModel(t *testing.T) {
+	t.Parallel()
 	if (CLIAgent{Provider: "agy", Model: "claude-opus-5-5-high"}).Family() != FamilyAnthropic {
 		t.Fatal("agy con un modelo Claude es de la familia Anthropic")
 	}

@@ -76,6 +76,7 @@ func pipeline(t *testing.T, o opts) (task, wt string) {
 }
 
 func TestRoutes(t *testing.T) {
+	t.Parallel()
 	src := []string{"src/"}
 	cases := []struct {
 		name   string
@@ -94,6 +95,7 @@ func TestRoutes(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			task, _ := pipeline(t, c.o)
 			r, err := Check(task, nil, now)
 			if err != nil {
@@ -111,6 +113,7 @@ func TestRoutes(t *testing.T) {
 }
 
 func TestRulesExtensiveChange(t *testing.T) {
+	t.Parallel()
 	var files []string
 	for i := 0; i < MaxFastFiles+1; i++ {
 		files = append(files, fmt.Sprintf("src/pantalla%02d.tsx", i))
@@ -125,6 +128,7 @@ func TestRulesExtensiveChange(t *testing.T) {
 }
 
 func TestRulesScopeAndDocType(t *testing.T) {
+	t.Parallel()
 	p := reviewers.PacketInfo{ChangedFiles: []string{"src/a.go"}}
 	cases := []struct {
 		name    string
@@ -149,6 +153,7 @@ func TestRulesScopeAndDocType(t *testing.T) {
 }
 
 func TestRequiresCycleApproval(t *testing.T) {
+	t.Parallel()
 	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"},
 		reports: map[string]string{"quality": "- [P1] src/a.go:1 — falla — entrada vacía"}})
 	if _, err := Check(task, nil, now); err == nil || !strings.Contains(err.Error(), "REWORK") {
@@ -157,6 +162,7 @@ func TestRequiresCycleApproval(t *testing.T) {
 }
 
 func TestForcedAndApproval(t *testing.T) {
+	t.Parallel()
 	task, wt := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
 	if _, err := Approve(task, "Ana", shown(t, task), now); err == nil {
 		t.Fatal("sin gate check no se aprueba")
@@ -207,6 +213,7 @@ func TestForcedAndApproval(t *testing.T) {
 }
 
 func TestPacketTamperAndNewZones(t *testing.T) {
+	t.Parallel()
 	task, _ := pipeline(t, opts{files: map[string]string{"src/export/o.go": "package e\n"}, covers: []string{"src/"}})
 	if r, err := Check(task, nil, now); err != nil || r.Route != RouteFast {
 		t.Fatalf("%+v %v", r, err)
@@ -237,6 +244,7 @@ func TestPacketTamperAndNewZones(t *testing.T) {
 }
 
 func TestFastTrackNeedsNoApproval(t *testing.T) {
+	t.Parallel()
 	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
 	if _, err := Check(task, nil, now); err != nil {
 		t.Fatal(err)
@@ -257,6 +265,7 @@ func shown(t *testing.T, task string) Result {
 }
 
 func TestApproveBindsToShownState(t *testing.T) {
+	t.Parallel()
 	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
 	if _, err := Check(task, []string{"motivo inicial"}, now); err != nil {
 		t.Fatal(err)
@@ -275,6 +284,7 @@ func TestApproveBindsToShownState(t *testing.T) {
 }
 
 func TestWidenedCoversForcesHITL(t *testing.T) {
+	t.Parallel()
 	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
 	if r, err := Check(task, nil, now); err != nil || r.Route != RouteFast {
 		t.Fatalf("%+v %v", r, err)
@@ -294,6 +304,7 @@ func TestWidenedCoversForcesHITL(t *testing.T) {
 }
 
 func TestNarrowedCoversCountsCurrentScope(t *testing.T) {
+	t.Parallel()
 	task, _ := pipeline(t, opts{files: map[string]string{"src/secrets/k.go": "package k\n", "src/a.go": "package a\n"}, covers: []string{"src/"}})
 	var man builder.Manifest
 	raw, _ := os.ReadFile(filepath.Join(task, "build.json"))

@@ -69,6 +69,7 @@ func panel(t *testing.T, task, vault string, reports map[string]string) {
 }
 
 func TestConsolidateMergesDuplicates(t *testing.T) {
+	t.Parallel()
 	reps := []reviewers.Report{
 		{Reviewer: "security", Findings: []reviewers.Finding{
 			{Severity: "P2", File: "a.go", Line: 3, Summary: "s1", Scenario: "e1"},
@@ -89,6 +90,7 @@ func TestConsolidateMergesDuplicates(t *testing.T) {
 }
 
 func TestDecideCycleFlow(t *testing.T) {
+	t.Parallel()
 	task, wt, vault := fixture(t, map[string]string{"src/auth/login.go": "package auth\n"})
 	if _, err := Decide(task, 2, now); err == nil {
 		t.Fatal("sin paquete no se puede decidir")
@@ -167,6 +169,7 @@ func TestDecideCycleFlow(t *testing.T) {
 // Aceptación: una tarea documental de nivel 0 con una comprobación pendiente
 // indica exactamente qué falta; al completarla se aprueba sin revisores.
 func TestTierZeroIncompleteThenApproves(t *testing.T) {
+	t.Parallel()
 	b := buildtest.New(t, buildtest.Options{Files: map[string]string{"docs/guia.md": "# Guía\n"}, Covers: []string{"docs/"}})
 	b.Step(t) // la tarea queda hecha; el chunk de integración sigue pendiente
 	panel(t, b.TaskDir, b.Vault, nil)
@@ -203,6 +206,7 @@ func TestTierZeroIncompleteThenApproves(t *testing.T) {
 }
 
 func TestBlockersWinOverIncomplete(t *testing.T) {
+	t.Parallel()
 	b := buildtest.New(t, buildtest.Options{Files: map[string]string{"src/a.go": "package a\n"}, Covers: []string{"src/"}})
 	b.Step(t)
 	panel(t, b.TaskDir, b.Vault, map[string]string{"quality": "- [P1] src/a.go:1 — falla — entrada vacía da panic"})
@@ -213,6 +217,7 @@ func TestBlockersWinOverIncomplete(t *testing.T) {
 }
 
 func TestVerifyDetectsTamperedDecision(t *testing.T) {
+	t.Parallel()
 	task, _, vault := fixture(t, map[string]string{"src/a.go": "package a\n"})
 	panel(t, task, vault, map[string]string{"quality": "- [P1] src/a.go:1 — falla — entrada vacía da panic"})
 	if _, err := Decide(task, 3, now); err != nil {
@@ -248,6 +253,7 @@ func ledgerOfTask(t *testing.T, task string) Ledger {
 }
 
 func TestLedgerTracksFindingsAcrossRounds(t *testing.T) {
+	t.Parallel()
 	task, wt, vault := fixture(t, map[string]string{"src/auth/login.go": "package auth\n\nfunc Login() {}\n"})
 	panel(t, task, vault, map[string]string{
 		"security": "- [P1] src/auth/login.go:3 — Login no valida la contraseña vacía — un login vacío entra",
@@ -302,6 +308,7 @@ func TestLedgerTracksFindingsAcrossRounds(t *testing.T) {
 }
 
 func TestLedgerDisputedBlockerEscalates(t *testing.T) {
+	t.Parallel()
 	task, wt, vault := fixture(t, map[string]string{"src/a.go": "package a\n\nfunc F() {}\n"})
 	panel(t, task, vault, map[string]string{"quality": "- [P1] src/a.go:3 — F ignora el error de escritura — el archivo queda a medias"})
 	if d, err := Decide(task, 0, now); err != nil || d.Verdict != VerdictRework {
@@ -322,6 +329,7 @@ func TestLedgerDisputedBlockerEscalates(t *testing.T) {
 }
 
 func TestLedgerFalsePositiveNotRaisedAgainApproves(t *testing.T) {
+	t.Parallel()
 	task, wt, vault := fixture(t, map[string]string{"src/a.go": "package a\n"})
 	panel(t, task, vault, map[string]string{"quality": "- [P1] src/a.go:1 — falta validar — entrada vacía"})
 	Decide(task, 0, now)
@@ -342,6 +350,7 @@ func TestLedgerFalsePositiveNotRaisedAgainApproves(t *testing.T) {
 }
 
 func TestLedgerReviewFixes(t *testing.T) {
+	t.Parallel()
 	task, wt, vault := fixture(t, map[string]string{"src/a.go": "package a\n\nfunc F() {}\n", "src/b.go": "package a\n"})
 	panel(t, task, vault, map[string]string{"quality": "- [P1] src/a.go:3 — F ignora el error de escritura — el archivo queda a medias"})
 	Decide(task, 0, now)
@@ -370,6 +379,7 @@ func TestLedgerReviewFixes(t *testing.T) {
 }
 
 func TestLedgerSameLineDifferentDefectIsNew(t *testing.T) {
+	t.Parallel()
 	l := Ledger{Next: 2, Items: []LedgerItem{{ID: "F-001", Outcome: OutcomeIrrelevant, OutcomeCycle: 1,
 		Observations: []Observation{{Cycle: 1, Severity: "P3", File: "a.go", Line: 40, Summary: "nombre de variable poco claro"}}}}}
 	it := &Item{Severity: "P1", File: "a.go", Line: 40, Summary: "consulta SQL concatenada con la entrada del usuario"}
@@ -380,6 +390,7 @@ func TestLedgerSameLineDifferentDefectIsNew(t *testing.T) {
 }
 
 func TestEscalationIsTerminalWithinTheSameCycle(t *testing.T) {
+	t.Parallel()
 	task, _, vault := fixture(t, map[string]string{"src/a.go": "package a\n"})
 	panel(t, task, vault, map[string]string{"quality": "- [P1] src/a.go:1 — falla — entrada vacía da panic"})
 	if d, err := Decide(task, 1, now); err != nil || d.Verdict != VerdictEscalate {
@@ -397,6 +408,7 @@ func TestEscalationIsTerminalWithinTheSameCycle(t *testing.T) {
 }
 
 func TestTaskLockSerializesWriters(t *testing.T) {
+	t.Parallel()
 	task, _, vault := fixture(t, map[string]string{"src/a.go": "package a\n"})
 	panel(t, task, vault, map[string]string{"quality": "[✅ LGTM]"})
 	unlock, err := lockTask(task)
@@ -416,6 +428,7 @@ func TestTaskLockSerializesWriters(t *testing.T) {
 }
 
 func TestReworkRunsInsideTheRing(t *testing.T) {
+	t.Parallel()
 	b := buildtest.Built(t, buildtest.Options{Files: map[string]string{"src/a.txt": "uno\n"}, Covers: []string{"src/"}})
 	panel(t, b.TaskDir, b.Vault, map[string]string{"quality": "- [P1] src/a.txt:1 — falta la segunda línea — el consumidor espera dos líneas"})
 	if d, err := Decide(b.TaskDir, 0, now); err != nil || d.Verdict != VerdictRework {

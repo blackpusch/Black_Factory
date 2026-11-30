@@ -125,6 +125,7 @@ func fillChunks(t *testing.T, taskDir string, cmds map[string]string) {
 }
 
 func TestFTD_TaskReadyGengisEvidence_EndToEnd(t *testing.T) {
+	t.Parallel()
 	vault, repo := newVault(t), newRepo(t)
 	doc := readyFTD(t, vault)
 	tasks := filepath.Join(t.TempDir(), "gengis_task")
@@ -230,6 +231,7 @@ func TestFTD_TaskReadyGengisEvidence_EndToEnd(t *testing.T) {
 }
 
 func TestASDD_PlanRequiresApprovedSpecAndStaysBound(t *testing.T) {
+	t.Parallel()
 	vault, repo := newVault(t), newRepo(t)
 	wi := triagedWI(t, map[string]string{"authorizes_change": "yes", "scope_size": "large",
 		"decisions_interdependent": "false", "affected_paths": "[src/export/]"}, "Formato del total — condiciona: el test del CSV")
@@ -296,6 +298,7 @@ func TestASDD_PlanRequiresApprovedSpecAndStaysBound(t *testing.T) {
 }
 
 func TestTaskRefusesBadInputs(t *testing.T) {
+	t.Parallel()
 	vault, repo := newVault(t), newRepo(t)
 	doc := readyFTD(t, vault)
 	if _, err := Task(TaskOptions{DocPath: doc, Repo: t.TempDir(), TasksRoot: t.TempDir(), WorktreeRoot: t.TempDir(), Now: now}); err == nil {
@@ -315,6 +318,7 @@ func TestTaskRefusesBadInputs(t *testing.T) {
 }
 
 func TestTaskRejectsExistingBranchAndRecordsBuildBranch(t *testing.T) {
+	t.Parallel()
 	vault, repo := newVault(t), newRepo(t)
 	doc := readyFTD(t, vault)
 	cur, _ := exec.Command("git", "-C", repo, "branch", "--show-current").Output()
@@ -333,6 +337,7 @@ func TestTaskRejectsExistingBranchAndRecordsBuildBranch(t *testing.T) {
 }
 
 func TestTaskRollsBackOnFailure(t *testing.T) {
+	t.Parallel()
 	vault, repo := newVault(t), newRepo(t)
 	doc := readyFTD(t, vault)
 	notDir := filepath.Join(t.TempDir(), "archivo")
@@ -377,6 +382,7 @@ func taskFor(t *testing.T, checklist string) (doc string, res TaskResult) {
 }
 
 func TestEvidenceDuplicateTaskTextsGoToTheRightTask(t *testing.T) {
+	t.Parallel()
 	doc, res := taskFor(t, "- [ ] A — a\n- [ ] A — b")
 	writeState(t, res.TaskDir, []ring.Chunk{{ID: "01_a", Status: ring.StatusPending}, doneChunk("02_a", "echo b"), {ID: "03_integracion"}}, nil)
 	if _, err := Evidence(res.TaskDir); err != nil {
@@ -389,6 +395,7 @@ func TestEvidenceDuplicateTaskTextsGoToTheRightTask(t *testing.T) {
 }
 
 func TestEvidenceRequiresGateAndBlocksG4(t *testing.T) {
+	t.Parallel()
 	doc, res := taskFor(t, "- [ ] A — a")
 	writeState(t, res.TaskDir, []ring.Chunk{doneChunk("01_a", "cat /Users/alguien/secreto.txt"), {ID: "02_integracion"}}, nil)
 	if _, err := Evidence(res.TaskDir); err == nil || !strings.Contains(err.Error(), "G4") {
@@ -402,6 +409,7 @@ func TestEvidenceRequiresGateAndBlocksG4(t *testing.T) {
 }
 
 func TestEvidenceReportsUnmatchedAndHandlesResplit(t *testing.T) {
+	t.Parallel()
 	doc, res := taskFor(t, "- [ ] A — a\n- [ ] B — b")
 	// Tarea editada a mano tras build task: el chunk DONE no tiene a quién marcar → error, no silencio.
 	raw, _ := os.ReadFile(doc)
@@ -431,6 +439,7 @@ func TestEvidenceReportsUnmatchedAndHandlesResplit(t *testing.T) {
 }
 
 func TestPlanSpecPathMustMatchSpecID(t *testing.T) {
+	t.Parallel()
 	vault := newVault(t)
 	wi := triagedWI(t, map[string]string{"authorizes_change": "yes", "scope_size": "large", "decisions_interdependent": "false", "affected_paths": "[src/]"}, "Formato — condiciona: el test")
 	spec, _ := specwriter.New(specwriter.NewOptions{WorkItemPath: wi, Vault: vault, Project: "pedidos", Now: now})
@@ -450,6 +459,7 @@ func TestPlanSpecPathMustMatchSpecID(t *testing.T) {
 }
 
 func TestReadyIgnoresAngleTextInDescriptionAndChecksDuplicateIDs(t *testing.T) {
+	t.Parallel()
 	_, res := taskFor(t, "- [ ] Escapar <HTML> en la salida — la salida no contiene <SCRIPT>")
 	fillChunks(t, res.TaskDir, map[string]string{"01_escapar-html-en-la-salida": "true", "02_integracion": "true"})
 	if issues := Ready(res.TaskDir); len(issues) > 0 {
@@ -462,6 +472,7 @@ func TestReadyIgnoresAngleTextInDescriptionAndChecksDuplicateIDs(t *testing.T) {
 }
 
 func TestTaskFromKeepsPriorWorkAndReviewBase(t *testing.T) {
+	t.Parallel()
 	vault, repo := newVault(t), newRepo(t)
 	main, _ := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
 	// Trabajo previo en otra rama (p. ej. la de un FTD promovido).
@@ -499,6 +510,7 @@ func TestTaskFromKeepsPriorWorkAndReviewBase(t *testing.T) {
 }
 
 func TestIDWidthKeepsOrder(t *testing.T) {
+	t.Parallel()
 	if idWidth(9) != 2 || idWidth(99) != 2 || idWidth(100) != 3 {
 		t.Fatal("ancho de ID")
 	}

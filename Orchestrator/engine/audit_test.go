@@ -64,6 +64,7 @@ func TestAuditUserConfig(t *testing.T) {
 }
 
 func TestAuditEnvNamesOnly(t *testing.T) {
+	t.Parallel()
 	benign := []string{"CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000", "MAX_THINKING_TOKENS=1", "CLAUDE_CODE_MESSAGING_TOKEN=x", "CLAUDE_CODE_SESSION_ID=y", "PATH=/bin", "HOME=/h"}
 	if fs := AuditEnv(benign); len(fs) != 0 {
 		t.Fatalf("falsos positivos: %+v", fs)

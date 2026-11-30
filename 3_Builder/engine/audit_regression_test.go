@@ -8,6 +8,7 @@ import (
 )
 
 func TestAuditAdjacentResplits(t *testing.T) {
+	t.Parallel()
 	man := Manifest{Chunks: []ManifestChunk{{ID: "A"}, {ID: "B"}}}
 	state := ring.State{Replaced: []ring.Chunk{{ID: "A"}, {ID: "B"}},
 		Chunks: []ring.Chunk{{ID: "A1"}, {ID: "A2"}, {ID: "B1"}, {ID: "B2"}}}
@@ -21,6 +22,7 @@ func TestAuditAdjacentResplits(t *testing.T) {
 }
 
 func TestResplitLineageFromReplanEvents(t *testing.T) {
+	t.Parallel()
 	man := Manifest{Chunks: []ManifestChunk{{ID: "01_a"}, {ID: "02_b"}}}
 	st := ring.State{
 		Replaced: []ring.Chunk{{ID: "01_a"}, {ID: "02_b"}, {ID: "x2"}},
