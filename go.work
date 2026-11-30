@@ -1,0 +1,13 @@
+go 1.26.0
+
+use (
+	./0_Brain/engine
+	./1_Intake/engine
+	./2_Spec_Writer/engine
+	./3_Builder/engine
+	./4_Revisores/engine
+	./5_Cycle_Approver/engine
+	./6_Filtro_de_Riesgo/engine
+	./GengiSWAP/engine
+	./Orchestrator/engine
+)

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -58,7 +59,10 @@ type AgentResult struct {
 // ErrQuota indica que el proveedor rechazó la petición por cuota o límite de uso.
 var ErrQuota = errors.New("cuota o límite de uso agotado")
 
-var reQuota = regexp.MustCompile(`(?i)(quota|rate.?limit|usage limit|limit reached|too many requests|\b429\b|credit balance|insufficient.?credit|resets? in|resets? \d|hit your .{0,30}limit|out of credits|overloaded)`)
+// No incluye «overloaded» (529): una sobrecarga es pasajera y no debe pausar
+// la ejecución ni gastar el respaldo. Un 429 suelto tampoco basta (puede ser un
+// número de línea o un ID): debe ir precedido de status/http/error/code.
+var reQuota = regexp.MustCompile(`(?i)(quota|rate.?limit|usage limit|limit reached|too many requests|\b(?:status|http|error|code)\b[ :=]*429\b|credit balance|insufficient.?credit|resets? in|resets? \d|hit your .{0,30}limit|out of credits)`)
 
 // quotaErr envuelve un mensaje de error del proveedor como ErrQuota si lo es.
 func quotaErr(name, role, msg string) error {
@@ -166,6 +170,12 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 		// Sin --mode, el modo sin terminal deniega automáticamente cualquier
 		// escritura: es el modo de solo lectura. (--mode plan no responde: escribe
 		// un plan en un archivo aparte.)
+		// agy no lee el prompt de stdin: va como argumento, con un tope por debajo
+		// del límite del sistema (Linux: 128 KiB por argumento; Windows: ~32 K
+		// caracteres para toda la línea de comandos).
+		if n, max := len(req.Prompt), agyMaxPrompt(runtime.GOOS); n > max {
+			return nil, "", fmt.Errorf("%s: el prompt (%d bytes) supera el máximo que agy admite como argumento en %s (%d bytes); usa claude o codex para este rol", req.Role, n, runtime.GOOS, max)
+		}
 		args = []string{"-p", req.Prompt, "--output-format", "json", "--settings", AgyIsolationSettings}
 		if req.Edit {
 			args = append(args, "--mode", "accept-edits")
@@ -190,6 +200,14 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = req.WorkDir
 	return cmd, stdin, nil
+}
+
+// agyMaxPrompt es el tamaño máximo del prompt que se pasa a agy como argumento.
+func agyMaxPrompt(goos string) int {
+	if goos == "windows" {
+		return 30_000 // deja margen para el resto de argumentos
+	}
+	return 120 * 1024
 }
 
 // ClaudeIsolationFlags aísla a claude -p de los MCP, hooks y skills del usuario.

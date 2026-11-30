@@ -20,7 +20,8 @@ Repositorio oficial: `https://github.com/blackpusch/Black_Factory`
 
 ## Núcleo `GengiSWAP/` (`gengis`) y Separación Operativa
 
-- `GengiSWAP/`: Protocolos v2 (`gengis_swap_common.md`, `gengis_swap_prep_protocol.md`, `gengis_swap_chef_protocol.md`), plantillas `v1` (`templates/`) y motor determinista en **Go 1.24** (`GengiSWAP/engine/`, módulo `gengiswap/ring`).
+- `GengiSWAP/`: Protocolos v2 (`gengis_swap_common.md`, `gengis_swap_prep_protocol.md`, `gengis_swap_chef_protocol.md`), plantillas `v1` (`templates/`) y motor determinista en Go (`GengiSWAP/engine/`, módulo `gengiswap/ring`, admite Go 1.24).
+- **Versión de Go:** el resto de módulos y la CI usan **Go 1.26**. El `go.work` de la raíz agrupa los nueve módulos `*/engine` para compilar y probar contra el código local sin depender de los `replace`.
 - [`Docs/PROYECTO_TUNGSTENO.md`](Docs/PROYECTO_TUNGSTENO.md): Referencia técnica del motor `gengis`.
 - **Artefactos privados / locales (ignorados en `.gitignore`):**
   - `0_Brain/vault/`, `0_Brain/brain` (`brain.exe` en Windows) y archivos `*.db` (`Opción i`).
@@ -45,6 +46,13 @@ go build -o ..\gengis.exe .\cmd\gengis
 ```
 
 ### macOS / Linux
+
+Para comprobar los nueve módulos de una vez desde la raíz (gracias a `go.work`):
+
+```bash
+CGO_ENABLED=0 go vet ./GengiSWAP/engine/... ./0_Brain/engine/... ./1_Intake/engine/... ./2_Spec_Writer/engine/... \
+  ./3_Builder/engine/... ./4_Revisores/engine/... ./5_Cycle_Approver/engine/... ./6_Filtro_de_Riesgo/engine/... ./Orchestrator/engine/...
+```
 
 Los motores son multiplataforma (`runner_unix.go` ejecuta los comandos de verificación con `sh -c`). En Unix los binarios se compilan sin extensión (`GengiSWAP/gengis`, `0_Brain/brain`, ambos ignorados en `.gitignore`):
 

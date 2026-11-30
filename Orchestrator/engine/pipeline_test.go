@@ -323,6 +323,30 @@ func TestParseOutputUsageAndQuota(t *testing.T) {
 	}
 }
 
+func TestQuotaRegexNoFalsePositives(t *testing.T) {
+	for _, msg := range []string{"API Error: 529 overloaded_error", "panic at main.go:429", "request id req_429abc failed"} {
+		if quotaErr("x", "spec", msg) != nil {
+			t.Errorf("no es cuota: %q", msg)
+		}
+	}
+	for _, msg := range []string{"HTTP 429", "status: 429", "error 429 Too Many Requests", "Rate limit exceeded"} {
+		if !errors.Is(quotaErr("x", "spec", msg), ErrQuota) {
+			t.Errorf("es cuota: %q", msg)
+		}
+	}
+}
+
+func TestAgyRejectsOversizedPrompt(t *testing.T) {
+	big := strings.Repeat("a", agyMaxPrompt(runtime.GOOS)+1)
+	_, _, err := CLIAgent{Provider: "agy"}.command(context.Background(), AgentRequest{Role: "reviewer:ux", WorkDir: t.TempDir(), Prompt: big})
+	if err == nil || errors.Is(err, ErrQuota) || !strings.Contains(err.Error(), "supera el máximo") {
+		t.Fatalf("un prompt demasiado grande para agy debe rechazarse con un error claro: %v", err)
+	}
+	if agyMaxPrompt("windows") >= 32_767 {
+		t.Fatal("en Windows el tope debe quedar por debajo de 32 767 caracteres")
+	}
+}
+
 func TestQuotaPausesAndFallbackResumes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("comandos POSIX")
