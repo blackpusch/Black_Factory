@@ -58,8 +58,12 @@ func workdirProject(workdir string) string {
 }
 
 // MigrateLegacyEvents pasa el events.jsonl de un workdir (versiones anteriores)
-// a la telemetría central, añadiendo el proyecto a cada evento que no lo lleve;
-// el archivo antiguo queda como events.jsonl.migrado. Devuelve los eventos migrados.
+// a la telemetría central, añadiendo el proyecto a cada evento que no lo lleve.
+// Es todo o nada: los eventos y una marca con el origen se escriben de una vez
+// (archivo temporal + rename) y el origen solo se renombra a events.jsonl.migrado
+// tras confirmar la copia. Si algo falla, devuelve el error sin tocar el origen;
+// si se interrumpe entre la copia y el renombrado, el reintento ve la marca y no
+// duplica. Devuelve los eventos migrados.
 func MigrateLegacyEvents(workdir, telemetry, project string) (int, error) {
 	if workdir == "" || telemetry == "" {
 		return 0, nil
@@ -68,18 +72,22 @@ func MigrateLegacyEvents(workdir, telemetry, project string) (int, error) {
 	if a, b := filepath.Clean(legacy), filepath.Clean(telemetry); strings.EqualFold(a, b) {
 		return 0, nil
 	}
-	f, err := os.Open(legacy)
+	raw, err := os.ReadFile(legacy)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
+	source, err := filepath.Abs(legacy)
+	if err != nil {
+		return 0, err
+	}
 	if project == "" {
 		project = workdirProject(workdir)
 	}
-	n := 0
-	sc := bufio.NewScanner(f)
+	var lines [][]byte
+	sc := bufio.NewScanner(strings.NewReader(string(raw)))
 	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
 	for sc.Scan() {
 		var ev map[string]any
@@ -89,12 +97,81 @@ func MigrateLegacyEvents(workdir, telemetry, project string) (int, error) {
 		if _, ok := ev["project"]; !ok && project != "" {
 			ev["project"] = project
 		}
-		appendEvent(telemetry, ev)
-		n++
+		js, err := json.Marshal(ev)
+		if err != nil {
+			return 0, err
+		}
+		lines = append(lines, js)
 	}
-	f.Close()
 	if err := sc.Err(); err != nil {
-		return n, err
+		return 0, err
 	}
-	return n, os.Rename(legacy, legacy+".migrado")
+
+	telemetryMu.Lock()
+	defer telemetryMu.Unlock()
+	current, err := os.ReadFile(telemetry)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, err
+	}
+	if !migratedBefore(current, source) {
+		marker, _ := json.Marshal(map[string]any{"stage": "migracion-telemetria", "source": source, "events": len(lines)})
+		var buf []byte
+		buf = append(buf, current...)
+		if len(buf) > 0 && buf[len(buf)-1] != '\n' {
+			buf = append(buf, '\n')
+		}
+		for _, l := range lines {
+			buf = append(append(buf, l...), '\n')
+		}
+		buf = append(append(buf, marker...), '\n')
+		if err := writeFileAtomic(telemetry, buf); err != nil {
+			return 0, err
+		}
+	}
+	if err := os.Rename(legacy, legacy+".migrado"); err != nil {
+		return 0, err
+	}
+	return len(lines), nil
+}
+
+// migratedBefore: la telemetría ya tiene la marca de migración de ese origen.
+func migratedBefore(telemetry []byte, source string) bool {
+	sc := bufio.NewScanner(strings.NewReader(string(telemetry)))
+	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
+	for sc.Scan() {
+		if !strings.Contains(sc.Text(), "migracion-telemetria") {
+			continue
+		}
+		var ev struct {
+			Stage, Source string
+		}
+		if json.Unmarshal(sc.Bytes(), &ev) == nil && ev.Stage == "migracion-telemetria" && ev.Source == source {
+			return true
+		}
+	}
+	return false
+}
+
+// writeFileAtomic escribe en un temporal del mismo directorio, sincroniza y renombra.
+func writeFileAtomic(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".events-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }

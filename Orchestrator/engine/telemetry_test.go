@@ -34,6 +34,38 @@ no es json
 	}
 }
 
+// Si no se puede escribir el destino, la migración falla sin tocar el origen;
+// al reintentar, los eventos entran una sola vez. Si se interrumpe tras la copia
+// (sin renombrar el origen), el reintento no duplica.
+func TestMigrateLegacyEventsIsAllOrNothing(t *testing.T) {
+	t.Parallel()
+	wd := t.TempDir()
+	os.WriteFile(filepath.Join(wd, "events.jsonl"), []byte(`{"role":"chef","actor":"codex","project":"p"}`+"\n"+`{"role":"spec","actor":"claude","project":"p"}`+"\n"), 0o644)
+	dir := t.TempDir()
+	blocked := filepath.Join(dir, "telemetria") // un archivo donde debería haber un directorio
+	os.WriteFile(blocked, []byte("x"), 0o644)
+	central := filepath.Join(blocked, "events.jsonl")
+	if n, err := MigrateLegacyEvents(wd, central, ""); err == nil || n != 0 {
+		t.Fatalf("un destino que no se puede escribir es un error: %d %v", n, err)
+	}
+	if _, err := os.Stat(filepath.Join(wd, "events.jsonl")); err != nil {
+		t.Fatalf("el origen no se toca si la copia falla: %v", err)
+	}
+	os.Remove(blocked)
+	if n, err := MigrateLegacyEvents(wd, central, ""); err != nil || n != 2 {
+		t.Fatalf("el reintento migra: %d %v", n, err)
+	}
+	// Simula una interrupción entre la copia y el renombrado del origen.
+	os.Rename(filepath.Join(wd, "events.jsonl.migrado"), filepath.Join(wd, "events.jsonl"))
+	if _, err := MigrateLegacyEvents(wd, central, ""); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(central)
+	if c := strings.Count(string(raw), `"role":"chef"`); c != 1 {
+		t.Fatalf("los eventos entran una sola vez (%d):\n%s", c, raw)
+	}
+}
+
 func TestStatsFiltersByProject(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "events.jsonl")
