@@ -217,11 +217,17 @@ func TestIntegrateDiagnosesFailuresInCleanCopies(t *testing.T) {
 	flaky := "n=$(cat '" + counter + "' 2>/dev/null || echo 0); echo $((n+1)) > '" + counter + "'; [ $n -ge 1 ] || { echo '--- FAIL: TestAzar (0.01s)'; exit 1; }"
 	regression := "! test -f src/a.go"                        // pasa en la base; el cambio añade src/a.go
 	stateful := "test -f .marca || { touch .marca; exit 1; }" // falla la primera vez en cada copia nueva
-	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{flaky, regression, "false", stateful}, Apply: true, Now: now})
+	// Falla en ambas versiones, pero por pruebas distintas: TestA en la base, TestB con el cambio.
+	aToB := "if test -f src/a.go; then echo '--- FAIL: TestB (0.02s)'; else echo '--- FAIL: TestA (0.01s)'; fi; exit 1"
+	// Falla por la misma prueba en ambas (con distinta duración): preexistente.
+	same := "if test -f src/a.go; then d=0.02s; else d=0.01s; fi; echo \"--- FAIL: TestViejo ($d)\"; exit 1"
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{flaky, regression, "false", stateful, aToB, same}, Apply: true, Now: now})
 	if err != nil || in.Ready || in.Applied || head(t, repo) != before {
 		t.Fatalf("con comprobaciones fallidas no se integra: %+v %v", in, err)
 	}
-	want := map[string]string{flaky: DiagFlaky, regression: DiagRegression, "false": DiagPreexisting, stateful: DiagPreexisting}
+	// Sin líneas de fallo no se puede atribuir: indeterminada, no «preexistente».
+	want := map[string]string{flaky: DiagFlaky, regression: DiagRegression, "false": DiagUndetermined, stateful: DiagUndetermined,
+		aToB: DiagRegression, same: DiagPreexisting}
 	for _, c := range in.Checks {
 		if w, ok := want[c.Command]; ok && c.Diagnosis != w {
 			t.Errorf("`%s`: diagnóstico %q, esperaba %q", c.Command, c.Diagnosis, w)
@@ -233,7 +239,8 @@ func TestIntegrateDiagnosesFailuresInCleanCopies(t *testing.T) {
 		t.Fatalf("se conserva la salida original del fallo: %+v", in.Checks[0])
 	}
 	md, _ := os.ReadFile(filepath.Join(task, "gate", "integration.md"))
-	for _, w := range []string{"regresión", "preexistente", "intermitente o indeterminada", "--- FAIL: TestAzar"} {
+	for _, w := range []string{"regresión", "preexistente", "intermitente o indeterminada", "causa indeterminada", "--- FAIL: TestAzar",
+		"con el cambio fallan además: --- FAIL: TestB"} {
 		if !strings.Contains(string(md), w) {
 			t.Fatalf("el informe debe explicar cada diagnóstico (falta %q):\n%s", w, md)
 		}

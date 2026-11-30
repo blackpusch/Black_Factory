@@ -28,6 +28,8 @@ type CheckResult struct {
 	// Diagnosis clasifica un fallo al repetirlo en copias limpias (ver
 	// 6_Filtro_de_Riesgo): regresion, preexistente, intermitente o reproducible.
 	Diagnosis string `json:"diagnosis,omitempty"`
+	// DiagnosisNote concreta el diagnóstico (p. ej. qué pruebas fallan solo con el cambio).
+	DiagnosisNote string `json:"diagnosis_note,omitempty"`
 }
 
 // Reverification registra los comandos de verificación de la tarea ejecutados

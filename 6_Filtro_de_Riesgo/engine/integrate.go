@@ -369,6 +369,9 @@ func renderIntegration(in Integration) string {
 				diag = " (" + diagnosisLabel[c.Diagnosis] + ")"
 			}
 			fmt.Fprintf(&b, "- %s: `%s` → %d%s\n", c.Chunk, c.Command, c.ExitCode, diag)
+			if c.DiagnosisNote != "" {
+				fmt.Fprintf(&b, "  - %s\n", strings.ReplaceAll(c.DiagnosisNote, "`", "'"))
+			}
 			for _, f := range c.Failures {
 				fmt.Fprintf(&b, "  - fallo: `%s`\n", strings.ReplaceAll(f, "`", "'"))
 			}
