@@ -20,7 +20,7 @@ __pycache__/
 Thumbs.db
 .DS_Store
 
-# 0_Brain: bóveda privada de procesos/proyectos e índices locales (Opción i: untracked por defecto)
+# 0_Brain, 1_Intake y 2_Spec_Writer: bóveda privada, runtime operativo e índices/binarios locales (Opción i: untracked por defecto)
 0_Brain/vault/
 0_Brain/brain.exe
 0_Brain/brain
@@ -47,3 +47,7 @@ goldfish_review_report.md
 5_Cycle_Approver/cycle
 6_Filtro_de_Riesgo/gate
 Orchestrator/bf
+
+# Borradores y reportes temporales de EGM (antes de aprobar en Docs/designs/)
+.dev/docs/
+*_DRIFT_REPORT.md

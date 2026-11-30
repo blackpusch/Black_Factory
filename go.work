@@ -10,4 +10,5 @@ use (
 	./6_Filtro_de_Riesgo/engine
 	./GengiSWAP/engine
 	./Orchestrator/engine
+	./pkg/bfcore
 )

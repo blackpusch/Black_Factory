@@ -27,15 +27,15 @@ jobs:
           git config --global user.email ci@example.invalid
           git config --global user.name ci
           git config --global init.defaultBranch main
-      - name: vet y tests de los nueve módulos
+      - name: vet y tests de los diez módulos
         shell: bash
         run: |
           set -uo pipefail
           # Todos los módulos, aunque uno falle, para ver todos los fallos de una vez.
           failed=()
-          for m in GengiSWAP 0_Brain 1_Intake 2_Spec_Writer 3_Builder 4_Revisores 5_Cycle_Approver 6_Filtro_de_Riesgo Orchestrator; do
+          for m in pkg/bfcore GengiSWAP/engine 0_Brain/engine 1_Intake/engine 2_Spec_Writer/engine 3_Builder/engine 4_Revisores/engine 5_Cycle_Approver/engine 6_Filtro_de_Riesgo/engine Orchestrator/engine; do
             echo "::group::$m"
-            if ! (cd "$m/engine" && go vet ./... && go test -count=1 ./...); then
+            if ! (cd "$m" && go vet ./... && go test -count=1 ./...); then
               failed+=("$m")
               echo "::error::$m: vet o tests fallan"
             fi
@@ -60,6 +60,6 @@ jobs:
         run: |
           set -euo pipefail
           go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
-          for m in GengiSWAP 0_Brain 1_Intake 2_Spec_Writer 3_Builder 4_Revisores 5_Cycle_Approver 6_Filtro_de_Riesgo Orchestrator; do
-            (cd "$m/engine" && "$(go env GOPATH)/bin/govulncheck" ./...)
+          for m in pkg/bfcore GengiSWAP/engine 0_Brain/engine 1_Intake/engine 2_Spec_Writer/engine 3_Builder/engine 4_Revisores/engine 5_Cycle_Approver/engine 6_Filtro_de_Riesgo/engine Orchestrator/engine; do
+            (cd "$m" && "$(go env GOPATH)/bin/govulncheck" ./...)
           done

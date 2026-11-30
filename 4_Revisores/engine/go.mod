@@ -10,6 +10,7 @@ require (
 )
 
 require (
+	blackfactory/pkg/bfcore v0.0.0 // indirect
 	blackfactory/specwriter v0.0.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
@@ -30,3 +31,5 @@ replace (
 	blackfactory/specwriter => ../../2_Spec_Writer/engine
 	gengiswap/ring => ../../GengiSWAP/engine
 )
+
+replace blackfactory/pkg/bfcore => ../../pkg/bfcore

@@ -1,6 +1,7 @@
 package brain
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,17 +54,37 @@ func TestApplyLogsSuccessOnlyAfterIndex(t *testing.T) {
 	if _, err := ApplyUpdate(v, ApplyOptions{ProposalPath: res.ProposalPath}); err == nil {
 		t.Fatal("un fallo de indexación debe devolverse")
 	}
-	logRaw, _ := os.ReadFile(filepath.Join(v, "log.md"))
-	if strings.Contains(string(logRaw), "[APPLY]") {
-		t.Fatalf("no debe registrarse éxito sin índice:\n%s", logRaw)
+	okLines := func() int {
+		raw, _ := os.ReadFile(filepath.Join(v, "log.md"))
+		n := 0
+		for _, ln := range strings.Split(string(raw), "\n") {
+			if strings.Contains(ln, "status=OK") && strings.Contains(ln, "target=wiki/nota.md") {
+				n++
+			}
+		}
+		return n
+	}
+	if okLines() != 0 {
+		t.Fatal("no debe registrarse éxito sin índice")
+	}
+	// Con el índice aún roto, el reintento recupera el journal pero tampoco registra éxito.
+	if _, err := ApplyUpdate(v, ApplyOptions{ProposalPath: res.ProposalPath}); err == nil || okLines() != 0 {
+		t.Fatalf("la recuperación no debe registrar éxito sin índice: %v (líneas OK: %d)", err, okLines())
 	}
 	os.Remove(filepath.Join(v, ".index"))
-	if _, err := ApplyUpdate(v, ApplyOptions{ProposalPath: res.ProposalPath}); err != nil {
+	// Con el índice reparado, el reintento completa la operación (recuperación hacia
+	// adelante del journal) y la da por aplicada.
+	if _, err := ApplyUpdate(v, ApplyOptions{ProposalPath: res.ProposalPath}); err != nil && !errors.Is(err, ErrProposalAlreadyApplied) {
 		t.Fatal(err)
 	}
-	logRaw, _ = os.ReadFile(filepath.Join(v, "log.md"))
-	if strings.Count(string(logRaw), "[APPLY]") != 1 {
-		t.Fatalf("un solo éxito tras el reintento:\n%s", logRaw)
+	if okLines() != 1 {
+		t.Fatalf("un solo éxito tras el reintento: %d", okLines())
+	}
+	if _, err := os.Stat(filepath.Join(v, ".brain-journal.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("el journal debe eliminarse al completar: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(v, ".index", "brain.db")); err != nil {
+		t.Fatalf("el índice debe existir tras completar: %v", err)
 	}
 }
 
@@ -74,5 +95,20 @@ func TestProposalNamesAreReserved(t *testing.T) {
 	id2, p2, err2 := allocateProposalPath(dir, "wiki/n.md")
 	if err1 != nil || err2 != nil || id1 == id2 || p1 == p2 {
 		t.Fatalf("%s %s %v %v", id1, id2, err1, err2)
+	}
+}
+
+// La allowlist admite los documentos de la tubería en projects/<p>/{ftd,specs,plans}/
+// y sigue rechazando otras subcarpetas, profundidades y nombres inválidos.
+func TestAllowlistProjectDocs(t *testing.T) {
+	for _, ok := range []string{"projects/app.md", "projects/app/ftd/cambio-de-prueba.md", "projects/app/specs/export.md", "projects/app/plans/export.md"} {
+		if !isAllowedCanonicalTarget(ok) {
+			t.Errorf("debe admitirse: %s", ok)
+		}
+	}
+	for _, bad := range []string{"projects/app/otros/x.md", "projects/app/ftd/sub/x.md", "projects/app/ftd.md", "projects/App/ftd/x.md", "projects/app/ftd/X Y.md", "projects/app/ftd/con.md", "projects/app/ftd/x.txt"} {
+		if isAllowedCanonicalTarget(bad) {
+			t.Errorf("debe rechazarse: %s", bad)
+		}
 	}
 }
