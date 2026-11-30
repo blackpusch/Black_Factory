@@ -39,8 +39,8 @@ func (s *statRow) add(ev map[string]any) {
 }
 
 // Stats resume el consumo de los agentes registrado en events.jsonl: por
-// proveedor/modelo y por rol.
-func Stats(path string, w io.Writer) error {
+// proveedor/modelo y por rol. Con project, solo los eventos de ese proyecto.
+func Stats(path, project string, w io.Writer) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -53,6 +53,9 @@ func Stats(path string, w io.Writer) error {
 	for sc.Scan() {
 		var ev map[string]any
 		if json.Unmarshal(sc.Bytes(), &ev) != nil {
+			continue
+		}
+		if p, _ := ev["project"].(string); project != "" && p != project {
 			continue
 		}
 		role, _ := ev["role"].(string)

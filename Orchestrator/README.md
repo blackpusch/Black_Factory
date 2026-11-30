@@ -35,9 +35,10 @@ paquete con ID, ciclos, filtro de riesgo).
 
 ## Consumo y cuota
 
-- Cada invocación usa el modo JSON de su CLI y registra en `events.jsonl` los
-  tokens (entrada, salida, caché, razonamiento) y el coste en USD cuando la CLI
-  lo informa (claude). `bf stats <workdir>` lo resume por agente y por rol.
+- Cada invocación usa el modo JSON de su CLI y registra en la telemetría de la
+  factoría los tokens (entrada, salida, caché, razonamiento) y el coste en USD
+  cuando la CLI lo informa (claude). `bf stats [--project p]` lo resume por
+  agente y por rol, de todos los proyectos o de uno.
 - **Cuota agotada a mitad de un paso:** `bf` reconoce el error («quota»,
   «rate limit», «resets in»…). Si el rol tiene un respaldo válido, sigue con él;
   si no, guarda la ejecución en `paused-quota` (con la etapa desde la que
@@ -73,15 +74,38 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   termina en `ready`; con `--target` hace falta al menos un `--test` (si no,
   termina en `needs-action`, código 3).
 
-## Estado y telemetría (`--workdir`, por defecto `<repo>/../<repo>.blackfactory`)
+## Estado (`--workdir`, por defecto `<repo>/../<repo>.blackfactory`)
 
 - `wi/`, `gengis/gengis_task/`, `worktrees/`: artefactos de los motores.
 - `runs/<WI>.json`: registro de la ejecución (para `bf resume`).
-- `events.jsonl`: un evento por etapa y por invocación de agente (rol, agente,
-  resultado, duración): la base para medir intervenciones, ciclos y lead time.
 - `retro.json`: contabilidad de `bf retro` (qué observaciones de este repositorio
   ya se procesaron). Las lecciones no viven aquí: están en la bóveda (ver abajo),
   así que borrar el workdir no las pierde.
+
+## Telemetría (`--telemetry`, por defecto `Orchestrator/telemetria/events.jsonl`)
+
+- Un único `events.jsonl` para toda la factoría, ignorado por git: un evento
+  por etapa y por invocación de agente (proyecto, rol, agente, resultado,
+  duración, tokens), la base para medir intervenciones, ciclos y lead time.
+- Vive fuera de los workdirs, que se borran al terminar con un repositorio. No
+  es conocimiento, así que tampoco va a la bóveda.
+- El `events.jsonl` de un workdir de versiones anteriores se migra solo en la
+  siguiente `bf run`, `resume` o `retro` (queda como `events.jsonl.migrado`).
+
+## Integración
+
+- `gate integrate` integra **un solo commit** por tarea (squash), con el título
+  del documento y el commit revisado de origen; `--keep-history` conserva los
+  commits del anillo.
+- Al integrar, cierra el documento de la tarea: añade la evidencia de la
+  integración y, en un FTD, lo pasa a `done` con `verified_head` al commit
+  integrado.
+- Ejecuta primero las pruebas del proyecto (preparan el entorno del worktree de
+  la fusión) y repite una vez la comprobación que falla: si al repetirla pasa,
+  la marca como **intermitente** (no se integra, pero el informe no culpa al
+  cambio). Cada comprobación fallida lleva sus líneas de fallo.
+- `bf resume` desde una parada en la integración no repite los revisores si la
+  aprobación del ciclo sigue valiendo para el código actual.
 
 ## Lecciones aprendidas (`bf retro`)
 
@@ -91,8 +115,10 @@ Orchestrator/bf retro [--vault 0_Brain/vault] --pin L-003        # o --discard /
 ```
 
 - `bf retro` recoge observaciones deterministas de las tareas terminadas del
-  workdir (QA que falló, entregas fuera de alcance, hallazgos corregidos o
-  descartados) y un agente barato las agrupa en lecciones («cuando X → haz Y»).
+  workdir (QA que falló, con la prueba que falló; entregas fuera de alcance;
+  hallazgos corregidos o descartados; y lo que una persona corrigió de lo
+  revisado al integrarlo) y un agente barato las agrupa en lecciones
+  («cuando X → haz Y»).
   La confianza la calcula bf a partir de la evidencia, no el modelo.
 - Las lecciones son conocimiento de la factoría: viven en la bóveda de `0_Brain`,
   en `wiki/bf-lecciones.md` (tabla legible y bloque de datos), y solo se escriben

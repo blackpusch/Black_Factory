@@ -342,6 +342,7 @@ func lessonsBlock(ls []Lesson) string {
 // RetroOptions configura bf retro.
 type RetroOptions struct {
 	Vault      string // bóveda de 0_Brain: dónde viven las lecciones
+	Telemetry  string // events.jsonl de la factoría (vacío: <workdir>/events.jsonl)
 	WorkDir    string // workdir del repositorio: tareas, telemetría y contabilidad de la retro
 	Agent      Agent
 	MaxRetries int
@@ -382,6 +383,9 @@ func Retro(ctx context.Context, o RetroOptions) (RetroResult, error) {
 		o.MaxRetries = 2
 	}
 	if _, err := MigrateLegacyLessons(o.Vault, o.WorkDir); err != nil {
+		return res, err
+	}
+	if _, err := MigrateLegacyEvents(o.WorkDir, o.Telemetry, ""); err != nil {
 		return res, err
 	}
 	st, err := LoadLessons(o.Vault, o.WorkDir)
@@ -608,9 +612,9 @@ func logEvent(o RetroOptions, r AgentResult, err error) {
 		"duration_ms": r.Duration.Milliseconds(), "role": "retro", "family": o.Agent.Family(), "model": u.Model,
 		"tokens_in": u.Input, "tokens_out": u.Output, "tokens_cache_read": u.CacheRead, "tokens_cache_write": u.CacheWrite,
 		"tokens_reasoning": u.Reasoning, "cost_usd": u.CostUSD}
-	js, _ := json.Marshal(ev)
-	if f, ferr := os.OpenFile(filepath.Join(o.WorkDir, "events.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); ferr == nil {
-		fmt.Fprintln(f, string(js))
-		f.Close()
+	path := o.Telemetry
+	if path == "" {
+		path = filepath.Join(o.WorkDir, "events.jsonl")
 	}
+	appendEvent(path, ev)
 }

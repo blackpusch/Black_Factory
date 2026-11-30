@@ -51,3 +51,6 @@ Orchestrator/bf
 # Borradores y reportes temporales de EGM (antes de aprobar en Docs/designs/)
 .dev/docs/
 *_DRIFT_REPORT.md
+
+# Telemetría de bf (events.jsonl de todos los proyectos): operativa y local
+Orchestrator/telemetria/

@@ -49,7 +49,8 @@ type Options struct {
 	Repo        string // repositorio destino
 	Vault       string // bóveda de 0_Brain
 	Project     string // proyecto en la bóveda
-	WorkDir     string // estado de bf: wi/, gengis/gengis_task, worktrees/, events.jsonl
+	WorkDir     string // estado de bf: wi/, gengis/gengis_task, worktrees/, runs/
+	Telemetry   string // events.jsonl de la factoría (por defecto DefaultTelemetry)
 	Author      string
 	Target      string   // rama destino para gate integrate (vacío = no integrar)
 	Tests       []string // pruebas del proyecto para gate integrate
@@ -110,6 +111,9 @@ func (o *Options) defaults() error {
 	if o.Project == "" {
 		o.Project = "default"
 	}
+	if o.Telemetry == "" {
+		o.Telemetry = DefaultTelemetry(o.FactoryRoot)
+	}
 	for _, r := range RequiredRoles {
 		if o.Agents[r] == nil {
 			return fmt.Errorf("falta el agente del rol %s", r)
@@ -123,22 +127,14 @@ func (o *Options) defaults() error {
 
 func (r *run) logf(format string, a ...any) { fmt.Fprintf(r.o.Log, "[bf] "+format+"\n", a...) }
 
-// event añade una línea a events.jsonl (telemetría por etapa).
+// event añade un evento a la telemetría de la factoría (por etapa y por agente).
 func (r *run) event(stage, actor, outcome string, d time.Duration, extra map[string]any) {
-	ev := map[string]any{"ts": r.o.Now().Format(time.RFC3339), "work_item": filepath.Base(r.res.WorkItem), "stage": stage,
+	ev := map[string]any{"ts": r.o.Now().Format(time.RFC3339), "project": r.o.Project, "work_item": filepath.Base(r.res.WorkItem), "stage": stage,
 		"actor": actor, "outcome": outcome, "duration_ms": d.Milliseconds()}
 	for k, v := range extra {
 		ev[k] = v
 	}
-	js, _ := json.Marshal(ev)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	f, err := os.OpenFile(filepath.Join(r.o.WorkDir, "events.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	f.Write(append(js, '\n'))
+	appendEvent(r.o.Telemetry, ev)
 }
 
 func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string, error) {
@@ -211,6 +207,9 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	}
 	if strings.TrimSpace(o.Request) == "" {
 		return Result{}, errors.New("falta la petición")
+	}
+	if _, err := MigrateLegacyEvents(o.WorkDir, o.Telemetry, o.Project); err != nil {
+		return Result{}, err
 	}
 	for _, d := range []string{"wi", "gengis/gengis_task", "worktrees"} {
 		if err := os.MkdirAll(filepath.Join(o.WorkDir, filepath.FromSlash(d)), 0o755); err != nil {
@@ -683,6 +682,9 @@ func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
 	}
 	if rec.Project != "" {
 		o.Project = rec.Project
+	}
+	if _, err := MigrateLegacyEvents(o.WorkDir, o.Telemetry, o.Project); err != nil {
+		return Result{}, err
 	}
 	r := &run{o: o, res: rec.Result}
 	if rec.Stage == StagePaused {

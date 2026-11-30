@@ -155,7 +155,7 @@ func setup(t *testing.T) (repo, vault, work string) {
 func opts(repo, vault, work string, agents map[string]Agent, log *bytes.Buffer) Options {
 	root, _ := filepath.Abs(filepath.Join("..", ".."))
 	return Options{FactoryRoot: root, Request: "Añade la línea dos a src/a.txt", Title: "Linea dos", Repo: repo, Vault: vault, Project: "demo",
-		WorkDir: work, Target: "main", Tests: []string{"test -f src/a.txt"}, AutoDecide: true, Agents: agents, EnforceDistinct: true,
+		WorkDir: work, Telemetry: filepath.Join(work, "events.jsonl"), Target: "main", Tests: []string{"test -f src/a.txt"}, AutoDecide: true, Agents: agents, EnforceDistinct: true,
 		Now: func() time.Time { return fixedNow }, Log: log}
 }
 
@@ -180,6 +180,9 @@ func TestRunEndToEndWithRework(t *testing.T) {
 		t.Fatalf("main debe tener la corrección integrada: %q", got)
 	}
 	ev, _ := os.ReadFile(filepath.Join(work, "events.jsonl"))
+	if !strings.Contains(string(ev), `"project":"demo"`) {
+		t.Fatalf("cada evento lleva su proyecto:\n%s", ev)
+	}
 	for _, w := range []string{`"stage":"1_Intake"`, `"stage":"5_Cycle_Approver"`, `"outcome":"REWORK"`, `"outcome":"APPROVE"`, `"stage":"6_Filtro_de_Riesgo"`} {
 		if !strings.Contains(string(ev), w) {
 			t.Fatalf("falta %s en events.jsonl:\n%s", w, ev)
