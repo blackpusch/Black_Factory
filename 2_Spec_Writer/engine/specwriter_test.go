@@ -410,7 +410,7 @@ func TestFTDCarriesIndependentDecisions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(p, "/ftd/") {
+	if !strings.Contains(filepath.ToSlash(p), "/ftd/") {
 		t.Fatalf("una decisión independiente no abre ASDD: %s", p)
 	}
 	raw, _ := os.ReadFile(p)

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -171,7 +172,11 @@ func TestIntegrateRechecksGateBeforeAdvancing(t *testing.T) {
 	raw, _ := os.ReadFile(filepath.Join(task, "build.json"))
 	json.Unmarshal(raw, &man)
 	// Una "prueba" que, mientras corre, cambia el worktree revisado (el filtro deja de valer).
-	sneaky := "printf '// cambio\\n' >> '" + filepath.Join(man.Worktree, "src", "a.go") + "'"
+	targetFile := filepath.Join(man.Worktree, "src", "a.go")
+	sneaky := "printf '// cambio\\n' >> '" + targetFile + "'"
+	if runtime.GOOS == "windows" {
+		sneaky = `echo // cambio>> "` + targetFile + `"` // cmd.exe
+	}
 	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{sneaky}, Apply: true, Now: now})
 	if err == nil || in.Applied || head(t, repo) != before {
 		t.Fatalf("un cambio durante las pruebas debe impedir el avance: %+v %v", in, err)

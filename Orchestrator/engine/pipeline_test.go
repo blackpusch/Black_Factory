@@ -307,7 +307,7 @@ func TestASDDStopsForApprovalThenResumes(t *testing.T) {
 	}
 	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
 	res2, err := Resume(context.Background(), o, rec)
-	if err != nil || res2.Stage != StageIntegrated || !strings.Contains(res2.Doc, "/plans/") {
+	if err != nil || res2.Stage != StageIntegrated || !strings.Contains(filepath.ToSlash(res2.Doc), "/plans/") {
 		t.Fatalf("resume: %+v %v\n%s", res2, err, log.String())
 	}
 }
