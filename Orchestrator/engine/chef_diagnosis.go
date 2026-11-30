@@ -71,3 +71,43 @@ func chefDiagnosis(worktree string, c ring.Chunk) string {
 	b.WriteString("Corrige la causa de ese fallo; no repitas lo que ya pasaba.")
 	return b.String()
 }
+
+// docSections devuelve el título y las secciones indicadas de un documento
+// markdown (cada una hasta el siguiente «## »). Si no encuentra ninguna, el
+// documento entero: mejor un prompt largo que uno sin el porqué del cambio.
+func docSections(doc string, headings ...string) string {
+	lines := strings.Split(doc, "\n")
+	var out []string
+	for _, l := range lines {
+		if strings.HasPrefix(l, "# ") {
+			out = append(out, l, "")
+			break
+		}
+	}
+	found := false
+	for _, h := range headings {
+		start := -1
+		for i, l := range lines {
+			if strings.TrimSpace(l) == h {
+				start = i
+				break
+			}
+		}
+		if start < 0 {
+			continue
+		}
+		found = true
+		end := len(lines)
+		for i := start + 1; i < len(lines); i++ {
+			if strings.HasPrefix(lines[i], "## ") {
+				end = i
+				break
+			}
+		}
+		out = append(out, lines[start:end]...)
+	}
+	if !found {
+		return doc
+	}
+	return strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
+}

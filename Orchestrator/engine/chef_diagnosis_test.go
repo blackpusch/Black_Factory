@@ -116,3 +116,64 @@ func TestChefPromptCarriesDiagnosisAndTelemetry(t *testing.T) {
 		}
 	}
 }
+
+const sampleFTD = "---\nid: ftd-x\n---\n# Deduplicación\n\n## Intent\n\nPOR-QUÉ-DEL-CAMBIO\n\n## Scope\n\nALCANCE-AUTORIZADO\n\n## Checklist\n\n- [ ] tarea A\n\n## Evidence\n\nEVIDENCIA-ACUMULADA-ENORME\n\n## Next\n\nSIGUIENTE\n"
+
+// En un reintento el prompt conserva el porqué y el alcance, el chunk y el
+// último feedback, pero no la evidencia acumulada ni el historial completo; la
+// telemetría registra su tamaño para medir el ahorro.
+func TestChefRetryPromptIsTrimmed(t *testing.T) {
+	t.Parallel()
+	dir, base, commit := chefRepo(t)
+	taskDir := t.TempDir()
+	os.MkdirAll(filepath.Join(taskDir, "chunks"), 0o755)
+	os.WriteFile(filepath.Join(taskDir, "chunks", "02_docs.md"), []byte("# chunk CRITERIO-DE-ACEPTACION"), 0o644)
+	os.WriteFile(filepath.Join(taskDir, "index.md"), []byte("Puede modificar: docs/"), 0o644)
+	doc := filepath.Join(t.TempDir(), "ftd.md")
+	os.WriteFile(doc, []byte(sampleFTD), 0o644)
+	var prompts []string
+	chef := MockAgent{ID: "chef", Fn: func(req AgentRequest) (string, error) { prompts = append(prompts, req.Prompt); return "", nil }}
+	tel := filepath.Join(t.TempDir(), "events.jsonl")
+	r := &run{o: Options{Agents: map[string]Agent{"chef": chef}, Telemetry: tel, Log: io.Discard, Now: time.Now, Project: "demo"},
+		res: Result{TaskDir: taskDir, Doc: doc}}
+	man := builder.Manifest{Worktree: dir}
+
+	// Primer intento: documento entero.
+	if err := r.chef(t.Context(), man, ring.Chunk{ID: "02_docs"}); err != nil {
+		t.Fatal(err)
+	}
+	// Tercer intento, con dos feedbacks acumulados.
+	retry := failedChunk(base, commit)
+	retry.Feedback = []string{"FEEDBACK-ANTIGUO", "FEEDBACK-RECIENTE"}
+	if err := r.chef(t.Context(), man, retry); err != nil {
+		t.Fatal(err)
+	}
+	first, again := prompts[0], prompts[1]
+	if !strings.Contains(first, "EVIDENCIA-ACUMULADA-ENORME") {
+		t.Fatal("el primer intento lleva el documento entero")
+	}
+	for _, w := range []string{"POR-QUÉ-DEL-CAMBIO", "ALCANCE-AUTORIZADO", "CRITERIO-DE-ACEPTACION", "Puede modificar: docs/", "FEEDBACK-RECIENTE", "antes fallaron 1 intento", "Diagnóstico del intento 1"} {
+		if !strings.Contains(again, w) {
+			t.Errorf("el reintento debe conservar %q", w)
+		}
+	}
+	for _, w := range []string{"EVIDENCIA-ACUMULADA-ENORME", "SIGUIENTE", "FEEDBACK-ANTIGUO"} {
+		if strings.Contains(again, w) {
+			t.Errorf("el reintento no repite %q", w)
+		}
+	}
+	if ev, _ := os.ReadFile(tel); strings.Count(string(ev), `"prompt_bytes":`) != 2 {
+		t.Fatalf("cada llamada registra el tamaño de su prompt:\n%s", ev)
+	}
+}
+
+func TestDocSectionsFallsBackToWholeDoc(t *testing.T) {
+	t.Parallel()
+	plan := "# Plan\n\n## Tareas\n\n- [ ] a\n"
+	if got := docSections(plan, "## Intent", "## Scope"); got != plan {
+		t.Fatalf("sin esas secciones, el documento entero: %q", got)
+	}
+	if got := docSections(sampleFTD, "## Intent", "## Scope"); !strings.HasPrefix(got, "# Deduplicación") || strings.Contains(got, "## Evidence") {
+		t.Fatalf("título, Intent y Scope: %q", got)
+	}
+}

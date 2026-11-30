@@ -538,9 +538,19 @@ func (r *run) chef(ctx context.Context, man builder.Manifest, c ring.Chunk) erro
 	chunkRaw, _ := os.ReadFile(filepath.Join(r.res.TaskDir, "chunks", c.ID+".md"))
 	indexRaw, _ := os.ReadFile(filepath.Join(r.res.TaskDir, "index.md"))
 	docRaw, _ := os.ReadFile(r.res.Doc)
+	retry := len(c.Attempts) > 0
+	if retry {
+		// Sesión nueva sin memoria: el porqué (Intent, Scope) sigue; la evidencia
+		// acumulada, Next y la lista de tareas (ya en el chunk y el índice), no.
+		docRaw = []byte(docSections(string(docRaw), "## Intent", "## Scope"))
+	}
 	fb := ""
-	if len(c.Feedback) > 0 {
+	switch {
+	case len(c.Feedback) == 1 || (!retry && len(c.Feedback) > 0):
 		fb = "\n\nFeedback de intentos anteriores (corrígelo):\n- " + strings.Join(c.Feedback, "\n- ")
+	case len(c.Feedback) > 1:
+		// El diagnóstico cubre el último fallo; del historial basta el último feedback.
+		fb = fmt.Sprintf("\n\nFeedback del último intento (corrígelo; antes fallaron %d intento(s) más):\n- %s", len(c.Feedback)-1, c.Feedback[len(c.Feedback)-1])
 	}
 	diag := chefDiagnosis(man.Worktree, c)
 	fb += diag

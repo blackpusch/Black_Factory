@@ -166,7 +166,7 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 	u := res.Usage
 	extra := map[string]any{"role": role, "family": a.Family(), "model": u.Model,
 		"tokens_in": u.Input, "tokens_out": u.Output, "tokens_cache_read": u.CacheRead, "tokens_cache_write": u.CacheWrite,
-		"tokens_reasoning": u.Reasoning, "cost_usd": u.CostUSD}
+		"tokens_reasoning": u.Reasoning, "cost_usd": u.CostUSD, "prompt_bytes": len(req.Prompt)}
 	for k, v := range req.Meta {
 		extra[k] = v
 	}
