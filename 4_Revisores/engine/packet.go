@@ -307,9 +307,13 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 		fmt.Fprintf(&b, "- %s\n", f)
 	}
 	if len(p.Signals) > 0 {
-		b.WriteString("\n## Operaciones sensibles en el código añadido\n\n")
+		b.WriteString("\n## Operaciones sensibles en el código añadido o eliminado\n\n")
 		for _, sg := range p.Signals {
-			fmt.Fprintf(&b, "- %s:%d (%s): `%s`\n", sg.File, sg.Line, sg.Kind, strings.ReplaceAll(sg.Text, "`", "'"))
+			kind := sg.Kind
+			if sg.Removed {
+				kind += ", ELIMINADA: línea de la versión anterior"
+			}
+			fmt.Fprintf(&b, "- %s:%d (%s): `%s`\n", sg.File, sg.Line, kind, strings.ReplaceAll(sg.Text, "`", "'"))
 		}
 		if p.SignalsCapped {
 			fmt.Fprintf(&b, "- … hay más señales sin listar (máximo %d por tipo y archivo, %d en total): revisa el diff completo\n", MaxSignalsPerKindFile, MaxSignals)

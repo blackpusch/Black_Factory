@@ -341,12 +341,13 @@ func TestSignalsFromAddedLines(t *testing.T) {
 	}
 }
 
-func TestSignalsIgnoreDocsAndRemovedLines(t *testing.T) {
+func TestSignalsIgnoreDocsButCountRemovedLines(t *testing.T) {
 	t.Parallel()
-	diff := "diff --git a/docs/guia.md b/docs/guia.md\n--- a/docs/guia.md\n+++ b/docs/guia.md\n@@ -0,0 +1 @@\n+Usamos bcrypt y cookies de sesión\n" +
+	diff := "diff --git a/docs/guia.md b/docs/guia.md\n--- a/docs/guia.md\n+++ b/docs/guia.md\n@@ -1 +1 @@\n-Antes: bcrypt\n+Usamos bcrypt y cookies de sesión\n" +
 		"diff --git a/src/a.go b/src/a.go\n--- a/src/a.go\n+++ b/src/a.go\n@@ -1,2 +1,1 @@\n-res.cookie('x')\n ok\n"
-	if s, _ := ScanSignals(diff); len(s) != 0 {
-		t.Fatalf("ni la documentación ni las líneas borradas cuentan: %+v", s)
+	s, _ := ScanSignals(diff)
+	if len(s) != 1 || !s[0].Removed || s[0].File != "src/a.go" || s[0].Line != 1 || s[0].Kind != "sesión o cookie" {
+		t.Fatalf("la documentación no cuenta (ni añadida ni borrada); una línea sensible borrada sí, con su línea anterior: %+v", s)
 	}
 	if tier, _, _, _ := classify([]string{"src/app.js"}, nil, nil, []Signal{{Kind: "pagos", File: "src/app.js", Line: 3}}); tier != 2 {
 		t.Fatal("una señal sube a nivel 2")
@@ -507,5 +508,29 @@ func TestSignalsIdempotencyWebhooksAndConcurrency(t *testing.T) {
 	plain := "diff --git a/s.ts b/s.ts\n+++ b/s.ts\n@@ -1,1 +1,3 @@\n+const total = items.reduce((a, b) => a + b, 0)\n+export function update(user) { return { ...user, name } }\n+// actualiza la tabla de precios\n"
 	if sig, _ := ScanSignals(plain); len(sig) != 0 {
 		t.Errorf("falsos positivos: %+v", sig)
+	}
+}
+
+// Retirar un control de acceso de un archivo de nombre ordinario convoca a
+// seguridad: quitar una protección es tan sensible como añadirla.
+func TestRemovingAccessControlRequiresSecurity(t *testing.T) {
+	t.Parallel()
+	diff := "diff --git a/src/routes.js b/src/routes.js\n--- a/src/routes.js\n+++ b/src/routes.js\n@@ -10,4 +10,3 @@ router.delete('/users/:id', async (req, res) => {\n" +
+		"   const user = req.user\n-  if (!hasPermission(user, 'users:delete')) return res.status(403).end()\n   await db.users.delete(req.params.id)\n   res.status(204).end()\n"
+	sig, _ := ScanSignals(diff)
+	if len(sig) != 1 || !sig[0].Removed || sig[0].Kind != "control de acceso" || sig[0].File != "src/routes.js" || sig[0].Line != 11 {
+		t.Fatalf("señal de control de acceso eliminado (src/routes.js:11 en la versión anterior): %+v", sig)
+	}
+	tier, reasons, _, req := classify([]string{"src/routes.js"}, nil, nil, sig)
+	if tier != 2 || strings.Join(req, ",") != "security,quality" {
+		t.Fatalf("retirar un control de acceso exige seguridad y calidad: tier %d %v", tier, req)
+	}
+	if !strings.Contains(strings.Join(reasons, "|"), "ELIMINADA del código (control de acceso): src/routes.js:11 (versión anterior)") {
+		t.Fatalf("el motivo debe decir que se eliminó: %v", reasons)
+	}
+	// Un archivo borrado entero también cuenta, con su ruta anterior.
+	gone := "diff --git a/src/auth/guard.js b/src/auth/guard.js\ndeleted file mode 100644\n--- a/src/auth/guard.js\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-const ok = jwt.verify(token, key)\n-module.exports = ok\n"
+	if s, _ := ScanSignals(gone); len(s) == 0 || !s[0].Removed || s[0].File != "src/auth/guard.js" {
+		t.Fatalf("un archivo borrado aporta sus señales eliminadas: %+v", s)
 	}
 }
