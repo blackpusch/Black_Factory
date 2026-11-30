@@ -157,6 +157,40 @@ func TestIntegrateUnknownTarget(t *testing.T) {
 
 // Una prueba que falla y, repetida sobre el mismo código, pasa, es intermitente:
 // no se integra, pero el informe lo dice en vez de culpar al cambio.
+// Por defecto se integra un solo commit (no los «intento N» de la tarea), con el
+// título del documento; repetir detecta que ya está integrada. KeepHistory
+// conserva los commits con un merge --no-ff.
+func TestIntegrateSquashesByDefault(t *testing.T) {
+	t.Parallel()
+	gitOut := func(dir string, args ...string) string {
+		out, _ := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
+		return strings.TrimSpace(string(out))
+	}
+	task, repo, target := cleared(t)
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"git ls-files --error-unmatch src/a.go"}, Apply: true, Now: now})
+	if err != nil || !in.Applied {
+		t.Fatalf("%+v %v", in, err)
+	}
+	if parents := strings.Fields(gitOut(repo, "rev-list", "--parents", "-n", "1", "HEAD")); len(parents) != 2 {
+		t.Fatalf("un solo commit con un único padre, no un merge: %v", parents)
+	}
+	if msg := gitOut(repo, "log", "-1", "--format=%B"); !strings.Contains(msg, "Integrado por Black Factory") || strings.HasPrefix(msg, "Integra ") {
+		t.Fatalf("el mensaje lleva el título del documento y su origen:\n%s", msg)
+	}
+	if again, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"true"}, Apply: true, Now: now}); err != nil || !again.AlreadyMerged {
+		t.Fatalf("repetir debe detectar que ya está integrada (squash): %+v %v", again, err)
+	}
+
+	task2, repo2, target2 := cleared(t)
+	in2, err := Integrate(task2, IntegrateOptions{Target: target2, Tests: []string{"true"}, Apply: true, KeepHistory: true, Now: now})
+	if err != nil || !in2.Applied {
+		t.Fatalf("%+v %v", in2, err)
+	}
+	if parents := strings.Fields(gitOut(repo2, "rev-list", "--parents", "-n", "1", "HEAD")); len(parents) != 3 {
+		t.Fatalf("KeepHistory: merge con dos padres: %v", parents)
+	}
+}
+
 func TestIntegrateFlagsFlakyChecks(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {

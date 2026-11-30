@@ -215,6 +215,7 @@ func cmdIntegrate(args []string, e env) int {
 	fs := flag.NewFlagSet("integrate", flag.ContinueOnError)
 	fs.SetOutput(e.errOut)
 	target := fs.String("target", "", "rama destino (p. ej. main)")
+	keepHistory := fs.Bool("keep-history", false, "conserva los commits de la tarea (merge --no-ff) en lugar de integrar un solo commit")
 	var tests multi
 	fs.Var(&tests, "test", "prueba del proyecto sobre el resultado de la fusión (repetible)")
 	apply := fs.Bool("apply", false, "si todo pasa, avanzar la rama destino")
@@ -223,7 +224,7 @@ func cmdIntegrate(args []string, e env) int {
 		fmt.Fprintln(e.errOut, `uso: gate integrate <dir-tarea> --target <rama> [--test "cmd"]... [--apply] [--json]`)
 		return exitUsage
 	}
-	in, err := riskgate.Integrate(pos[0], riskgate.IntegrateOptions{Target: *target, Tests: tests, Apply: *apply, Now: e.now()})
+	in, err := riskgate.Integrate(pos[0], riskgate.IntegrateOptions{Target: *target, Tests: tests, Apply: *apply, KeepHistory: *keepHistory, Now: e.now()})
 	if errors.Is(err, riskgate.ErrNotCleared) {
 		fmt.Fprintln(e.errOut, "error:", err)
 		return exitPending
