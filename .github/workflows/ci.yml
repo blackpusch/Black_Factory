@@ -32,12 +32,21 @@ jobs:
       - name: vet y tests de los nueve módulos
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          # Todos los módulos, aunque uno falle, para ver todos los fallos de una vez.
+          failed=()
           for m in GengiSWAP 0_Brain 1_Intake 2_Spec_Writer 3_Builder 4_Revisores 5_Cycle_Approver 6_Filtro_de_Riesgo Orchestrator; do
             echo "::group::$m"
-            (cd "$m/engine" && go vet ./... && go test -count=1 ./...)
+            if ! (cd "$m/engine" && go vet ./... && go test -count=1 ./...); then
+              failed+=("$m")
+              echo "::error::$m: vet o tests fallan"
+            fi
             echo "::endgroup::"
           done
+          if [ ${#failed[@]} -gt 0 ]; then
+            echo "Módulos con fallos: ${failed[*]}"
+            exit 1
+          fi
 
   vulncheck:
     runs-on: ubuntu-latest
