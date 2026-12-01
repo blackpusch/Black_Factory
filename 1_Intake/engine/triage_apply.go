@@ -49,7 +49,7 @@ func Triage(path, vault string, now time.Time) (TriageResult, []Issue, error) {
 			}
 			return res, nil, fmt.Errorf("leyendo zonas de riesgo: %w", err)
 		}
-		res.RiskZones = MatchRiskZones(zones, wi.AffectedPaths)
+		res.RiskZones = MatchRiskZones(zones, wi.Project, wi.AffectedPaths)
 	}
 	updated, err := SetFrontmatter(wi.Raw, []string{"status", "lane", "lane_reason", "risk_zones", "triaged_at"}, map[string]string{
 		"status":      StatusTriaged,

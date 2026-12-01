@@ -87,7 +87,7 @@ func TestRoutes(t *testing.T) {
 		{"código acotado", opts{files: map[string]string{"src/export.go": "package x\n"}, covers: src}, RouteFast, ""},
 		{"nota P2 no bloquea", opts{files: map[string]string{"src/export.go": "package x\n"}, covers: src, reports: map[string]string{"quality": "- [P2] src/export.go:1 — pulir — mensaje"}}, RouteFast, ""},
 		{"nivel 2 (auth)", opts{files: map[string]string{"src/auth/login.go": "package a\n"}, covers: src}, RouteHITL, "nivel de riesgo 2"},
-		{"zona de riesgo", opts{files: map[string]string{"src/export/o.go": "package e\n"}, covers: src, zones: "| `RZ-9` | `p` | `src/export/` | `ALTO` | PR | x |\n"}, RouteHITL, "RZ-9"},
+		{"zona de riesgo", opts{files: map[string]string{"src/export/o.go": "package e\n"}, covers: src, zones: "| `RZ-9` | `app` | `src/export/` | `ALTO` | PR | x |\n"}, RouteHITL, "RZ-9"},
 		{"cookie de sesión en ruta inocua", opts{files: map[string]string{"src/app.js": "res.cookie('sid', token)\n"}, covers: src}, RouteHITL, "sesión o cookie): src/app.js:1"},
 		{"base de datos", opts{files: map[string]string{"src/db/query.go": "package db\n"}, covers: src}, RouteHITL, "G3"},
 		{"fuera de alcance", opts{files: map[string]string{"src/a.go": "package a\n"}, covers: src, extra: map[string]string{"tools/b.go": "package b\n"}}, RouteHITL, "tools/b.go"},
@@ -224,7 +224,16 @@ func TestPacketTamperAndNewZones(t *testing.T) {
 	json.Unmarshal(raw, &p)
 	rz := filepath.Join(p.Vault, "wiki", "risk_zones.md")
 	orig, _ := os.ReadFile(rz)
-	os.WriteFile(rz, append(orig, []byte("| `RZ-7` | `p` | `src/export/` | `ALTO` | PR | x |\n")...), 0o644)
+	// La fila va dentro de la tabla del catálogo (tras la última zona), no al final del archivo.
+	lines := strings.Split(string(orig), "\n")
+	last := 0
+	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), "| `RZ-") {
+			last = i
+		}
+	}
+	lines = append(lines[:last+1], append([]string{"| `RZ-7` | `app` | `src/export/` | `ALTO` | PR | x |"}, lines[last+1:]...)...)
+	os.WriteFile(rz, []byte(strings.Join(lines, "\n")), 0o644)
 	if _, err := GetStatus(task); err == nil {
 		t.Fatal("una zona nueva debe invalidar la compuerta")
 	}

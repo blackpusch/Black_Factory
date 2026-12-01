@@ -30,6 +30,8 @@ Este documento centraliza las zonas de código, datos e infraestructura cuyo cam
 3. **Gobernanza y núcleo determinista:** [../constitution.md](../constitution.md), este archivo (`wiki/risk_zones.md`) y el motor determinista de validación/anillo (`GengiSWAP` y `0_Brain/engine/`).
 4. **Integraciones críticas e infraestructura:** configuración de despliegue, tuberías de CI/CD, puertos o reglas de aislamiento entre entornos.
 
+**Alcance de cada zona (columna Proyecto):** un nombre concreto aplica solo a ese proyecto (`black-factory` incluido); una lista separada por comas aplica a cada proyecto nombrado (p. ej. `black-factory, gengiswap`); `*` declara una zona global. Las rutas son relativas al repositorio de cada proyecto. Brain, `1_Intake` y `4_Revisores` aplican esta misma regla (`brain.RiskZoneApplies`).
+
 ## Catálogo de Zonas de Riesgo
 
 | ID | Proyecto | Rutas cubiertas (`covers_paths`) | Nivel | Compuerta obligatoria | Evidencia `G5` |

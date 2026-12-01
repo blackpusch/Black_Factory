@@ -42,7 +42,7 @@ func TestCLI_NewValidateTriageLifecycle(t *testing.T) {
 	vault := t.TempDir()
 	os.MkdirAll(filepath.Join(vault, "wiki"), 0o755)
 	os.WriteFile(filepath.Join(vault, "wiki", "risk_zones.md"),
-		[]byte("| `RZ-010` | `bf` | `src/export/` | `ALTO` | PR | x |\n"), 0o644)
+		[]byte("# Zonas\n\n## Catálogo de Zonas de Riesgo\n\n| ID | Proyecto | Rutas | Nivel | Compuerta | G5 |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n| `RZ-010` | `bf` | `src/export/` | `ALTO` | PR | x |\n"), 0o644)
 
 	// new desde archivo
 	req := filepath.Join(t.TempDir(), "peticion.md")

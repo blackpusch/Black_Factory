@@ -1,74 +1,33 @@
 package intake
 
 import (
-	"errors"
-	"os"
-	"path/filepath"
-	"regexp"
 	"sort"
-	"strings"
 
 	brain "blackfactory/brain"
 )
 
-// RiskZone es una fila del catálogo de wiki/risk_zones.md de la bóveda de 0_Brain.
-type RiskZone struct {
-	ID    string   `json:"id"`
-	Level string   `json:"level"`
-	Paths []string `json:"paths"`
-}
+// RiskZone es una zona del catálogo de 0_Brain (wiki/risk_zones.md). El lector
+// y la regla de aplicación son los de Brain (brain.LoadRiskZones,
+// brain.RiskZoneApplies): 1_Intake, 4_Revisores y Brain deciden igual para el
+// mismo proyecto y la misma ruta.
+type RiskZone = brain.RiskZoneEntry
 
-var (
-	reZoneRow  = regexp.MustCompile("^\\|\\s*`?(RZ-[A-Za-z0-9_-]+)`?\\s*\\|")
-	reBacktick = regexp.MustCompile("`([^`]+)`")
-)
-
-// LoadRiskZones lee el catálogo de zonas de riesgo de la bóveda. Si la bóveda
-// no tiene wiki/risk_zones.md devuelve una lista vacía sin error.
+// LoadRiskZones lee el catálogo de zonas de riesgo de la bóveda (vacío si no
+// existe wiki/risk_zones.md; error si la tabla está malformada).
 func LoadRiskZones(vaultRoot string) ([]RiskZone, error) {
-	raw, err := os.ReadFile(filepath.Join(vaultRoot, "wiki", "risk_zones.md"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var zones []RiskZone
-	for _, line := range strings.Split(string(raw), "\n") {
-		m := reZoneRow.FindStringSubmatch(strings.TrimSpace(line))
-		if m == nil {
-			continue
-		}
-		cols := strings.Split(strings.Trim(strings.TrimSpace(line), "|"), "|")
-		if len(cols) < 4 {
-			continue
-		}
-		z := RiskZone{ID: m[1], Level: strings.Trim(strings.TrimSpace(cols[3]), "`")}
-		for _, p := range reBacktick.FindAllStringSubmatch(cols[2], -1) {
-			z.Paths = append(z.Paths, p[1])
-		}
-		if len(z.Paths) > 0 {
-			zones = append(zones, z)
-		}
-	}
-	return zones, nil
+	return brain.LoadRiskZones(vaultRoot)
 }
 
-// MatchRiskZones devuelve los IDs de zona (ordenados) cuyas rutas cubren alguna ruta afectada.
-func MatchRiskZones(zones []RiskZone, affected []string) []string {
+// MatchRiskZones devuelve los IDs de zona (ordenados) que aplican al proyecto y
+// cubren alguna ruta afectada. Un proyecto vacío (desconocido) recibe todas.
+func MatchRiskZones(zones []RiskZone, project string, affected []string) []string {
 	seen := map[string]bool{}
-	for _, z := range zones {
-		for _, pat := range z.Paths {
-			for _, f := range affected {
-				if brain.MatchCoverPath(pat, f) {
-					seen[z.ID] = true
-				}
-			}
+	var out []string
+	for _, h := range brain.MatchRiskZones(zones, project, affected) {
+		if !seen[h.ID] {
+			seen[h.ID] = true
+			out = append(out, h.ID)
 		}
-	}
-	out := make([]string, 0, len(seen))
-	for id := range seen {
-		out = append(out, id)
 	}
 	sort.Strings(out)
 	return out

@@ -15,7 +15,7 @@ const Template = `---
 id: "{{ID}}"
 title: "{{TITLE}}"
 type: work_item
-project: black-factory
+project: "{{PROJECT}}"
 status: draft
 source: {{SOURCE}}
 created_at: "{{CREATED_AT}}"
@@ -55,6 +55,9 @@ type NewOptions struct {
 	Title   string
 	Request string
 	Source  string // cli | file
+	// Project es la identidad del proyecto destino: decide qué zonas de riesgo de
+	// 0_Brain aplican. Vacío = desconocido (aplican todas: conservador).
+	Project string
 	Now     time.Time
 }
 
@@ -92,6 +95,7 @@ func New(o NewOptions) (string, error) {
 		"{{ID}}", id,
 		"{{TITLE}}", escapeQuoted(strings.TrimSpace(o.Title)),
 		"{{SOURCE}}", o.Source,
+		"{{PROJECT}}", escapeQuoted(strings.TrimSpace(o.Project)),
 		"{{TITLE_H1}}", strings.Join(strings.Fields(o.Title), " "),
 		"{{CREATED_AT}}", o.Now.Format(time.RFC3339),
 		"{{REQUEST}}", fenceLiteral(strings.TrimSpace(o.Request)),

@@ -2,7 +2,7 @@
 id: "{{ID}}"
 title: "{{TITLE}}"
 type: work_item
-project: black-factory
+project: "{{PROJECT}}"
 status: draft
 source: {{SOURCE}}
 created_at: "{{CREATED_AT}}"

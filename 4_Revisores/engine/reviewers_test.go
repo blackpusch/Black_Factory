@@ -55,11 +55,16 @@ func fixture(t *testing.T, files map[string]string) (taskDir, wt string) {
 }
 
 // emptyVault crea una bóveda mínima con un catálogo de zonas de riesgo (sin zonas).
+// zonesCatalog es un wiki/risk_zones.md con el formato real del catálogo de 0_Brain.
+func zonesCatalog(rows ...string) []byte {
+	return []byte("# Zonas\n\n## Catálogo de Zonas de Riesgo\n\n| ID | Proyecto | Rutas | Nivel | Compuerta | G5 |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n" + strings.Join(rows, ""))
+}
+
 func emptyVault(t *testing.T) string {
 	t.Helper()
 	v := t.TempDir()
 	os.MkdirAll(filepath.Join(v, "wiki"), 0o755)
-	os.WriteFile(filepath.Join(v, "wiki", "risk_zones.md"), []byte("| ID | P | Rutas | Nivel |\n"), 0o644)
+	os.WriteFile(filepath.Join(v, "wiki", "risk_zones.md"), zonesCatalog(), 0o644)
 	return v
 }
 
@@ -108,13 +113,22 @@ func TestPacketRiskZonesFromVault(t *testing.T) {
 	task, _ := fixture(t, map[string]string{"src/export/orders.go": "package export"})
 	vault := t.TempDir()
 	os.MkdirAll(filepath.Join(vault, "wiki"), 0o755)
-	os.WriteFile(filepath.Join(vault, "wiki", "risk_zones.md"), []byte("| `RZ-020` | `p` | `src/export/` | `ALTO` | PR | x |\n"), 0o644)
+	// La tarea es del proyecto «p» (su documento está en projects/p/): recibe su
+	// zona y la global, no la de otro proyecto sobre la misma ruta.
+	os.WriteFile(filepath.Join(vault, "wiki", "risk_zones.md"), zonesCatalog(
+		"| `RZ-020` | `p` | `src/export/` | `ALTO` | PR | x |\n",
+		"| `RZ-021` | `otro` | `src/export/` | `CRITICO` | PR | x |\n",
+		"| `RZ-022` | `*` | `src/export/` | `ALTO` | PR | x |\n"), 0o644)
 	p, err := Packet(task, vault, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Tier != 2 || strings.Join(p.RiskZones, ",") != "RZ-020" {
-		t.Fatalf("zona de riesgo no aplicada: %+v", p)
+	if p.Tier != 2 || strings.Join(p.RiskZones, ",") != "RZ-020,RZ-022" || p.Project != "p" {
+		t.Fatalf("zonas del proyecto p y globales, no las de otro: %+v", p)
+	}
+	md, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	if !strings.Contains(string(md), "Proyecto: `p`") {
+		t.Fatalf("el paquete dice con qué proyecto se evaluaron las zonas:\n%s", md)
 	}
 	if _, err := Packet(task, filepath.Join(vault, "no"), now); err == nil {
 		t.Fatal("una bóveda inexistente debe fallar")
@@ -461,7 +475,7 @@ func TestSubmitRequiresTheDispatchedPacket(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Cambiar las zonas de riesgo también cambia el paquete y deja obsoletos los informes.
-	os.WriteFile(filepath.Join(v, "wiki", "risk_zones.md"), []byte("| ID | P | Rutas | Nivel |\n| `RZ-1` | `p` | `docs/` | `ALTO` | PR | x |\n"), 0o644)
+	os.WriteFile(filepath.Join(v, "wiki", "risk_zones.md"), zonesCatalog("| `RZ-1` | `p` | `docs/` | `ALTO` | PR | x |\n"), 0o644)
 	if p3, _ := Packet(task, v, now); p3.ID == p2.ID {
 		t.Fatal("otra política de riesgo es otro paquete")
 	}

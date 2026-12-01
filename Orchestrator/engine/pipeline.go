@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -43,20 +44,21 @@ const (
 
 // Options configura una ejecución de bf.
 type Options struct {
-	FactoryRoot string // raíz de Black Factory (skills y prompts de revisores)
-	Request     string
-	Title       string
-	Repo        string // repositorio destino
-	Vault       string // bóveda de 0_Brain
-	Project     string // proyecto en la bóveda
-	WorkDir     string // estado de bf: wi/, gengis/gengis_task, worktrees/, runs/
-	Telemetry   string // events.jsonl de la factoría (por defecto DefaultTelemetry)
-	Author      string
-	Target      string   // rama destino para gate integrate (vacío = no integrar)
-	Tests       []string // pruebas del proyecto para gate integrate
-	AutoDecide  bool     // decisiones del Autor en GengiSWAP por política (si no, pregunta a una persona)
-	MaxCycles   int
-	MaxRetries  int // reintentos de agente ante una compuerta fallida (por defecto 2)
+	FactoryRoot    string // raíz de Black Factory (skills y prompts de revisores)
+	Request        string
+	Title          string
+	Repo           string // repositorio destino
+	Vault          string // bóveda de 0_Brain
+	Project        string // proyecto en la bóveda
+	WorkDir        string // estado de bf: wi/, gengis/gengis_task, worktrees/, runs/
+	Telemetry      string // events.jsonl de la factoría (por defecto DefaultTelemetry)
+	derivedProject bool   // el proyecto se dedujo del nombre del repositorio
+	Author         string
+	Target         string   // rama destino para gate integrate (vacío = no integrar)
+	Tests          []string // pruebas del proyecto para gate integrate
+	AutoDecide     bool     // decisiones del Autor en GengiSWAP por política (si no, pregunta a una persona)
+	MaxCycles      int
+	MaxRetries     int // reintentos de agente ante una compuerta fallida (por defecto 2)
 	// EnforceDistinct exige que ningún revisor sea de la familia del chef.
 	EnforceDistinct bool
 	Agents          map[string]Agent
@@ -109,7 +111,10 @@ func (o *Options) defaults() error {
 		*p = abs
 	}
 	if o.Project == "" {
-		o.Project = "default"
+		// Sin --project, la identidad es el nombre del repositorio: con un «default»
+		// común, dos repositorios compartirían FTD, lecciones y zonas de riesgo.
+		o.Project = ProjectFromRepo(o.Repo)
+		o.derivedProject = true
 	}
 	if o.Telemetry == "" {
 		o.Telemetry = DefaultTelemetry(o.FactoryRoot)
@@ -225,7 +230,10 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if title == "" {
 		title = firstWords(o.Request, 8)
 	}
-	wi, err := intake.New(intake.NewOptions{Dir: filepath.Join(o.WorkDir, "wi"), Title: title, Request: o.Request, Source: "cli", Now: o.Now()})
+	if o.derivedProject {
+		r.logf("proyecto %q (deducido del repositorio; indícalo con --project para fijarlo)", o.Project)
+	}
+	wi, err := intake.New(intake.NewOptions{Dir: filepath.Join(o.WorkDir, "wi"), Title: title, Request: o.Request, Source: "cli", Project: o.Project, Now: o.Now()})
 	if err != nil {
 		return r.res, err
 	}
@@ -774,3 +782,17 @@ func Stages() []string {
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+var reProjectSlugInvalid = regexp.MustCompile(`[^a-z0-9_-]+`)
+
+// ProjectFromRepo deduce la identidad del proyecto del nombre del repositorio
+// («Ecomfy Call Distribution» → «ecomfy-call-distribution»), válida como nombre
+// de carpeta en la bóveda. «default» solo si no queda nada utilizable.
+func ProjectFromRepo(repo string) string {
+	name := strings.ToLower(filepath.Base(filepath.Clean(repo)))
+	name = strings.Trim(reProjectSlugInvalid.ReplaceAllString(name, "-"), "-")
+	if name == "" || name == "." {
+		return "default"
+	}
+	return name
+}

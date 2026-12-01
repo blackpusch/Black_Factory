@@ -37,6 +37,7 @@ type WorkItem struct {
 	Title                   string   `json:"title"`
 	Status                  string   `json:"status"`
 	Source                  string   `json:"source"`
+	Project                 string   `json:"project,omitempty"`
 	CreatedAt               string   `json:"created_at"`
 	AuthorizesChange        string   `json:"authorizes_change"`
 	ScopeSize               string   `json:"scope_size"`
@@ -103,6 +104,7 @@ func Parse(path, content string) (WorkItem, error) {
 		Title:                   doc.Meta.Title,
 		Status:                  doc.Meta.Status,
 		Source:                  get("source"),
+		Project:                 strings.TrimSpace(doc.Meta.Project),
 		CreatedAt:               get("created_at"),
 		AuthorizesChange:        strings.ToLower(get("authorizes_change")),
 		ScopeSize:               strings.ToLower(get("scope_size")),

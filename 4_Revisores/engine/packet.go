@@ -45,6 +45,7 @@ type PacketInfo struct {
 	ID            string   `json:"id"` // huella del paquete entregado (packet.md + documento aprobado + zonas de riesgo)
 	TaskDir       string   `json:"task_dir"`
 	Doc           string   `json:"doc"`
+	Project       string   `json:"project,omitempty"` // proyecto del documento en la bóveda: decide qué zonas aplican
 	Vault         string   `json:"vault"`
 	Worktree      string   `json:"worktree"`
 	Branch        string   `json:"branch"`
@@ -218,6 +219,19 @@ func classify(files, zones []string, g4 []string, signals []Signal) (tier int, r
 	return
 }
 
+// DocProject es el proyecto de un documento de la bóveda (projects/<p>/…). Es
+// la identidad estable de la tarea: no cambia al reanudarla. "" si no se deduce
+// (entonces aplican todas las zonas: conservador).
+func DocProject(doc string) string {
+	parts := strings.Split(filepath.ToSlash(doc), "/")
+	for i := len(parts) - 2; i >= 0; i-- {
+		if parts[i] == "projects" {
+			return strings.TrimSuffix(parts[i+1], ".md")
+		}
+	}
+	return ""
+}
+
 // Packet genera review/packet.md y review/packet.json de una tarea construida.
 // La bóveda es obligatoria y debe tener wiki/risk_zones.md.
 func Packet(taskDir, vault string, now time.Time) (PacketInfo, error) {
@@ -279,7 +293,8 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 	if err != nil {
 		return PacketInfo{}, "", err
 	}
-	zones := intake.MatchRiskZones(rz, s.files)
+	project := DocProject(man.Doc)
+	zones := intake.MatchRiskZones(rz, project, s.files)
 	var g4 []string
 	for _, v := range brain.ScanG4("diff", s.diff) {
 		g4 = append(g4, fmt.Sprintf("línea %d del diff: %s", v.Line, v.Message))
@@ -288,7 +303,7 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 	tier, reasons, ui, required := classify(s.files, zones, g4, signals)
 	absVault, _ := filepath.Abs(vault)
 	info := PacketInfo{
-		TaskDir: taskDir, Doc: man.Doc, Vault: absVault, Worktree: man.Worktree, Branch: man.Branch,
+		TaskDir: taskDir, Doc: man.Doc, Project: project, Vault: absVault, Worktree: man.Worktree, Branch: man.Branch,
 		Base: s.base, Head: s.head, DirtyHash: s.dirty,
 		Tier: tier, TierReasons: reasons, UI: ui, Required: required, ChangedFiles: s.files, RiskZones: zones, G4Warnings: g4, Signals: signals, SignalsCapped: capped,
 		DiffBytes: len(s.diff), DiffTruncated: len(s.diff) > MaxDiffBytes, CreatedAt: now.Format(time.RFC3339),
@@ -300,6 +315,9 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Paquete de revisión\n\n")
 	fmt.Fprintf(&b, "- Documento aprobado: %s\n- Worktree: %s (rama %s)\n- Base: %s · HEAD: %s\n", p.Doc, p.Worktree, p.Branch, short(p.Base), short(p.Head))
+	if p.Project != "" {
+		fmt.Fprintf(&b, "- Proyecto: `%s` (sus zonas de riesgo y las globales)\n", p.Project)
+	}
 	fmt.Fprintf(&b, "- Nivel de riesgo: **%d** (%s)\n- Revisores obligatorios: %s\n", p.Tier, strings.Join(p.TierReasons, "; "), list(p.Required))
 	fmt.Fprintf(&b, "- Contexto de 0_Brain: %s, %s\n", filepath.Join(p.Vault, "constitution.md"), filepath.Join(p.Vault, "wiki", "risk_zones.md"))
 	fmt.Fprintf(&b, "\n## Archivos cambiados (%d)\n\n", len(p.ChangedFiles))

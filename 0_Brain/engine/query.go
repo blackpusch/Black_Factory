@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"unicode"
@@ -179,6 +180,10 @@ func ContextForFiles(dbPath string, project string, files []string) ([]SearchRes
 	return results, nil
 }
 
+// ErrRiskZonesNoEntries: la tabla del catálogo existe y está bien formada, pero
+// no tiene zonas (un proyecto puede no tener ninguna todavía).
+var ErrRiskZonesNoEntries = errors.New("tabla '## Catálogo de Zonas de Riesgo' sin entradas en risk_zones.md")
+
 // ParseRiskZonesCatalog parsea la tabla de 6 columnas bajo "## Catálogo de Zonas de Riesgo"
 // en wiki/risk_zones.md, tolerando backticks en los encabezados y en cada celda,
 // separando multiples patrones por ',' y ';', normalizando CRÍTICO -> CRITICO,
@@ -279,7 +284,10 @@ func ParseRiskZonesCatalog(markdown string) ([]RiskZoneEntry, error) {
 		})
 	}
 
-	if !headerFound || len(entries) == 0 {
+	if headerFound && len(entries) == 0 {
+		return nil, ErrRiskZonesNoEntries
+	}
+	if !headerFound {
 		return nil, errors.New("tabla '## Catálogo de Zonas de Riesgo' ausente o sin entradas validas en risk_zones.md")
 	}
 	return entries, nil
@@ -342,6 +350,57 @@ func normalizeRiskLevel(raw string) (string, error) {
 	}
 }
 
+// RiskZoneApplies decide si una zona del catálogo aplica a un proyecto. Es la
+// única regla de la factoría (Brain, 1_Intake y 4_Revisores la comparten):
+//   - "*" declara una zona global;
+//   - un proyecto vacío también es global (conservador: ante la duda, más riesgo);
+//   - un nombre concreto aplica solo a ese proyecto (black-factory incluido); una
+//     lista separada por comas o punto y coma («black-factory, gengiswap») aplica
+//     a cada uno de los nombrados;
+//   - si no se conoce el proyecto destino, aplican todas (conservador).
+func RiskZoneApplies(zoneProject, targetProject string) bool {
+	zp, tp := strings.TrimSpace(zoneProject), strings.TrimSpace(targetProject)
+	if zp == "" || tp == "" {
+		return true
+	}
+	for _, p := range strings.FieldsFunc(zp, func(r rune) bool { return r == ',' || r == ';' }) {
+		p = strings.Trim(strings.TrimSpace(p), "`")
+		if p == "*" || strings.EqualFold(p, tp) {
+			return true
+		}
+	}
+	return false
+}
+
+// LoadRiskZones lee el catálogo de wiki/risk_zones.md de la bóveda (vacío si el
+// archivo no existe; error si la tabla está malformada: el riesgo no se adivina).
+func LoadRiskZones(vaultRoot string) ([]RiskZoneEntry, error) {
+	path := filepath.Join(vaultRoot, "wiki", "risk_zones.md")
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	doc, err := ParseDocument("wiki/risk_zones.md", string(raw))
+	if err != nil {
+		return nil, err
+	}
+	zones, err := ParseRiskZonesCatalog(doc.Body)
+	if errors.Is(err, ErrRiskZonesNoEntries) {
+		return nil, nil // catálogo bien formado, sin zonas
+	}
+	return zones, err
+}
+
+// MatchRiskZones devuelve las zonas que aplican al proyecto y cubren alguno de
+// los archivos (rutas relativas al repositorio del proyecto).
+func MatchRiskZones(zones []RiskZoneEntry, project string, files []string) []RiskZoneHit {
+	hits, _ := evaluateRiskZoneEntries(zones, project, dedupeCoverPaths(files))
+	return hits
+}
+
 func evaluateRiskZoneEntries(entries []RiskZoneEntry, targetProject string, normFiles []string) ([]RiskZoneHit, []string) {
 	if len(entries) == 0 || len(normFiles) == 0 {
 		return nil, nil
@@ -352,8 +411,7 @@ func evaluateRiskZoneEntries(entries []RiskZoneEntry, targetProject string, norm
 	var allMatched []string
 
 	for _, entry := range entries {
-		ep := strings.TrimSpace(entry.Project)
-		if tp != "" && ep != "" && ep != "*" && !strings.EqualFold(ep, "black-factory") && !strings.EqualFold(ep, tp) {
+		if !RiskZoneApplies(entry.Project, tp) {
 			continue
 		}
 		matched := matchFilesAgainstCovers(entry.CoversPaths, normFiles)

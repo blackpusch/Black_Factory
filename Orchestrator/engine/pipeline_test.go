@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -507,5 +508,52 @@ func TestResumeReviewsAgainWhenCodeChangedAfterApproval(t *testing.T) {
 	}
 	if reviews == before {
 		t.Fatalf("con el código cambiado hay que volver a revisar (revisores: %d)", reviews)
+	}
+	// El paquete de la nueva revisión conserva la identidad de la tarea al reanudar.
+	var pk struct {
+		Project string `json:"project"`
+	}
+	raw, _ := os.ReadFile(filepath.Join(res.TaskDir, "review", "packet.json"))
+	if json.Unmarshal(raw, &pk); pk.Project != "demo" {
+		t.Fatalf("al reanudar, el paquete sigue siendo del proyecto demo: %q", pk.Project)
+	}
+}
+
+func TestProjectFromRepo(t *testing.T) {
+	t.Parallel()
+	for repo, want := range map[string]string{
+		"/x/ecomfy-call-distribution":  "ecomfy-call-distribution",
+		"/x/Ecomfy Call Distribution/": "ecomfy-call-distribution",
+		"/x/Mi_Repo.v2":                "mi_repo-v2",
+		"/x/!!!":                       "default",
+	} {
+		if got := ProjectFromRepo(repo); got != want {
+			t.Errorf("%q → %q, esperaba %q", repo, got, want)
+		}
+	}
+}
+
+// Sin --project, la identidad es el nombre del repositorio (no un «default»
+// común), y viaja al WorkItem y al registro de la ejecución.
+func TestRunWithoutProjectUsesRepoName(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Project = ""
+	res, err := Run(context.Background(), o)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	wi, _ := os.ReadFile(res.WorkItem)
+	if !strings.Contains(string(wi), `project: "app"`) {
+		t.Fatalf("el WorkItem lleva el proyecto deducido del repositorio:\n%s", wi)
+	}
+	if !strings.Contains(res.Doc, filepath.Join("projects", "app")) || !strings.Contains(log.String(), `proyecto "app" (deducido del repositorio`) {
+		t.Fatalf("documento en projects/app y aviso en el registro: %s\n%s", res.Doc, log.String())
 	}
 }

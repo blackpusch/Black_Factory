@@ -74,6 +74,17 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   termina en `ready`; con `--target` hace falta al menos un `--test` (si no,
   termina en `needs-action`, código 3).
 
+## Identidad del proyecto (`--project`)
+
+- Decide qué FTD, lecciones y zonas de riesgo de la bóveda corresponden a la
+  tarea. Sin `--project`, es el nombre del repositorio normalizado (p. ej.
+  `ecomfy-call-distribution`), no un `default` común que mezclaría repositorios.
+- Viaja al WorkItem (`project`), al documento (`projects/<proyecto>/…`) y al
+  paquete de revisión, que lo deduce de la ruta del documento, así que se
+  conserva al reanudar.
+- Una zona de riesgo aplica si su columna Proyecto nombra al proyecto o es `*`
+  (ver `0_Brain/schemas/risk_zones.template.md`).
+
 ## Estado (`--workdir`, por defecto `<repo>/../<repo>.blackfactory`)
 
 - `wi/`, `gengis/gengis_task/`, `worktrees/`: artefactos de los motores.
