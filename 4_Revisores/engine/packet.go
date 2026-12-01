@@ -166,7 +166,7 @@ var (
 	// Instrucciones o configuración del arnés de agentes: ejecutables por agentes (nivel 2, como en rsc).
 	reHarness = regexp.MustCompile(`(?i)((^|/)(claude|agents|skill|gemini)\.md$|(^|/)\.(claude|codex|gemini|cursor)/|(^|/)skills/|(^|/)reviewers/|(^|/)schemas/[^/]*\.template\.md$)`)
 	// Rutas sensibles en cualquier parte del nombre (auth incluye oauth, user_auth…).
-	reTier2 = regexp.MustCompile(`(?i)(auth|passw|jwt|crypt|csrf|xsrf|permission|rbac|(^|[/_.-])acl([/_.-]|$)|session|secret|credential|token|billing|payment|migrat|alembic|dockerfile|docker-compose|\.circleci/|\.github/|\.gitlab-ci|jenkinsfile|(^|/)\.env|\.pem$|\.key$|\.tf$|terraform|helm/|k8s/|kubernetes)`)
+	reTier2 = regexp.MustCompile(`(?i)(auth|passw|jwt|crypt|csrf|xsrf|permission|rbac|(^|[/_.-])acl([/_.-]|$)|session|secret|credential|token|billing|payment|migrat|alembic|dockerfile|docker-compose|\.circleci/|\.github/|\.gitlab-ci|jenkinsfile|(^|/)\.env|\.pem$|\.key$|\.tf$|terraform|helm/|k8s/|kubernetes|webhook|idempot|dedup)`)
 	// Manifiestos de dependencias: riesgo de cadena de suministro.
 	reDeps   = regexp.MustCompile(`(?i)(^|/)(requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|pipfile(\.lock)?|package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|go\.(mod|sum)|gemfile(\.lock)?|cargo\.(toml|lock)|pom\.xml|build\.gradle(\.kts)?|composer\.(json|lock))$`)
 	reUIFile = regexp.MustCompile(`(?i)(\.(html?|css|scss|sass|less|jsx|tsx|vue|svelte|jinja2?|j2|hbs|ejs|erb)$|(^|/)(templates|components|views|pages|static|public)/)`)
@@ -181,7 +181,7 @@ func classify(files, zones []string, g4 []string, signals []Signal) (tier int, r
 			reasons = append(reasons, "instrucciones o configuración del arnés de agentes: "+f)
 			docsOnly = false
 		case reTier2.MatchString(f):
-			reasons = append(reasons, "ruta sensible (auth, cripto, permisos, sesiones, secretos, billing, migraciones, CI o infraestructura): "+f)
+			reasons = append(reasons, "ruta sensible (auth, cripto, permisos, sesiones, secretos, billing, migraciones, webhooks, idempotencia, CI o infraestructura): "+f)
 			docsOnly = false
 		case reDeps.MatchString(f):
 			reasons = append(reasons, "manifiesto de dependencias (cadena de suministro): "+f)
@@ -307,9 +307,13 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 		fmt.Fprintf(&b, "- %s\n", f)
 	}
 	if len(p.Signals) > 0 {
-		b.WriteString("\n## Operaciones sensibles en el código añadido\n\n")
+		b.WriteString("\n## Operaciones sensibles en el código añadido o eliminado\n\n")
 		for _, sg := range p.Signals {
-			fmt.Fprintf(&b, "- %s:%d (%s): `%s`\n", sg.File, sg.Line, sg.Kind, strings.ReplaceAll(sg.Text, "`", "'"))
+			kind := sg.Kind
+			if sg.Removed {
+				kind += ", ELIMINADA: línea de la versión anterior"
+			}
+			fmt.Fprintf(&b, "- %s:%d (%s): `%s`\n", sg.File, sg.Line, kind, strings.ReplaceAll(sg.Text, "`", "'"))
 		}
 		if p.SignalsCapped {
 			fmt.Fprintf(&b, "- … hay más señales sin listar (máximo %d por tipo y archivo, %d en total): revisa el diff completo\n", MaxSignalsPerKindFile, MaxSignals)

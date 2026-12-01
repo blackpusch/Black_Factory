@@ -1010,6 +1010,9 @@ func RenderQAReport(taskID string, c Chunk) string {
 		b.WriteString("\n### (a) Verificación independiente (ejecutada por el motor)\n")
 		for _, ev := range att.Evidence {
 			fmt.Fprintf(&b, "- comando: `%s` | código de salida: `%d` | últimas líneas: `%s`\n", oneLine(ev.Command), ev.ExitCode, oneLine(tail(ev.Output, 300)))
+			for _, f := range ev.Failures {
+				fmt.Fprintf(&b, "  - fallo: `%s`\n", oneLine(f))
+			}
 		}
 		b.WriteString("\n### (b) Alcance\n")
 		fmt.Fprintf(&b, "- Archivos modificados: %s\n", joinOrNone(att.ChangedFiles))

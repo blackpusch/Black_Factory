@@ -23,6 +23,15 @@ type CheckResult struct {
 	Chunk    string `json:"chunk"`
 	Command  string `json:"command"`
 	ExitCode int    `json:"exit_code"`
+	// Failures son las líneas de fallo de la salida (qué prueba falló), si las hay.
+	Failures []string `json:"failures,omitempty"`
+	// FailuresTruncated: hubo más líneas de fallo que las conservadas.
+	FailuresTruncated bool `json:"failures_truncated,omitempty"`
+	// Diagnosis clasifica un fallo al repetirlo en copias limpias (ver
+	// 6_Filtro_de_Riesgo): regresion, preexistente, intermitente o reproducible.
+	Diagnosis string `json:"diagnosis,omitempty"`
+	// DiagnosisNote concreta el diagnóstico (p. ej. qué pruebas fallan solo con el cambio).
+	DiagnosisNote string `json:"diagnosis_note,omitempty"`
 }
 
 // Reverification registra los comandos de verificación de la tarea ejecutados
@@ -68,7 +77,7 @@ func RunChecks(dir string, checks []CheckResult) ([]CheckResult, []string, error
 		if err != nil {
 			return nil, nil, fmt.Errorf("no se pudo ejecutar %q: %w", c.Command, err)
 		}
-		out[i] = CheckResult{Chunk: c.Chunk, Command: c.Command, ExitCode: ev.ExitCode}
+		out[i] = CheckResult{Chunk: c.Chunk, Command: c.Command, ExitCode: ev.ExitCode, Failures: ev.Failures, FailuresTruncated: ev.FailuresTruncated}
 		outputs[i] = ev.Output
 	}
 	return out, outputs, nil

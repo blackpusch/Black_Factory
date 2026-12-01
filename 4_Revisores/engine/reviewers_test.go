@@ -341,12 +341,13 @@ func TestSignalsFromAddedLines(t *testing.T) {
 	}
 }
 
-func TestSignalsIgnoreDocsAndRemovedLines(t *testing.T) {
+func TestSignalsIgnoreDocsButCountRemovedLines(t *testing.T) {
 	t.Parallel()
-	diff := "diff --git a/docs/guia.md b/docs/guia.md\n--- a/docs/guia.md\n+++ b/docs/guia.md\n@@ -0,0 +1 @@\n+Usamos bcrypt y cookies de sesión\n" +
+	diff := "diff --git a/docs/guia.md b/docs/guia.md\n--- a/docs/guia.md\n+++ b/docs/guia.md\n@@ -1 +1 @@\n-Antes: bcrypt\n+Usamos bcrypt y cookies de sesión\n" +
 		"diff --git a/src/a.go b/src/a.go\n--- a/src/a.go\n+++ b/src/a.go\n@@ -1,2 +1,1 @@\n-res.cookie('x')\n ok\n"
-	if s, _ := ScanSignals(diff); len(s) != 0 {
-		t.Fatalf("ni la documentación ni las líneas borradas cuentan: %+v", s)
+	s, _ := ScanSignals(diff)
+	if len(s) != 1 || !s[0].Removed || s[0].File != "src/a.go" || s[0].Line != 1 || s[0].Kind != "sesión o cookie" {
+		t.Fatalf("la documentación no cuenta (ni añadida ni borrada); una línea sensible borrada sí, con su línea anterior: %+v", s)
 	}
 	if tier, _, _, _ := classify([]string{"src/app.js"}, nil, nil, []Signal{{Kind: "pagos", File: "src/app.js", Line: 3}}); tier != 2 {
 		t.Fatal("una señal sube a nivel 2")
@@ -466,5 +467,70 @@ func TestSubmitRequiresTheDispatchedPacket(t *testing.T) {
 	}
 	if st, _ := GetStatus(task); st.Complete || len(st.Stale) != 1 {
 		t.Fatalf("el informe del paquete anterior queda obsoleto: %+v", st)
+	}
+}
+
+// Calibración: idempotencia, webhooks y concurrencia exigen al revisor de
+// seguridad aunque el archivo tenga un nombre inocuo. Caso real: la
+// deduplicación de webhooks de un MVP solo activó al revisor de calidad.
+func TestSignalsIdempotencyWebhooksAndConcurrency(t *testing.T) {
+	t.Parallel()
+	cases := map[string]string{
+		"idempotencia o deduplicación":      "  'INSERT INTO webhook_events (provider, event_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',",
+		"webhooks o verificación de firmas": "  return a.length === b.length && timingSafeEqual(a, b);",
+		"concurrencia o bloqueos":           "  `SELECT a.id FROM agents a WHERE a.status = 'available' FOR NO KEY UPDATE OF a SKIP LOCKED`,",
+	}
+	for kind, line := range cases {
+		diff := "diff --git a/src/engine.ts b/src/engine.ts\n+++ b/src/engine.ts\n@@ -1,1 +1,2 @@\n const x = 1\n+" + line + "\n"
+		sig, _ := ScanSignals(diff)
+		found := false
+		for _, s := range sig {
+			found = found || s.Kind == kind
+		}
+		if !found {
+			t.Errorf("%s: no se detectó en %q (señales: %+v)", kind, line, sig)
+			continue
+		}
+		if tier, _, _, req := classify([]string{"src/engine.ts"}, nil, nil, sig); tier != 2 || !strings.Contains(strings.Join(req, ","), RoleSecurity) {
+			t.Errorf("%s: debe exigir al revisor de seguridad (tier %d, %v)", kind, tier, req)
+		}
+	}
+	// Redis SET ... NX y rutas con webhook/idempotencia también cuentan.
+	if sig, _ := ScanSignals("diff --git a/r.ts b/r.ts\n+++ b/r.ts\n@@ -1,1 +1,1 @@\n+  await redis.set(key, '1', 'EX', ttl, 'NX');\n"); len(sig) == 0 {
+		t.Error("SET … NX es deduplicación")
+	}
+	for _, f := range []string{"src/webhooks/stripe.ts", "app/idempotency.py", "lib/dedup.go"} {
+		if tier, _, _, _ := classify([]string{f}, nil, nil, nil); tier != 2 {
+			t.Errorf("%s debe ser ruta sensible", f)
+		}
+	}
+	// Sin falsos positivos en código ordinario.
+	plain := "diff --git a/s.ts b/s.ts\n+++ b/s.ts\n@@ -1,1 +1,3 @@\n+const total = items.reduce((a, b) => a + b, 0)\n+export function update(user) { return { ...user, name } }\n+// actualiza la tabla de precios\n"
+	if sig, _ := ScanSignals(plain); len(sig) != 0 {
+		t.Errorf("falsos positivos: %+v", sig)
+	}
+}
+
+// Retirar un control de acceso de un archivo de nombre ordinario convoca a
+// seguridad: quitar una protección es tan sensible como añadirla.
+func TestRemovingAccessControlRequiresSecurity(t *testing.T) {
+	t.Parallel()
+	diff := "diff --git a/src/routes.js b/src/routes.js\n--- a/src/routes.js\n+++ b/src/routes.js\n@@ -10,4 +10,3 @@ router.delete('/users/:id', async (req, res) => {\n" +
+		"   const user = req.user\n-  if (!hasPermission(user, 'users:delete')) return res.status(403).end()\n   await db.users.delete(req.params.id)\n   res.status(204).end()\n"
+	sig, _ := ScanSignals(diff)
+	if len(sig) != 1 || !sig[0].Removed || sig[0].Kind != "control de acceso" || sig[0].File != "src/routes.js" || sig[0].Line != 11 {
+		t.Fatalf("señal de control de acceso eliminado (src/routes.js:11 en la versión anterior): %+v", sig)
+	}
+	tier, reasons, _, req := classify([]string{"src/routes.js"}, nil, nil, sig)
+	if tier != 2 || strings.Join(req, ",") != "security,quality" {
+		t.Fatalf("retirar un control de acceso exige seguridad y calidad: tier %d %v", tier, req)
+	}
+	if !strings.Contains(strings.Join(reasons, "|"), "ELIMINADA del código (control de acceso): src/routes.js:11 (versión anterior)") {
+		t.Fatalf("el motivo debe decir que se eliminó: %v", reasons)
+	}
+	// Un archivo borrado entero también cuenta, con su ruta anterior.
+	gone := "diff --git a/src/auth/guard.js b/src/auth/guard.js\ndeleted file mode 100644\n--- a/src/auth/guard.js\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-const ok = jwt.verify(token, key)\n-module.exports = ok\n"
+	if s, _ := ScanSignals(gone); len(s) == 0 || !s[0].Removed || s[0].File != "src/auth/guard.js" {
+		t.Fatalf("un archivo borrado aporta sus señales eliminadas: %+v", s)
 	}
 }

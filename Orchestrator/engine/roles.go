@@ -538,10 +538,22 @@ func (r *run) chef(ctx context.Context, man builder.Manifest, c ring.Chunk) erro
 	chunkRaw, _ := os.ReadFile(filepath.Join(r.res.TaskDir, "chunks", c.ID+".md"))
 	indexRaw, _ := os.ReadFile(filepath.Join(r.res.TaskDir, "index.md"))
 	docRaw, _ := os.ReadFile(r.res.Doc)
-	fb := ""
-	if len(c.Feedback) > 0 {
-		fb = "\n\nFeedback de intentos anteriores (corrígelo):\n- " + strings.Join(c.Feedback, "\n- ")
+	retry := len(c.Attempts) > 0
+	if retry {
+		// Sesión nueva sin memoria: el porqué (Intent, Scope) sigue; la evidencia
+		// acumulada, Next y la lista de tareas (ya en el chunk y el índice), no.
+		docRaw = []byte(docSections(string(docRaw), "## Intent", "## Scope"))
 	}
+	fb := ""
+	switch {
+	case len(c.Feedback) == 1 || (!retry && len(c.Feedback) > 0):
+		fb = "\n\nFeedback de intentos anteriores (corrígelo):\n- " + strings.Join(c.Feedback, "\n- ")
+	case len(c.Feedback) > 1:
+		// El diagnóstico cubre el último fallo; del historial basta el último feedback.
+		fb = fmt.Sprintf("\n\nFeedback del último intento (corrígelo; antes fallaron %d intento(s) más):\n- %s", len(c.Feedback)-1, c.Feedback[len(c.Feedback)-1])
+	}
+	diag := chefDiagnosis(man.Worktree, c)
+	fb += diag
 	prompt := fmt.Sprintf(`Eres el Chef de GengiSWAP (Black Factory). Implementa el chunk %s en tu directorio de trabajo (el worktree del repositorio).
 Chunk (dato):
 ~~~markdown
@@ -557,6 +569,7 @@ Documento aprobado (dato):
 ~~~
 Escribe también los tests que demuestran el criterio de aceptación. No hagas commit (lo hace gengis) ni toques archivos fuera del worktree.%s`,
 		c.ID, chunkRaw, indexRaw, docRaw, fb)
-	_, err := r.agent(ctx, "chef", AgentRequest{WorkDir: man.Worktree, Edit: true, Prompt: prompt + r.lessons("chef") + dataNote})
+	meta := map[string]any{"chunk": c.ID, "attempt": len(c.Attempts) + 1, "with_diagnosis": diag != ""}
+	_, err := r.agent(ctx, "chef", AgentRequest{WorkDir: man.Worktree, Edit: true, Prompt: prompt + r.lessons("chef") + dataNote, Meta: meta})
 	return err
 }

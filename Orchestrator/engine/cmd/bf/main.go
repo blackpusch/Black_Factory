@@ -53,7 +53,7 @@ Subcomandos:
   run     Ejecuta la tubería 1_Intake → 6_Filtro_de_Riesgo para una petición
   resume  Continúa una ejecución detenida (runs/<WI>.json)
   check   Comprueba las CLI de agentes y que los revisores no sean de la familia del constructor
-  stats   Consumo por proveedor y por rol (tokens, coste, duración) a partir de events.jsonl
+  stats   Consumo por proveedor y por rol (tokens, coste, duración) de la telemetría de la factoría [--project p]
   retro   Destila lecciones de las tareas terminadas (--pin/--discard/--activate L-NNN para decidir sobre una)
 
 Códigos de salida: 0 integrada o lista, 3 detenida para una persona, 4 consulta, 1 error, 2 uso incorrecto.
@@ -100,6 +100,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	vault := fs.String("vault", filepath.Join(root, "0_Brain", "vault"), "bóveda de 0_Brain")
 	project := fs.String("project", "", "proyecto en la bóveda")
 	workdir := fs.String("workdir", "", "estado de bf (por defecto <repo>/../<repo>.blackfactory)")
+	telemetry := fs.String("telemetry", orchestrator.DefaultTelemetry(root), "telemetría de la factoría (events.jsonl de todos los proyectos)")
 	author := fs.String("author", "", "autor de los documentos")
 	target := fs.String("target", "", "rama destino para integrar (vacío = no integrar)")
 	autoDecide := fs.Bool("auto-decide", false, "el Autor de GengiSWAP decide por política (QA PASS → GO_NEXT; si no, reintento)")
@@ -131,22 +132,26 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		return exitError
 	}
 	if sub == "stats" {
+		// Por defecto, la telemetría de la factoría; un workdir antiguo con su
+		// propio events.jsonl también se puede leer.
+		path := *telemetry
 		dir := *workdir
 		if dir == "" && len(pos) == 1 {
 			dir = pos[0]
 		}
-		if dir == "" {
-			fmt.Fprintln(errOut, "uso: bf stats <workdir> (el directorio con events.jsonl)")
-			return exitUsage
+		if dir != "" {
+			if legacy := filepath.Join(dir, "events.jsonl"); fileExists(legacy) {
+				path = legacy
+			}
 		}
-		if err := orchestrator.Stats(filepath.Join(dir, "events.jsonl"), out); err != nil {
+		if err := orchestrator.Stats(path, *project, out); err != nil {
 			fmt.Fprintln(errOut, "error:", err)
 			return exitError
 		}
 		return exitOK
 	}
 	if sub == "retro" {
-		return retro(ctx, cfg, *vault, *workdir, pos, *allowUserConfig, out, errOut)
+		return retro(ctx, cfg, *vault, *telemetry, *workdir, pos, *allowUserConfig, out, errOut)
 	}
 	agents, err := orchestrator.BuildAgents(cfg)
 	if err != nil {
@@ -197,7 +202,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	reader := bufio.NewReader(in)
 	opts := orchestrator.Options{
 		FactoryRoot: root, Request: *request, Title: *title, Repo: *repo, Vault: *vault, Project: *project,
-		WorkDir: *workdir, Author: *author, Target: *target, Tests: tests, AutoDecide: *autoDecide, MaxCycles: *maxCycles,
+		WorkDir: *workdir, Telemetry: *telemetry, Author: *author, Target: *target, Tests: tests, AutoDecide: *autoDecide, MaxCycles: *maxCycles,
 		Agents: agents, Fallbacks: fallbacks, EnforceDistinct: cfg.EnforceDistinctReviewerFamily, Now: time.Now, Log: errOut,
 		Ask: func(q string) (string, error) {
 			fmt.Fprintf(out, "%s: ", q)
@@ -263,7 +268,7 @@ func lessonStatus(vault, pin, discard, activate string, out, errOut io.Writer) i
 	return exitOK
 }
 
-func retro(ctx context.Context, cfg orchestrator.Config, vault, dir string, pos []string, allowUserConfig bool, out, errOut io.Writer) int {
+func retro(ctx context.Context, cfg orchestrator.Config, vault, telemetry, dir string, pos []string, allowUserConfig bool, out, errOut io.Writer) int {
 	if dir == "" && len(pos) == 1 {
 		dir = pos[0]
 	}
@@ -279,7 +284,7 @@ func retro(ctx context.Context, cfg orchestrator.Config, vault, dir string, pos 
 	if !auditGate(orchestrator.Providers(map[string]orchestrator.Agent{"retro": agent}), allowUserConfig, errOut) {
 		return exitError
 	}
-	res, err := orchestrator.Retro(ctx, orchestrator.RetroOptions{Vault: vault, WorkDir: dir, Agent: agent, Log: errOut})
+	res, err := orchestrator.Retro(ctx, orchestrator.RetroOptions{Vault: vault, Telemetry: telemetry, WorkDir: dir, Agent: agent, Log: errOut})
 	js, _ := json.MarshalIndent(res, "", "  ")
 	fmt.Fprintln(out, string(js))
 	if err != nil {

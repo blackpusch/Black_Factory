@@ -155,6 +155,102 @@ func TestIntegrateUnknownTarget(t *testing.T) {
 	}
 }
 
+// Por defecto se integra un solo commit (no los «intento N» de la tarea), con el
+// título del documento; repetir detecta que ya está integrada. KeepHistory
+// conserva los commits con un merge --no-ff.
+func TestIntegrateSquashesByDefault(t *testing.T) {
+	t.Parallel()
+	gitOut := func(dir string, args ...string) string {
+		out, _ := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
+		return strings.TrimSpace(string(out))
+	}
+	task, repo, target := cleared(t)
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"git ls-files --error-unmatch src/a.go"}, Apply: true, Now: now})
+	if err != nil || !in.Applied {
+		t.Fatalf("%+v %v", in, err)
+	}
+	if parents := strings.Fields(gitOut(repo, "rev-list", "--parents", "-n", "1", "HEAD")); len(parents) != 2 {
+		t.Fatalf("un solo commit con un único padre, no un merge: %v", parents)
+	}
+	if msg := gitOut(repo, "log", "-1", "--format=%B"); !strings.Contains(msg, "Integrado por Black Factory") || strings.HasPrefix(msg, "Integra ") {
+		t.Fatalf("el mensaje lleva el título del documento y su origen:\n%s", msg)
+	}
+	// El FTD queda cerrado con la evidencia de la integración.
+	var man builder.Manifest
+	raw, _ := os.ReadFile(filepath.Join(task, "build.json"))
+	json.Unmarshal(raw, &man)
+	doc, _ := os.ReadFile(man.Doc)
+	for _, want := range []string{"status: done", `verified_head: "` + in.MergeCommit + `"`, "(integración " + in.MergeCommit[:10] + ")",
+		"`git ls-files --error-unmatch src/a.go` → 0", "Integrado en " + target} {
+		if !strings.Contains(string(doc), want) {
+			t.Fatalf("el FTD debe cerrarse al integrar (falta %q):\n%s", want, doc)
+		}
+	}
+	if again, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"true"}, Apply: true, Now: now}); err != nil || !again.AlreadyMerged {
+		t.Fatalf("repetir debe detectar que ya está integrada (squash): %+v %v", again, err)
+	}
+	if doc2, _ := os.ReadFile(man.Doc); strings.Count(string(doc2), "(integración ") != 1 {
+		t.Fatalf("la evidencia de integración no se duplica:\n%s", doc2)
+	}
+
+	task2, repo2, target2 := cleared(t)
+	in2, err := Integrate(task2, IntegrateOptions{Target: target2, Tests: []string{"true"}, Apply: true, KeepHistory: true, Now: now})
+	if err != nil || !in2.Applied {
+		t.Fatalf("%+v %v", in2, err)
+	}
+	if parents := strings.Fields(gitOut(repo2, "rev-list", "--parents", "-n", "1", "HEAD")); len(parents) != 3 {
+		t.Fatalf("KeepHistory: merge con dos padres: %v", parents)
+	}
+}
+
+// Lo que falla se diagnostica en copias limpias del cambio y de la base:
+// regresión, preexistente o intermitente. Nada de eso se integra.
+func TestIntegrateDiagnosesFailuresInCleanCopies(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	task, repo, target := cleared(t)
+	before := head(t, repo)
+	counter := filepath.Join(t.TempDir(), "contador")
+	// Intermitente de verdad: el estado está FUERA de los worktrees (falla solo la primera vez).
+	flaky := "n=$(cat '" + counter + "' 2>/dev/null || echo 0); echo $((n+1)) > '" + counter + "'; [ $n -ge 1 ] || { echo '--- FAIL: TestAzar (0.01s)'; exit 1; }"
+	regression := "! test -f src/a.go"                        // pasa en la base; el cambio añade src/a.go
+	stateful := "test -f .marca || { touch .marca; exit 1; }" // falla la primera vez en cada copia nueva
+	// Falla en ambas versiones, pero por pruebas distintas: TestA en la base, TestB con el cambio.
+	aToB := "if test -f src/a.go; then echo '--- FAIL: TestB (0.02s)'; else echo '--- FAIL: TestA (0.01s)'; fi; exit 1"
+	// Falla por la misma prueba en ambas (con distinta duración): preexistente.
+	same := "if test -f src/a.go; then d=0.02s; else d=0.01s; fi; echo \"--- FAIL: TestViejo ($d)\"; exit 1"
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{flaky, regression, "false", stateful, aToB, same}, Apply: true, Now: now})
+	if err != nil || in.Ready || in.Applied || head(t, repo) != before {
+		t.Fatalf("con comprobaciones fallidas no se integra: %+v %v", in, err)
+	}
+	// Sin líneas de fallo no se puede atribuir: indeterminada, no «preexistente».
+	want := map[string]string{flaky: DiagFlaky, regression: DiagRegression, "false": DiagUndetermined, stateful: DiagUndetermined,
+		aToB: DiagRegression, same: DiagPreexisting}
+	for _, c := range in.Checks {
+		if w, ok := want[c.Command]; ok && c.Diagnosis != w {
+			t.Errorf("`%s`: diagnóstico %q, esperaba %q", c.Command, c.Diagnosis, w)
+		}
+	}
+	// Repetir en el MISMO directorio la habría dado por intermitente (heredando .marca):
+	// en una copia limpia vuelve a fallar.
+	if len(in.Checks[0].Failures) != 1 || in.Checks[0].Failures[0] != "--- FAIL: TestAzar (0.01s)" {
+		t.Fatalf("se conserva la salida original del fallo: %+v", in.Checks[0])
+	}
+	md, _ := os.ReadFile(filepath.Join(task, "gate", "integration.md"))
+	for _, w := range []string{"regresión", "preexistente", "intermitente o indeterminada", "causa indeterminada", "--- FAIL: TestAzar",
+		"con el cambio fallan además: --- FAIL: TestB"} {
+		if !strings.Contains(string(md), w) {
+			t.Fatalf("el informe debe explicar cada diagnóstico (falta %q):\n%s", w, md)
+		}
+	}
+	// Los worktrees de diagnóstico no quedan registrados en el repositorio.
+	if out, _ := exec.Command("git", "-C", repo, "worktree", "list").Output(); strings.Contains(string(out), "bf-diagnose-") {
+		t.Fatalf("worktree de diagnóstico sin limpiar:\n%s", out)
+	}
+}
+
 func TestIntegrateApplyFailureIsReported(t *testing.T) {
 	t.Parallel()
 	task, repo, target := cleared(t)

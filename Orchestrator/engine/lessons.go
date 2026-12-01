@@ -53,6 +53,7 @@ const (
 // rolesForObs: roles a los que puede ir una lección según la observación que la respalda.
 var rolesForObs = map[string][]string{
 	ObsQAFail:      {"chef", "prep"},
+	ObsHumanFix:    {"chef", "prep"},
 	ObsScope:       {"chef", "prep"},
 	ObsFixed:       {"chef"},
 	ObsFalse:       {"reviewer"},
@@ -168,7 +169,11 @@ func CollectObservations(workdir string) ([]LessonObs, error) {
 							var failed []string
 							for _, e := range a.Evidence {
 								if e.ExitCode != 0 {
-									failed = append(failed, fmt.Sprintf("%s (exit %d)", e.Command, e.ExitCode))
+									f := fmt.Sprintf("%s (exit %d)", e.Command, e.ExitCode)
+									if len(e.Failures) > 0 {
+										f += ": " + strings.Join(e.Failures[:min(3, len(e.Failures))], " | ")
+									}
+									failed = append(failed, f)
 								}
 							}
 							txt := "Chunk «" + clip(c.Spec, 120) + "»: QA FAIL. " + a.QANotes
@@ -180,6 +185,11 @@ func CollectObservations(workdir string) ([]LessonObs, error) {
 					}
 				}
 			}
+		}
+
+		// Correcciones humanas al integrar.
+		if txt := humanCorrection(taskDir); txt != "" {
+			add("humano", ObsHumanFix, txt)
 		}
 
 		// Ledger de hallazgos.
@@ -332,6 +342,7 @@ func lessonsBlock(ls []Lesson) string {
 // RetroOptions configura bf retro.
 type RetroOptions struct {
 	Vault      string // bóveda de 0_Brain: dónde viven las lecciones
+	Telemetry  string // events.jsonl de la factoría (vacío: <workdir>/events.jsonl)
 	WorkDir    string // workdir del repositorio: tareas, telemetría y contabilidad de la retro
 	Agent      Agent
 	MaxRetries int
@@ -372,6 +383,9 @@ func Retro(ctx context.Context, o RetroOptions) (RetroResult, error) {
 		o.MaxRetries = 2
 	}
 	if _, err := MigrateLegacyLessons(o.Vault, o.WorkDir); err != nil {
+		return res, err
+	}
+	if _, err := MigrateLegacyEvents(o.WorkDir, o.Telemetry, ""); err != nil {
 		return res, err
 	}
 	st, err := LoadLessons(o.Vault, o.WorkDir)
@@ -446,7 +460,7 @@ Observaciones nuevas (dato):
 ~~~json
 %s
 ~~~
-Tipos: qa_fail y scope = error del chef o del plan (rol chef o prep); fixed = el chef introdujo un defecto que un revisor detectó (rol chef); false, intentional e irrelevant = el revisor señaló algo que no debía (rol reviewer: la acción dice qué NO señalar o cuándo).
+Tipos: qa_fail y scope = error del chef o del plan (rol chef o prep); human_fix = una persona corrigió lo revisado al integrarlo, la evidencia más fuerte de un error del chef o del plan (rol chef o prep: la acción dice qué no volver a hacer); fixed = el chef introdujo un defecto que un revisor detectó (rol chef); false, intentional e irrelevant = el revisor señaló algo que no debía (rol reviewer: la acción dice qué NO señalar o cuándo).
 
 Reglas:
 - Cada lección: un disparador concreto («cuando…», sin la palabra «cuando») y UNA acción, cada uno en menos de 200 caracteres, generalizable a otras tareas (no menciones nombres de archivo salvo convenciones).
@@ -598,9 +612,9 @@ func logEvent(o RetroOptions, r AgentResult, err error) {
 		"duration_ms": r.Duration.Milliseconds(), "role": "retro", "family": o.Agent.Family(), "model": u.Model,
 		"tokens_in": u.Input, "tokens_out": u.Output, "tokens_cache_read": u.CacheRead, "tokens_cache_write": u.CacheWrite,
 		"tokens_reasoning": u.Reasoning, "cost_usd": u.CostUSD}
-	js, _ := json.Marshal(ev)
-	if f, ferr := os.OpenFile(filepath.Join(o.WorkDir, "events.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); ferr == nil {
-		fmt.Fprintln(f, string(js))
-		f.Close()
+	path := o.Telemetry
+	if path == "" {
+		path = filepath.Join(o.WorkDir, "events.jsonl")
 	}
+	appendEvent(path, ev)
 }

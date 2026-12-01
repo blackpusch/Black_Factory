@@ -41,7 +41,10 @@ type IntegrateOptions struct {
 	Target string   // rama destino (p. ej. main)
 	Tests  []string // pruebas del proyecto, ejecutadas sobre el resultado de la fusión
 	Apply  bool     // si todo pasa, avanzar la rama destino al commit de integración
-	Now    time.Time
+	// KeepHistory fusiona con --no-ff y conserva los commits de la tarea (uno por
+	// intento de cada chunk). Por defecto se integra un solo commit (squash).
+	KeepHistory bool
+	Now         time.Time
 }
 
 // ErrNotCleared indica que el filtro no permite integrar todavía.
@@ -104,7 +107,7 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 	if in.MergeBase, err = gitC(man.Repo, "merge-base", in.ReviewedHead, in.TargetCommit); err != nil {
 		return fail(fmt.Errorf("sin historia común entre la rama revisada y %s: %s", o.Target, in.MergeBase))
 	}
-	if in.MergeBase == in.ReviewedHead {
+	if in.MergeBase == in.ReviewedHead || squashedBefore(taskDir, man.Repo, in) {
 		in.AlreadyMerged, in.Ready = true, true
 		in.Actions = []string{"la rama revisada ya está integrada en " + o.Target + ": no hay nada que hacer"}
 		return in, save(taskDir, in)
@@ -156,12 +159,24 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 		case <-done:
 		}
 	}()
-	msg := fmt.Sprintf("Integra %s en %s (Black Factory)", man.Branch, o.Target)
-	if out, err := gitC(tmp, "merge", "--no-ff", "--no-edit", "-m", msg, in.ReviewedHead); err != nil {
+	msg := integrationMessage(man, filepath.Base(filepath.Clean(taskDir)), in.ReviewedHead, o.Target)
+	mergeArgs := []string{"merge", "--squash", in.ReviewedHead}
+	if o.KeepHistory {
+		mergeArgs = []string{"merge", "--no-ff", "--no-edit", "-m", msg, in.ReviewedHead}
+	}
+	if out, err := gitC(tmp, mergeArgs...); err != nil {
 		gitC(tmp, "merge", "--abort")
+		gitC(tmp, "reset", "-q", "--merge") // un squash a medias no deja merge que abortar
 		in.Conflict = out
 		in.Actions = append(in.Actions, fmt.Sprintf("conflicto al fusionar con %s: una persona debe resolverlo en la rama de la tarea (merge de %s en el worktree), y repetir build reverify, review packet, el panel, cycle decide y gate check", o.Target, o.Target))
 		return in, save(taskDir, in)
+	}
+	if !o.KeepHistory {
+		// --allow-empty: si el destino ya tiene el mismo contenido, el flujo sigue
+		// igual que con --no-ff (comprobaciones y re-revisión por solapamiento).
+		if out, err := gitC(tmp, "commit", "-q", "--allow-empty", "-m", msg); err != nil {
+			return fail(fmt.Errorf("no se pudo crear el commit de integración: %s", out))
+		}
 	}
 	if in.MergeCommit, err = gitC(tmp, "rev-parse", "HEAD"); err != nil {
 		return fail(err)
@@ -190,11 +205,17 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 	if in.Checks, _, err = builder.RunChecks(tmp, checks); err != nil {
 		return fail(err)
 	}
+	// Lo que falla se diagnostica repitiéndolo en copias LIMPIAS (no en este
+	// worktree, cuyo estado heredaría una segunda ejecución): del cambio y de la
+	// base. La salida original se conserva; nada de esto permite integrar.
+	if err := diagnoseFailures(man.Repo, in.MergeCommit, in.TargetCommit, in.Checks); err != nil {
+		return fail(err)
+	}
 	in.ChecksPassed = true
 	for _, c := range in.Checks {
 		if c.ExitCode != 0 {
 			in.ChecksPassed = false
-			in.Actions = append(in.Actions, fmt.Sprintf("la comprobación `%s` (%s) falla sobre el resultado de la fusión con %s", c.Command, c.Chunk, o.Target))
+			in.Actions = append(in.Actions, failureAction(c, o.Target))
 		}
 	}
 	if len(in.Overlap) > 0 {
@@ -218,8 +239,56 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 			return fail(err)
 		}
 		in.Applied = true
+		// El documento de la tarea se cierra con la evidencia de la integración.
+		// La integración ya está hecha: si esto falla, se avisa sin deshacerla.
+		var project []builder.CheckResult
+		for _, c := range in.Checks {
+			if c.Chunk == "proyecto" {
+				project = append(project, c)
+			}
+		}
+		if err := builder.RecordIntegration(taskDir, o.Target, in.MergeCommit, project, o.Now); err != nil {
+			in.Actions = append(in.Actions, "aviso: la integración se aplicó, pero no se pudo cerrar el documento de la tarea: "+err.Error())
+		}
 	}
 	return in, save(taskDir, in)
+}
+
+// squashedBefore: una integración anterior de este mismo commit revisado ya se
+// aplicó y su commit de integración está en la rama destino. Con squash, el
+// commit revisado no es ancestro del destino y la comprobación por ancestros no basta.
+func squashedBefore(taskDir, repo string, in Integration) bool {
+	var prev Integration
+	if readJSON(filepath.Join(taskDir, "gate", "integration.json"), &prev) != nil {
+		return false
+	}
+	if !prev.Applied || prev.MergeCommit == "" || prev.ReviewedHead != in.ReviewedHead || prev.Target != in.Target {
+		return false
+	}
+	_, err := gitC(repo, "merge-base", "--is-ancestor", prev.MergeCommit, in.TargetCommit)
+	return err == nil
+}
+
+// integrationMessage es el mensaje del commit de integración: el título del
+// documento (FTD o spec) y de dónde sale, para que el historial se lea solo.
+func integrationMessage(man builder.Manifest, task, reviewed, target string) string {
+	title := ""
+	if raw, err := os.ReadFile(man.Doc); err == nil {
+		for _, l := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(l, "# ") {
+				title = strings.TrimSpace(strings.TrimPrefix(l, "# "))
+				break
+			}
+		}
+	}
+	if title == "" {
+		title = "Integra " + man.Branch + " en " + target
+	}
+	short := reviewed
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	return fmt.Sprintf("%s\n\nIntegrado por Black Factory desde %s (commit revisado %s).\nTarea: %s\n", title, man.Branch, short, task)
 }
 
 // advance mueve la rama destino de old a next solo si sigue en old. Si la
@@ -295,7 +364,17 @@ func renderIntegration(in Integration) string {
 	if len(in.Checks) > 0 {
 		b.WriteString("\n## Comprobaciones sobre el resultado de la fusión\n\n")
 		for _, c := range in.Checks {
-			fmt.Fprintf(&b, "- %s: `%s` → %d\n", c.Chunk, c.Command, c.ExitCode)
+			diag := ""
+			if c.Diagnosis != "" {
+				diag = " (" + diagnosisLabel[c.Diagnosis] + ")"
+			}
+			fmt.Fprintf(&b, "- %s: `%s` → %d%s\n", c.Chunk, c.Command, c.ExitCode, diag)
+			if c.DiagnosisNote != "" {
+				fmt.Fprintf(&b, "  - %s\n", strings.ReplaceAll(c.DiagnosisNote, "`", "'"))
+			}
+			for _, f := range c.Failures {
+				fmt.Fprintf(&b, "  - fallo: `%s`\n", strings.ReplaceAll(f, "`", "'"))
+			}
 		}
 	}
 	if len(in.Actions) > 0 {

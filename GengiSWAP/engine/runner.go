@@ -22,6 +22,12 @@ type Evidence struct {
 	Output     string `json:"output"`
 	Truncated  bool   `json:"truncated"`
 	DurationMs int64  `json:"duration_ms"`
+	// Failures son las líneas de fallo (pruebas que fallan, pánicos, errores no
+	// capturados) extraídas de la salida COMPLETA, no solo de lo que se conserva.
+	Failures []string `json:"failures,omitempty"`
+	// FailuresTruncated: hubo más líneas de fallo de las que se conservan; puede
+	// faltar alguna (un diagnóstico por comparación no puede descartarla).
+	FailuresTruncated bool `json:"failures_truncated,omitempty"`
 }
 
 type CommandRunner interface {
@@ -60,11 +66,14 @@ func (r ShellRunner) Run(ctx context.Context, command string) (Evidence, error) 
 	// Solo se retienen el principio y el final mientras se ejecuta: una suite
 	// verbosa no ocupa más memoria que la evidencia que se conserva.
 	buf := &headTail{half: max / 2}
-	cmd.Stdout, cmd.Stderr = buf, buf
+	fails := &failureLines{}
+	out := &captureOutput{buf: buf, fails: fails}
+	cmd.Stdout, cmd.Stderr = out, out
 	start := time.Now()
 	err := cmd.Run()
 	ev := Evidence{Command: command, DurationMs: time.Since(start).Milliseconds()}
 	ev.Output, ev.Truncated = buf.text()
+	ev.Failures, ev.FailuresTruncated = fails.lines()
 
 	if ctx.Err() != nil {
 		return ev, ctx.Err() // pausa o cancelación del anillo: no es evidencia
@@ -260,6 +269,95 @@ func (g GitWorkspace) Revert(ctx context.Context, base string) error {
 		return err
 	}
 	return nil
+}
+
+// captureOutput reparte la salida entre la evidencia acotada y el extractor de
+// fallos. Es un puntero comparable: exec serializa las escrituras de stdout y
+// stderr cuando ambos son el mismo writer.
+type captureOutput struct {
+	buf   *headTail
+	fails *failureLines
+}
+
+func (c *captureOutput) Write(p []byte) (int, error) {
+	c.buf.Write(p)
+	c.fails.Write(p)
+	return len(p), nil
+}
+
+const (
+	maxFailureLines = 20
+	maxFailureLen   = 300
+)
+
+var (
+	reANSI = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	// Formatos habituales de fallo: Go (--- FAIL, FAIL pkg, panic:), vitest y jest
+	// (FAIL archivo > prueba, ×/✗/✕, Error: …), pytest (FAILED), TAP (not ok) y
+	// errores de aserción o no capturados.
+	reFailureLine = regexp.MustCompile(`^(--- FAIL\b|FAIL\b|FAILED\b|not ok\b|panic:|[×✗✕] |Error: |AssertionError)|AssertionError|Unhandled (Rejection|Error)`)
+)
+
+// failureLines recorre toda la salida y conserva las líneas de fallo (únicas y
+// acotadas), aunque la evidencia guarde solo el principio y el final.
+type failureLines struct {
+	mu        sync.Mutex
+	partial   []byte
+	found     []string
+	seen      map[string]bool
+	truncated bool // se descartaron líneas de fallo por el tope
+}
+
+func (f *failureLines) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	data := append(f.partial, p...)
+	for {
+		i := bytes.IndexByte(data, '\n')
+		if i < 0 {
+			break
+		}
+		f.consider(data[:i])
+		data = data[i+1:]
+	}
+	if len(data) > 4096 { // una línea gigantesca sin salto no crece sin límite
+		data = data[len(data)-4096:]
+	}
+	f.partial = append([]byte{}, data...)
+	return len(p), nil
+}
+
+func (f *failureLines) consider(raw []byte) {
+	line := strings.TrimSpace(reANSI.ReplaceAllString(strings.ToValidUTF8(string(raw), ""), ""))
+	if line == "" || !reFailureLine.MatchString(line) {
+		return
+	}
+	if r := []rune(line); len(r) > maxFailureLen {
+		line = string(r[:maxFailureLen]) + "…"
+	}
+	if f.seen == nil {
+		f.seen = map[string]bool{}
+	}
+	if f.seen[line] {
+		return
+	}
+	if len(f.found) >= maxFailureLines {
+		f.truncated = true // una línea de fallo nueva que ya no cabe
+		return
+	}
+	f.seen[line] = true
+	f.found = append(f.found, line)
+}
+
+// lines devuelve las líneas de fallo conservadas e indica si se descartó alguna.
+func (f *failureLines) lines() ([]string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.partial) > 0 {
+		f.consider(f.partial)
+		f.partial = nil
+	}
+	return append([]string(nil), f.found...), f.truncated
 }
 
 // headTail es un io.Writer acotado: guarda los primeros half bytes y los

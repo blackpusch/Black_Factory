@@ -13,7 +13,19 @@ los archivos del worktree. **No modifiques nada.**
 - **Corrección:** errores de lógica, casos límite (nulos, vacíos, desbordes,
   concurrencia) y manejo de errores.
 - **Pruebas:** que la lógica nueva tenga tests que de verdad puedan fallar, y
-  que la evidencia de gengis corresponda a esos tests.
+  que la evidencia de gengis corresponda a esos tests. Para cada
+  comportamiento que promete el documento, **señala la aserción que fallaría
+  si ese comportamiento se rompiera** (`archivo:línea`). Si no la encuentras,
+  es un hallazgo: el comportamiento no está demostrado.
+  - Una prueba que inspecciona documentación, texto, comentarios o
+    configuración demuestra algo sobre ese archivo, no sobre el código. Si es
+    la única evidencia de un comportamiento prometido, es un `P1`: la evidencia
+    debe ejercitar ese comportamiento (p. ej., si PostgreSQL debe impedir una
+    operación duplicada, la prueba intenta la operación dos veces y observa el
+    resultado).
+  - Desconfía de aserciones que pasarían igual con la implementación rota:
+    umbrales de tiempo absolutos, comprobar solo que no hubo excepción, o
+    probar el mock en lugar del código.
 - **Arquitectura y convenciones:** coherencia con 0_Brain (constitution,
   decisiones previas) y con el código existente; abstracciones innecesarias
   (YAGNI).

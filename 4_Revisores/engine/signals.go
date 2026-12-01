@@ -12,9 +12,12 @@ import (
 // sesión en src/app.js): el criterio de riesgo es lo que hace el código.
 type Signal struct {
 	Kind string `json:"kind"`
-	File string `json:"file"`
-	Line int    `json:"line"` // línea en la versión nueva del archivo
+	File string `json:"file"` // ruta nueva; si Removed, la ruta en la versión anterior
+	Line int    `json:"line"` // línea en la versión nueva (o en la anterior si Removed)
 	Text string `json:"text"`
+	// Removed: la operación sensible se ELIMINA (p. ej. se retira un control de
+	// acceso). Quitar una protección es tan sensible como añadirla.
+	Removed bool `json:"removed,omitempty"`
 }
 
 // Límites de las señales guardadas: por tipo y archivo (para que un archivo
@@ -38,57 +41,82 @@ var signalRules = []struct {
 	{"ejecución de comandos o código", regexp.MustCompile(`(?i)(\beval\s*\(|exec\.command\s*\(|child_process|\bsubprocess\.|os\.system\s*\(|runtime\.getruntime\(\)\.exec|shell\s*=\s*true|\bpickle\.loads?\s*\(|yaml\.load\s*\()`)},
 	{"control de acceso", regexp.MustCompile(`(?i)(\bis_?admin\b|\bis_?superuser\b|permission_classes|@preauthorize|\bauthorize\s*\(|has_?permission|chmod\s+0?777)`)},
 	{"CORS o protección CSRF", regexp.MustCompile(`(?i)(access-control-allow-(origin|credentials)|\bcors\s*\(|csrf_exempt|csrf\s*[:=]\s*false|x-frame-options|content-security-policy)`)},
+	// Idempotencia y deduplicación: un fallo aquí duplica o pierde operaciones
+	// (cobros, pedidos, llamadas) sin que ninguna prueba ordinaria lo note.
+	{"idempotencia o deduplicación", regexp.MustCompile(`(?i)(idempoten|\bdedup|on\s+conflict\s+(\([^)]*\)\s+)?do\s+nothing|\bsetnx\b|["']nx["']|\bset\b[^\n]*\bnx\b|exactly[-_ ]once)`)},
+	// Webhooks y firmas: entrada no confiable que se autentica por una firma.
+	{"webhooks o verificación de firmas", regexp.MustCompile(`(?i)(webhook|x-hub-signature|stripe-signature|x-twilio-signature|telnyx-signature|verify_?signature|timingsafeequal|compare_digest|hmac\.equal)`)},
+	// Concurrencia: carreras y bloqueos (asignación única, doble gasto, interbloqueos).
+	{"concurrencia o bloqueos", regexp.MustCompile(`(?i)(\bfor\s+(no\s+key\s+)?update\b|\bskip\s+locked\b|\bfor\s+share\b|pg_(try_)?advisory|advisory_lock|\bsync\.(rw)?mutex\b|\bredlock\b|isolation\s+level|\bserializable\b|\b(begin|start)\s+transaction\b|\bselect\s+[^\n]*\bfor\s+update)`)},
 }
 
-var reHunk = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+var reHunk = regexp.MustCompile(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 
-// ScanSignals recorre las líneas añadidas de un diff unificado (incluidos los
-// archivos nuevos) y devuelve las operaciones sensibles con su archivo y
-// línea. Los archivos de documentación no cuentan. truncated indica que se
-// alcanzó un límite y hay señales sin listar.
+// ScanSignals recorre las líneas añadidas y eliminadas de un diff unificado
+// (incluidos archivos nuevos y borrados) y devuelve las operaciones sensibles
+// con su archivo y línea: las añadidas con la ruta y la línea nuevas, y las
+// eliminadas (Removed) con la ruta y la línea de la versión anterior. Los
+// archivos de documentación no cuentan. truncated indica que se alcanzó un
+// límite y hay señales sin listar.
 func ScanSignals(diff string) (out []Signal, truncated bool) {
-	file, line, skip, header := "", 0, true, false
+	newFile, oldFile := "", ""
+	newLine, oldLine := 0, 0
+	skipNew, skipOld, header := true, true, false
 	perKey := map[string]int{}
+	path := func(raw, prefix string) (string, bool) {
+		p := strings.TrimSuffix(raw, "\t")
+		if p == "/dev/null" {
+			return "", true
+		}
+		if uq, err := strconv.Unquote(p); err == nil {
+			p = uq
+		}
+		p = strings.TrimPrefix(p, prefix)
+		return p, reDocFile.MatchString(p)
+	}
+	scan := func(text, file string, line int, removed bool) {
+		for _, r := range signalRules {
+			if !r.re.MatchString(text) {
+				continue
+			}
+			k := r.kind + "\x00" + file + "\x00" + strconv.FormatBool(removed)
+			if perKey[k] >= MaxSignalsPerKindFile || len(out) >= MaxSignals {
+				truncated = true
+				continue
+			}
+			perKey[k]++
+			out = append(out, Signal{Kind: r.kind, File: file, Line: line, Text: redact(clip(strings.TrimSpace(text), 160)), Removed: removed})
+		}
+	}
 	for _, l := range strings.Split(diff, "\n") {
 		switch {
 		case strings.HasPrefix(l, "diff --git ") || strings.HasPrefix(l, "diff --cc ") || strings.HasPrefix(l, "diff --combined "):
-			file, skip, header = "", true, true
+			newFile, oldFile, skipNew, skipOld, header = "", "", true, true, true
+		case header && strings.HasPrefix(l, "--- "):
+			oldFile, skipOld = path(strings.TrimPrefix(l, "--- "), "a/")
 		case header && strings.HasPrefix(l, "+++ "):
-			p := strings.TrimSuffix(strings.TrimPrefix(l, "+++ "), "\t")
-			if p == "/dev/null" {
-				file, skip = "", true
-				continue
-			}
-			if uq, err := strconv.Unquote(p); err == nil {
-				p = uq
-			}
-			p = strings.TrimPrefix(p, "b/")
-			file, skip = p, reDocFile.MatchString(p)
+			newFile, skipNew = path(strings.TrimPrefix(l, "+++ "), "b/")
 		case header && !strings.HasPrefix(l, "@@"):
-			// resto de la cabecera (index, ---, modos, Binary files…)
+			// resto de la cabecera (index, modos, Binary files…)
 		case strings.HasPrefix(l, "@@"):
 			header = false
 			if m := reHunk.FindStringSubmatch(l); m != nil {
-				line, _ = strconv.Atoi(m[1])
+				oldLine, _ = strconv.Atoi(m[1])
+				newLine, _ = strconv.Atoi(m[2])
 			}
 		case strings.HasPrefix(l, "+"):
-			if !skip && file != "" {
-				for _, r := range signalRules {
-					if !r.re.MatchString(l[1:]) {
-						continue
-					}
-					k := r.kind + "\x00" + file
-					if perKey[k] >= MaxSignalsPerKindFile || len(out) >= MaxSignals {
-						truncated = true
-						continue
-					}
-					perKey[k]++
-					out = append(out, Signal{Kind: r.kind, File: file, Line: line, Text: redact(clip(strings.TrimSpace(l[1:]), 160))})
-				}
+			if !skipNew && newFile != "" {
+				scan(l[1:], newFile, newLine, false)
 			}
-			line++
+			newLine++
+		case strings.HasPrefix(l, "-"):
+			if !skipOld && oldFile != "" {
+				scan(l[1:], oldFile, oldLine, true)
+			}
+			oldLine++
 		case strings.HasPrefix(l, " "):
-			line++
+			newLine++
+			oldLine++
 		}
 	}
 	return out, truncated
@@ -118,11 +146,15 @@ func signalReasons(sig []Signal) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, s := range sig {
-		k := s.Kind + "\x00" + s.File
+		k := s.Kind + "\x00" + s.File + "\x00" + strconv.FormatBool(s.Removed)
 		if seen[k] {
 			continue
 		}
 		seen[k] = true
+		if s.Removed {
+			out = append(out, fmt.Sprintf("operación sensible ELIMINADA del código (%s): %s:%d (versión anterior)", s.Kind, s.File, s.Line))
+			continue
+		}
 		out = append(out, fmt.Sprintf("operación sensible en el código añadido (%s): %s:%d", s.Kind, s.File, s.Line))
 	}
 	return out
