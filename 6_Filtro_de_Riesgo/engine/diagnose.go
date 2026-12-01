@@ -41,6 +41,9 @@ func failureAction(c builder.CheckResult, target string) string {
 	case DiagFlaky:
 		return base + "; en una copia limpia del cambio pasa: depende del estado o del entorno (intermitente o indeterminada); arregla la prueba, no el cambio"
 	case DiagUndetermined:
+		if c.DiagnosisNote != "" {
+			return base + "; falla también en " + target + ", pero " + c.DiagnosisNote + " (causa indeterminada)"
+		}
 		return base + "; falla también en " + target + ", pero el comando no indica qué prueba falla: no se puede saber si esta tarea añade fallos (causa indeterminada)"
 	}
 	return base
@@ -137,16 +140,19 @@ func diagnoseFailures(repo, mergeCommit, targetCommit string, checks []builder.C
 		default:
 			// Falla en ambas: se compara por prueba, no por código de salida. El
 			// mismo comando puede fallar por TestA en la base y por TestB con el cambio.
-			checks[i].Diagnosis, checks[i].DiagnosisNote = compareFailures(ch.Failures, bs.Failures)
+			checks[i].Diagnosis, checks[i].DiagnosisNote = compareFailures(ch, bs)
 		}
 	}
 	return nil
 }
 
 // compareFailures clasifica un comando que falla en el cambio y en la base según
-// qué pruebas fallan en cada uno.
-func compareFailures(change, base []string) (diagnosis, note string) {
-	cs, bs := failureSet(change), failureSet(base)
+// qué pruebas fallan en cada uno. Si las líneas de fallo están truncadas y esa
+// pérdida impide decidir, la causa es indeterminada: con el cambio truncado
+// puede haber fallos nuevos sin capturar; con la base truncada, un fallo
+// «nuevo» del cambio puede estar entre los no capturados de la base.
+func compareFailures(change, base builder.CheckResult) (diagnosis, note string) {
+	cs, bs := failureSet(change.Failures), failureSet(base.Failures)
 	if len(cs) == 0 || len(bs) == 0 {
 		return DiagUndetermined, ""
 	}
@@ -155,6 +161,12 @@ func compareFailures(change, base []string) (diagnosis, note string) {
 		if !bs[f] {
 			only = append(only, f)
 		}
+	}
+	if len(only) == 0 && change.FailuresTruncated {
+		return DiagUndetermined, "las líneas de fallo del cambio están truncadas: no se pueden descartar fallos adicionales"
+	}
+	if len(only) > 0 && base.FailuresTruncated {
+		return DiagUndetermined, "las líneas de fallo de la base están truncadas: no se puede asegurar que los fallos del cambio sean nuevos"
 	}
 	if len(only) == 0 {
 		return DiagPreexisting, ""

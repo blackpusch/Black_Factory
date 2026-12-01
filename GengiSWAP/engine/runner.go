@@ -25,6 +25,9 @@ type Evidence struct {
 	// Failures son las líneas de fallo (pruebas que fallan, pánicos, errores no
 	// capturados) extraídas de la salida COMPLETA, no solo de lo que se conserva.
 	Failures []string `json:"failures,omitempty"`
+	// FailuresTruncated: hubo más líneas de fallo de las que se conservan; puede
+	// faltar alguna (un diagnóstico por comparación no puede descartarla).
+	FailuresTruncated bool `json:"failures_truncated,omitempty"`
 }
 
 type CommandRunner interface {
@@ -70,7 +73,7 @@ func (r ShellRunner) Run(ctx context.Context, command string) (Evidence, error) 
 	err := cmd.Run()
 	ev := Evidence{Command: command, DurationMs: time.Since(start).Milliseconds()}
 	ev.Output, ev.Truncated = buf.text()
-	ev.Failures = fails.lines()
+	ev.Failures, ev.FailuresTruncated = fails.lines()
 
 	if ctx.Err() != nil {
 		return ev, ctx.Err() // pausa o cancelación del anillo: no es evidencia
@@ -298,10 +301,11 @@ var (
 // failureLines recorre toda la salida y conserva las líneas de fallo (únicas y
 // acotadas), aunque la evidencia guarde solo el principio y el final.
 type failureLines struct {
-	mu      sync.Mutex
-	partial []byte
-	found   []string
-	seen    map[string]bool
+	mu        sync.Mutex
+	partial   []byte
+	found     []string
+	seen      map[string]bool
+	truncated bool // se descartaron líneas de fallo por el tope
 }
 
 func (f *failureLines) Write(p []byte) (int, error) {
@@ -324,9 +328,6 @@ func (f *failureLines) Write(p []byte) (int, error) {
 }
 
 func (f *failureLines) consider(raw []byte) {
-	if len(f.found) >= maxFailureLines {
-		return
-	}
 	line := strings.TrimSpace(reANSI.ReplaceAllString(strings.ToValidUTF8(string(raw), ""), ""))
 	if line == "" || !reFailureLine.MatchString(line) {
 		return
@@ -337,20 +338,26 @@ func (f *failureLines) consider(raw []byte) {
 	if f.seen == nil {
 		f.seen = map[string]bool{}
 	}
-	if !f.seen[line] {
-		f.seen[line] = true
-		f.found = append(f.found, line)
+	if f.seen[line] {
+		return
 	}
+	if len(f.found) >= maxFailureLines {
+		f.truncated = true // una línea de fallo nueva que ya no cabe
+		return
+	}
+	f.seen[line] = true
+	f.found = append(f.found, line)
 }
 
-func (f *failureLines) lines() []string {
+// lines devuelve las líneas de fallo conservadas e indica si se descartó alguna.
+func (f *failureLines) lines() ([]string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.partial) > 0 {
 		f.consider(f.partial)
 		f.partial = nil
 	}
-	return append([]string(nil), f.found...)
+	return append([]string(nil), f.found...), f.truncated
 }
 
 // headTail es un io.Writer acotado: guarda los primeros half bytes y los

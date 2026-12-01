@@ -24,7 +24,10 @@ func TestFailureLinesFromWholeOutput(t *testing.T) {
 	for i := 0; i < len(s); i += 7 {
 		f.Write([]byte(s[i:min(i+7, len(s))]))
 	}
-	got := f.lines()
+	got, truncated := f.lines()
+	if truncated {
+		t.Fatal("seis líneas de fallo caben sin truncar")
+	}
 	want := []string{
 		"FAIL  test/no-agents.test.ts > sin agentes > reconecta",
 		"Error: Timed out waiting for offer after reconnect",
@@ -42,14 +45,14 @@ func TestFailureLinesFromWholeOutput(t *testing.T) {
 func TestFailureLinesQuietAndBounded(t *testing.T) {
 	f := &failureLines{}
 	f.Write([]byte("ok  \tgithub.com/x\t0.1s\n✓ test/a.test.ts (3 tests)\n Test Files  7 passed (7)\nPASS\n"))
-	if got := f.lines(); len(got) != 0 {
+	if got, _ := f.lines(); len(got) != 0 {
 		t.Fatalf("una suite en verde no tiene fallos: %q", got)
 	}
 	g := &failureLines{}
 	for i := 0; i < 100; i++ {
 		g.Write([]byte("--- FAIL: TestN" + strings.Repeat("x", i) + "\n"))
 	}
-	if n := len(g.lines()); n != maxFailureLines {
-		t.Fatalf("tope de %d líneas, got %d", maxFailureLines, n)
+	if got, truncated := g.lines(); len(got) != maxFailureLines || !truncated {
+		t.Fatalf("tope de %d líneas y marca de truncado: %d %v", maxFailureLines, len(got), truncated)
 	}
 }
