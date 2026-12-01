@@ -6,15 +6,32 @@ package orchestrator
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
+
+	"blackfactory/pkg/bfcore"
 )
 
+// telemetryMu coordina las escrituras dentro de un proceso; lockTelemetry, entre
+// procesos (varias ejecuciones de bf a la vez sobre la misma factoría).
 var telemetryMu sync.Mutex
+
+// lockTelemetry adquiere el cerrojo de archivo <telemetría>.lock, compartido por
+// la escritura ordinaria y la migración: sin él, un evento añadido por otro
+// proceso entre la lectura y el reemplazo de la migración se perdería.
+func lockTelemetry(path string) (*bfcore.FileLock, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	return bfcore.AcquireFileLock(path+".lock", 30*time.Second)
+}
 
 // DefaultTelemetry es <factoría>/Orchestrator/telemetria/events.jsonl (ignorado por git).
 func DefaultTelemetry(factoryRoot string) string {
@@ -32,9 +49,11 @@ func appendEvent(path string, ev map[string]any) {
 	}
 	telemetryMu.Lock()
 	defer telemetryMu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return
+	lock, err := lockTelemetry(path)
+	if err != nil {
+		return // la telemetría nunca detiene la tubería
 	}
+	defer lock.Unlock()
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		return
@@ -83,6 +102,10 @@ func MigrateLegacyEvents(workdir, telemetry, project string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Un lote se identifica por ruta y contenido: un workdir recreado en la misma
+	// ruta con otro events.jsonl es otro lote y se migra.
+	sum := sha256.Sum256(raw)
+	digest := hex.EncodeToString(sum[:])
 	if project == "" {
 		project = workdirProject(workdir)
 	}
@@ -109,12 +132,19 @@ func MigrateLegacyEvents(workdir, telemetry, project string) (int, error) {
 
 	telemetryMu.Lock()
 	defer telemetryMu.Unlock()
+	lock, err := lockTelemetry(telemetry)
+	if err != nil {
+		return 0, err
+	}
+	defer lock.Unlock()
 	current, err := os.ReadFile(telemetry)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return 0, err
 	}
-	if !migratedBefore(current, source) {
-		marker, _ := json.Marshal(map[string]any{"stage": "migracion-telemetria", "source": source, "events": len(lines)})
+	migrated := 0
+	if !migratedBefore(current, source, digest) {
+		migrated = len(lines)
+		marker, _ := json.Marshal(map[string]any{"stage": "migracion-telemetria", "source": source, "sha256": digest, "events": len(lines)})
 		var buf []byte
 		buf = append(buf, current...)
 		if len(buf) > 0 && buf[len(buf)-1] != '\n' {
@@ -131,11 +161,12 @@ func MigrateLegacyEvents(workdir, telemetry, project string) (int, error) {
 	if err := os.Rename(legacy, legacy+".migrado"); err != nil {
 		return 0, err
 	}
-	return len(lines), nil
+	return migrated, nil // 0 si este mismo lote ya se había copiado
 }
 
-// migratedBefore: la telemetría ya tiene la marca de migración de ese origen.
-func migratedBefore(telemetry []byte, source string) bool {
+// migratedBefore: la telemetría ya tiene la marca de migración de ese lote
+// (mismo origen y mismo contenido).
+func migratedBefore(telemetry []byte, source, digest string) bool {
 	sc := bufio.NewScanner(strings.NewReader(string(telemetry)))
 	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
 	for sc.Scan() {
@@ -144,8 +175,9 @@ func migratedBefore(telemetry []byte, source string) bool {
 		}
 		var ev struct {
 			Stage, Source string
+			SHA256        string `json:"sha256"`
 		}
-		if json.Unmarshal(sc.Bytes(), &ev) == nil && ev.Stage == "migracion-telemetria" && ev.Source == source {
+		if json.Unmarshal(sc.Bytes(), &ev) == nil && ev.Stage == "migracion-telemetria" && ev.Source == source && ev.SHA256 == digest {
 			return true
 		}
 	}

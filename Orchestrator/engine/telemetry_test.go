@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMigrateLegacyEventsToFactoryTelemetry(t *testing.T) {
@@ -84,5 +85,68 @@ func TestStatsFiltersByProject(t *testing.T) {
 	}
 	if !strings.Contains(onlyB.String(), "1 llamadas") || !strings.Contains(onlyB.String(), "7 tokens de entrada") {
 		t.Fatalf("solo el proyecto b:\n%s", onlyB.String())
+	}
+}
+
+// La migración y la escritura ordinaria comparten un cerrojo entre procesos:
+// con el cerrojo tomado por «otro proceso», ambas esperan, y al soltarlo cada
+// evento queda registrado exactamente una vez.
+func TestTelemetryLockSerializesMigrationAndWrites(t *testing.T) {
+	t.Parallel()
+	wd := t.TempDir()
+	os.WriteFile(filepath.Join(wd, "events.jsonl"), []byte(`{"role":"chef","actor":"viejo","project":"p"}`+"\n"), 0o644)
+	central := filepath.Join(t.TempDir(), "events.jsonl")
+	other, err := lockTelemetry(central) // «otro proceso» en mitad de una escritura
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 2)
+	go func() { _, err := MigrateLegacyEvents(wd, central, ""); done <- err }()
+	go func() {
+		appendEvent(central, map[string]any{"role": "spec", "actor": "nuevo", "project": "p"})
+		done <- nil
+	}()
+	time.Sleep(200 * time.Millisecond)
+	if raw, _ := os.ReadFile(central); len(raw) != 0 {
+		t.Fatalf("con el cerrojo tomado nadie escribe:\n%s", raw)
+	}
+	other.Unlock()
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, _ := os.ReadFile(central)
+	for _, w := range []string{`"actor":"viejo"`, `"actor":"nuevo"`} {
+		if strings.Count(string(raw), w) != 1 {
+			t.Fatalf("%s debe estar exactamente una vez:\n%s", w, raw)
+		}
+	}
+}
+
+// Un lote se identifica por ruta y contenido: reintentar el mismo no duplica;
+// otro events.jsonl en la misma ruta (workdir recreado) sí se migra.
+func TestMigrateLegacyEventsDistinctBatchesSamePath(t *testing.T) {
+	t.Parallel()
+	wd := t.TempDir()
+	central := filepath.Join(t.TempDir(), "events.jsonl")
+	legacy := filepath.Join(wd, "events.jsonl")
+	os.WriteFile(legacy, []byte(`{"role":"chef","actor":"lote1","project":"p"}`+"\n"), 0o644)
+	if n, err := MigrateLegacyEvents(wd, central, ""); err != nil || n != 1 {
+		t.Fatalf("primer lote: %d %v", n, err)
+	}
+	// Reintento del mismo lote (interrupción antes de renombrar): no duplica.
+	os.Rename(legacy+".migrado", legacy)
+	if n, err := MigrateLegacyEvents(wd, central, ""); err != nil || n != 0 {
+		t.Fatalf("el mismo lote no se vuelve a copiar: %d %v", n, err)
+	}
+	// Workdir recreado en la misma ruta con otro contenido: se migra.
+	os.WriteFile(legacy, []byte(`{"role":"spec","actor":"lote2","project":"p"}`+"\n"), 0o644)
+	if n, err := MigrateLegacyEvents(wd, central, ""); err != nil || n != 1 {
+		t.Fatalf("un lote distinto en la misma ruta se migra: %d %v", n, err)
+	}
+	raw, _ := os.ReadFile(central)
+	if strings.Count(string(raw), `"actor":"lote1"`) != 1 || strings.Count(string(raw), `"actor":"lote2"`) != 1 {
+		t.Fatalf("cada lote exactamente una vez:\n%s", raw)
 	}
 }
