@@ -237,14 +237,19 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		} else {
 			fmt.Fprintln(out, "AVISO: enforce_distinct_reviewer_family está desactivado; no se comprueban las familias")
 		}
+		stale := orchestrator.StaleBinaries(root)
+		for _, b := range stale {
+			fmt.Fprintf(out, "  [aviso] binario desactualizado: %s (compilado %s) es más viejo que %s (%s); recompílalo\n",
+				b.Binary, b.Built.Format("2006-01-02 15:04"), b.Source, b.Edited.Format("2006-01-02 15:04"))
+		}
 		provs := orchestrator.ProvidersWithChains(fallbackChains, agents)
 		if ra, err := orchestrator.BuildRoleAgent(cfg, "retro", "intake"); err == nil {
 			provs = orchestrator.ProvidersWithChains(fallbackChains, map[string]orchestrator.Agent{"retro": ra}, agents)
 		}
 		findings := append(orchestrator.AuditEnv(os.Environ()), orchestrator.AuditUserConfig("", provs)...)
 		warn, risk := orchestrator.PrintAudit(out, findings)
-		if *strict && warn+risk > 0 {
-			fmt.Fprintf(errOut, "--strict: %d aviso(s) y %d riesgo(s) en la configuración de usuario\n", warn, risk)
+		if *strict && warn+risk+len(stale) > 0 {
+			fmt.Fprintf(errOut, "--strict: %d aviso(s) y %d riesgo(s) en la configuración de usuario, %d binario(s) desactualizado(s)\n", warn, risk, len(stale))
 			return exitError
 		}
 		return exitOK
