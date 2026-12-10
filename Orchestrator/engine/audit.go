@@ -271,9 +271,21 @@ func codexConfigItems(path string) []string {
 
 // Providers devuelve los proveedores distintos de un conjunto de agentes.
 func Providers(agents ...map[string]Agent) []string {
+	return ProvidersWithChains(nil, agents...)
+}
+
+// ProvidersWithChains devuelve los proveedores distintos de mapas y cadenas de respaldo.
+func ProvidersWithChains(chains map[string][]Agent, agents ...map[string]Agent) []string {
 	set := map[string]bool{}
 	for _, m := range agents {
 		for _, a := range m {
+			if c, ok := a.(CLIAgent); ok {
+				set[c.Provider] = true
+			}
+		}
+	}
+	for _, list := range chains {
+		for _, a := range list {
 			if c, ok := a.(CLIAgent); ok {
 				set[c.Provider] = true
 			}

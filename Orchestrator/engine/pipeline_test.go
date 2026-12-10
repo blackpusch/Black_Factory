@@ -278,10 +278,9 @@ func TestSwarmReviewCommands(t *testing.T) {
 		if role != "chef" && rc.TimeoutMinutes != 15 {
 			t.Errorf("%s: timeout_minutes=%d, esperaba 15", role, rc.TimeoutMinutes)
 		}
-		for _, provider := range []*RoleConfig{&rc, rc.Fallback} {
-			if provider == nil {
-				continue
-			}
+		all := append([]RoleConfig{rc}, rc.AllFallbacks()...)
+		for i := range all {
+			provider := &all[i]
 			provider.Binary = "stub"
 			agent, err := cliAgent(*provider)
 			if err != nil {
@@ -304,6 +303,30 @@ func TestSwarmReviewCommands(t *testing.T) {
 	cmd, _, err := (CLIAgent{Provider: "agy", Swarm: true}).command(context.Background(), AgentRequest{Role: "reviewer:quality", Prompt: "informe"})
 	if err != nil || cmd.Args[1] != "-p" || !strings.HasPrefix(cmd.Args[2], "/swarm ") || !strings.HasSuffix(cmd.Args[2], "informe") {
 		t.Fatalf("swarm opt-in en agy: err=%v args=%v", err, cmd.Args)
+	}
+	// Verifica que la cadena de respaldos real de models.json sea viable respecto a familias disjuntas.
+	stubCfg := cfg
+	stubCfg.Roles = map[string]RoleConfig{}
+	for role, rc := range cfg.Roles {
+		rc.Binary = "stub"
+		fbs := rc.AllFallbacks()
+		for i := range fbs {
+			fbs[i].Binary = "stub"
+		}
+		rc.Fallback = nil
+		rc.Fallbacks = fbs
+		stubCfg.Roles[role] = rc
+	}
+	builtAgents, err := BuildAgents(stubCfg)
+	if err != nil {
+		t.Fatalf("BuildAgents(models.json): %v", err)
+	}
+	builtChains, err := BuildFallbackChains(stubCfg)
+	if err != nil {
+		t.Fatalf("BuildFallbackChains(models.json): %v", err)
+	}
+	if err := CheckFallbackViability(builtAgents, builtChains); err != nil {
+		t.Fatalf("CheckFallbackViability(models.json): %v", err)
 	}
 }
 
@@ -1004,5 +1027,201 @@ func TestAntiSpiralBetaAndProdDeltaReview(t *testing.T) {
 	}
 	if dec.Verdict != approver.VerdictApprove || len(dec.Blocking) != 0 || len(dec.Notes) != 1 || !strings.Contains(strings.Join(dec.Notes[0].Details, " "), "[fuera-de-delta-ciclo-2]") {
 		t.Fatalf("esperaba P1 degradado a Notes con [fuera-de-delta-ciclo-2]: %+v", dec)
+	}
+}
+
+func TestChefFallbackRotatesCollidingReviewersAndGuardsMixedFamilies(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+
+	// Caso 1: chef primario (openai) falla por cuota sin editar nada; chef cae a anthropic,
+	// construye el cambio y los revisores anthropic rotan automáticamente a google.
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	agents["chef"] = MockAgent{ID: "codex-quota", Fam: FamilyOpenAI, Fn: func(AgentRequest) (string, error) {
+		return "", fmt.Errorf("codex: %w: quota reached", ErrQuota)
+	}}
+	anthropicRevCalled := int32(0)
+	googleRevCalled := int32(0)
+	for _, r := range []string{"reviewer:quality", "reviewer:security", "reviewer:ux", "reviewer:ui"} {
+		role := r
+		agents[role] = MockAgent{ID: role + "-anthropic", Fam: FamilyAnthropic, Fn: func(AgentRequest) (string, error) {
+			atomic.AddInt32(&anthropicRevCalled, 1)
+			return "[✅ LGTM]", nil
+		}}
+	}
+	chains := map[string][]Agent{
+		"chef": {
+			MockAgent{ID: "claude-chef", Fam: FamilyAnthropic, Fn: func(req AgentRequest) (string, error) {
+				if m := reChunkID.FindStringSubmatch(req.Prompt); m != nil && strings.HasPrefix(m[1], "01_") {
+					os.WriteFile(filepath.Join(req.WorkDir, "src", "a.txt"), []byte("uno\ndos\n"), 0o644)
+				}
+				return "hecho", nil
+			}},
+		},
+	}
+	for _, r := range []string{"reviewer:quality", "reviewer:security", "reviewer:ux", "reviewer:ui"} {
+		role := r
+		chains[role] = []Agent{
+			MockAgent{ID: role + "-google", Fam: FamilyGoogle, Fn: func(AgentRequest) (string, error) {
+				atomic.AddInt32(&googleRevCalled, 1)
+				return "[✅ LGTM]", nil
+			}},
+		}
+	}
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.FallbackChains = chains
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageIntegrated {
+		t.Fatalf("chef fallback con rotación de revisores debe completar: %+v %v\n%s", res, err, log.String())
+	}
+	if anthropicRevCalled != 0 || googleRevCalled == 0 {
+		t.Fatalf("ningún revisor anthropic debió ejecutarse (anthropic=%d, google=%d)", anthropicRevCalled, googleRevCalled)
+	}
+	if !strings.Contains(log.String(), "rota automáticamente a") {
+		t.Fatalf("esperaba traza de rotación automática:\n%s", log.String())
+	}
+	recPath := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	var rec Record
+	rawRec, _ := os.ReadFile(recPath)
+	_ = json.Unmarshal(rawRec, &rec)
+	if len(rec.ChefFamilies) != 1 || rec.ChefFamilies[0] != FamilyAnthropic {
+		t.Fatalf("chef_families debe registrar únicamente anthropic (openai no editó): %+v", rec.ChefFamilies)
+	}
+
+	// Caso 2: autoría mixta (openai escribe chunk 01, anthropic intenta caer a google en integración tras escribir):
+	// si ya escribieron openai y anthropic, un tercer chef google agotaría las 3 familias y debe pausar en StagePaused.
+	repo2, vault2, work2 := setup(t)
+	agents2, _ := mockFactory(t, "FTD", false)
+	agents2["spec"] = MockAgent{ID: "spec2", Fam: FamilyAnthropic, Fn: func(AgentRequest) (string, error) {
+		return `{"intent":"Dos tareas.","scope":"Dentro: src/a.txt.","checklist":[{"task":"Añadir dos","check":"tiene dos"},{"task":"Añadir tres","check":"tiene tres"}],"next":"Construir."}`, nil
+	}}
+	agents2["prep"] = MockAgent{ID: "prep2", Fam: FamilyAnthropic, Fn: func(req AgentRequest) (string, error) {
+		ids := regexp.MustCompile(`### (\S+)`).FindAllStringSubmatch(req.Prompt, -1)
+		var parts []string
+		for _, m := range ids {
+			switch {
+			case strings.HasPrefix(m[1], "01_"):
+				parts = append(parts, `"`+m[1]+`":{"verify":["grep -q dos src/a.txt"],"red":["grep -q dos src/a.txt"],"failure_proof":"sin dos falla"}`)
+			case strings.HasPrefix(m[1], "02_"):
+				parts = append(parts, `"`+m[1]+`":{"verify":["grep -q tres src/a.txt"],"red":["grep -q tres src/a.txt"],"failure_proof":"sin tres falla"}`)
+			default:
+				parts = append(parts, `"`+m[1]+`":{"verify":["test -f src/a.txt"],"failure_proof":"sin archivo falla"}`)
+			}
+		}
+		return `{"chunks":{` + strings.Join(parts, ",") + `}}`, nil
+	}}
+	agents2["chef"] = MockAgent{ID: "chef-openai", Fam: FamilyOpenAI, Fn: func(req AgentRequest) (string, error) {
+		m := reChunkID.FindStringSubmatch(req.Prompt)
+		if m != nil && strings.HasPrefix(m[1], "01_") {
+			os.WriteFile(filepath.Join(req.WorkDir, "src", "a.txt"), []byte("uno\ndos\n"), 0o644)
+			return "ok", nil
+		}
+		return "", fmt.Errorf("codex: %w: quota", ErrQuota)
+	}}
+	for _, r := range []string{"reviewer:quality", "reviewer:security", "reviewer:ux", "reviewer:ui"} {
+		agents2[r] = MockAgent{ID: r + "-anthropic", Fam: FamilyAnthropic, Fn: func(AgentRequest) (string, error) { return "[✅ LGTM]", nil }}
+	}
+	chains2 := map[string][]Agent{
+		"chef": {
+			MockAgent{ID: "chef-anthropic", Fam: FamilyAnthropic, Fn: func(req AgentRequest) (string, error) {
+				m := reChunkID.FindStringSubmatch(req.Prompt)
+				if m != nil && strings.HasPrefix(m[1], "02_") {
+					os.WriteFile(filepath.Join(req.WorkDir, "src", "a.txt"), []byte("uno\ndos\ntres\n"), 0o644)
+					return "ok", nil
+				}
+				return "", fmt.Errorf("claude: %w: quota", ErrQuota)
+			}},
+			MockAgent{ID: "chef-google", Fam: FamilyGoogle, Fn: func(AgentRequest) (string, error) {
+				return "no debería ejecutarse", nil
+			}},
+		},
+	}
+	for _, r := range []string{"reviewer:quality", "reviewer:security", "reviewer:ux", "reviewer:ui"} {
+		chains2[r] = []Agent{
+			MockAgent{ID: r + "-google", Fam: FamilyGoogle, Fn: func(AgentRequest) (string, error) { return "[✅ LGTM]", nil }},
+		}
+	}
+	var log2 bytes.Buffer
+	o2 := opts(repo2, vault2, work2, agents2, &log2)
+	o2.FallbackChains = chains2
+	res2, err := Run(context.Background(), o2)
+	if err != nil || res2.Stage != StagePaused {
+		t.Fatalf("usar las 3 familias en chef dejaría sin revisor independiente y debe pausar: %+v %v\n%s", res2, err, log2.String())
+	}
+	if !strings.Contains(log2.String(), "respaldo de chef (mock:chef-google) descartado") {
+		t.Fatalf("debió descartar chef-google por agotar familias:\n%s", log2.String())
+	}
+}
+
+func TestAgyRunSpillsOversizedPromptToTempFileAndCleansUp(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("script POSIX")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-agy.sh")
+	// Extrae el nombre .bf-prompt-*.tmp del argumento -p, comprueba su tamaño y responde JSON.
+	body := `#!/bin/sh
+prompt_arg=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-p" ]; then
+    prompt_arg="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+tmp_file=$(printf "%s" "$prompt_arg" | tr ' ' '\n' | grep '^\.bf-prompt-.*\.tmp$' | head -n 1)
+if [ -z "$tmp_file" ] || [ ! -f "$tmp_file" ]; then
+  printf '{"status":"ERROR","error":"missing prompt file"}\n'
+  exit 1
+fi
+bytes=$(wc -c < "$tmp_file" | tr -d ' ')
+printf '{"status":"OK","response":"leidos:%s","model":"gemini-3.8-flash-high","usage":{"input_tokens":10,"output_tokens":5}}\n' "$bytes"
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	bigLen := agyMaxPrompt(runtime.GOOS) + 5000
+	big := strings.Repeat("x", bigLen)
+	agent := CLIAgent{Provider: "agy", Binary: script, Model: "gemini-3.8-flash-high"}
+	res, err := agent.Run(context.Background(), AgentRequest{Role: "chef", WorkDir: work, Prompt: big, Edit: true})
+	if err != nil {
+		t.Fatalf("CLIAgent.Run con prompt grande en agy: %v", err)
+	}
+	if res.Output != fmt.Sprintf("leidos:%d", bigLen) || res.Usage.Model != "gemini-3.8-flash-high" {
+		t.Fatalf("respuesta inesperada: %+v", res)
+	}
+	matches, _ := filepath.Glob(filepath.Join(work, ".bf-prompt-*.tmp"))
+	if len(matches) != 0 {
+		t.Fatalf("el archivo temporal de prompt debía limpiarse: %v", matches)
+	}
+}
+
+func TestParseOutputHardeningObjectErrorsAndNoise(t *testing.T) {
+	t.Parallel()
+	// 1) agy con ruido previo en stdout y "error" como objeto JSON con cuota 429.
+	_, u, perr := parseOutput("agy", "Aviso: actualización disponible\n"+`{"status":"ERROR","model":"gemini-3.8-flash-high","error":{"code":429,"message":"Rate limit exceeded"},"usage":{"input_tokens":3}}`)
+	if u.Model != "gemini-3.8-flash-high" || !errors.Is(quotaErr("agy", "reviewer:quality", perr), ErrQuota) {
+		t.Fatalf("agy error objeto: model=%q perr=%q", u.Model, perr)
+	}
+	// 2) claude con línea de aviso previa y objeto error sin is_error explícito.
+	_, _, perr = parseOutput("claude", "warning: experimental flag\n"+`{"type":"error","error":{"type":"rate_limit_error","message":"You hit your usage limit"}}`)
+	if !errors.Is(quotaErr("claude", "spec", perr), ErrQuota) {
+		t.Fatalf("claude error objeto: %q", perr)
+	}
+	// 3) codex con texto plano no-JSON (p. ej. binario mock) conserva raw; con evento error objeto extrae mensaje.
+	txt, _, perr := parseOutput("codex", "salida plana")
+	if txt != "salida plana" || perr != "" {
+		t.Fatalf("codex texto plano: %q %q", txt, perr)
+	}
+	_, u, perr = parseOutput("codex", `{"type":"turn.failed","model":"gpt-6.2-astra","error":{"code":429,"message":"Too many requests"}}`)
+	if u.Model != "gpt-6.2-astra" || !errors.Is(quotaErr("codex", "chef", perr), ErrQuota) {
+		t.Fatalf("codex error objeto: model=%q perr=%q", u.Model, perr)
 	}
 }

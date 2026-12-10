@@ -228,6 +228,14 @@ func agyMaxPrompt(goos string) int {
 // ClaudeIsolationFlags aísla a claude -p de los MCP, hooks y skills del usuario.
 var ClaudeIsolationFlags = []string{"--strict-mcp-config", "--settings", `{"disableAllHooks":true}`, "--disable-slash-commands"}
 
+// agyPromptWithSwarm construye el prompt efectivo que recibiría agy.
+func (a CLIAgent) agyPromptWithSwarm(prompt string) string {
+	if a.Swarm {
+		return "/swarm Distribuye el análisis entre trabajadores de solo lectura del mismo modelo. Espera sus hallazgos y la comprobación del verificador. Devuelve un único informe final en el formato solicitado.\n\n" + prompt
+	}
+	return prompt
+}
+
 // Run ejecuta la CLI y devuelve la respuesta del agente y su consumo.
 func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error) {
 	timeout := req.Timeout
@@ -241,9 +249,36 @@ func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error
 			timeout = 15 * time.Minute
 		}
 	}
+	cmdReq := req
+	if a.Provider == "agy" && (!a.Swarm || !req.Edit) && len(a.agyPromptWithSwarm(req.Prompt)) > agyMaxPrompt(runtime.GOOS) {
+		workDir := req.WorkDir
+		if strings.TrimSpace(workDir) == "" {
+			tmpDir, terr := os.MkdirTemp("", "bf-agy-workdir-")
+			if terr != nil {
+				return AgentResult{}, terr
+			}
+			defer os.RemoveAll(tmpDir)
+			workDir = tmpDir
+			cmdReq.WorkDir = workDir
+		}
+		pf, perr := os.CreateTemp(workDir, ".bf-prompt-*.tmp")
+		if perr != nil {
+			return AgentResult{}, fmt.Errorf("%s (%s): creando archivo temporal de prompt: %w", a.Name(), req.Role, perr)
+		}
+		promptPath := pf.Name()
+		defer os.Remove(promptPath)
+		if _, werr := pf.WriteString(req.Prompt); werr != nil {
+			_ = pf.Close()
+			return AgentResult{}, fmt.Errorf("%s (%s): escribiendo prompt temporal: %w", a.Name(), req.Role, werr)
+		}
+		if cerr := pf.Close(); cerr != nil {
+			return AgentResult{}, fmt.Errorf("%s (%s): cerrando prompt temporal: %w", a.Name(), req.Role, cerr)
+		}
+		cmdReq.Prompt = "Lee íntegramente las instrucciones y datos de tu tarea en el archivo " + filepath.Base(promptPath) + " de tu directorio de trabajo actual y síguelas exactamente. No modifiques, commitees ni menciones ese archivo temporal; considéralo únicamente como tu prompt de entrada."
+	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd, stdin, err := a.command(cctx, req)
+	cmd, stdin, err := a.command(cctx, cmdReq)
 	if err != nil {
 		return AgentResult{}, err
 	}
@@ -289,16 +324,81 @@ func tailStr(s string, n int) string {
 	return s
 }
 
+// extractJSONObject localiza un objeto JSON en raw (directamente o en la última
+// línea JSON si la CLI imprimió avisos previos por stdout).
+func extractJSONObject(raw string) ([]byte, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, false
+	}
+	if strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
+		return []byte(trimmed), true
+	}
+	lines := strings.Split(trimmed, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(ln, "{") && strings.HasSuffix(ln, "}") && json.Valid([]byte(ln)) {
+			return []byte(ln), true
+		}
+	}
+	if first, last := strings.Index(trimmed, "{"), strings.LastIndex(trimmed, "}"); first >= 0 && last > first {
+		cand := []byte(trimmed[first : last+1])
+		if json.Valid(cand) {
+			return cand, true
+		}
+	}
+	return nil, false
+}
+
+// decodeProviderError extrae un mensaje legible cuando "error" es string, objeto o booleano.
+func decodeProviderError(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == "false" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		Message string          `json:"message"`
+		Error   json.RawMessage `json:"error"`
+		Code    any             `json:"code"`
+		Type    string          `json:"type"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		if nested := decodeProviderError(obj.Error); nested != "" && obj.Message == "" {
+			return nested
+		}
+		if obj.Message != "" {
+			if obj.Code != nil {
+				return fmt.Sprintf("%v: %s", obj.Code, obj.Message)
+			}
+			return obj.Message
+		}
+	}
+	return trimmed
+}
+
 // parseOutput extrae la respuesta, el consumo y el error del proveedor de la
 // salida JSON de cada CLI. Si la salida no es JSON, la devuelve tal cual.
 func parseOutput(provider, raw string) (text string, u Usage, provErr string) {
 	switch provider {
 	case "claude":
+		payload, ok := extractJSONObject(raw)
+		if !ok {
+			return raw, u, ""
+		}
 		var d struct {
-			Result    string  `json:"result"`
-			IsError   bool    `json:"is_error"`
-			Subtype   string  `json:"subtype"`
-			TotalCost float64 `json:"total_cost_usd"`
+			Type      string          `json:"type"`
+			Result    string          `json:"result"`
+			Response  string          `json:"response"`
+			Message   string          `json:"message"`
+			IsError   bool            `json:"is_error"`
+			Subtype   string          `json:"subtype"`
+			Error     json.RawMessage `json:"error"`
+			Model     string          `json:"model"`
+			TotalCost float64         `json:"total_cost_usd"`
 			Usage     struct {
 				Input      int `json:"input_tokens"`
 				Output     int `json:"output_tokens"`
@@ -307,27 +407,43 @@ func parseOutput(provider, raw string) (text string, u Usage, provErr string) {
 			} `json:"usage"`
 			ModelUsage map[string]json.RawMessage `json:"modelUsage"`
 		}
-		if json.Unmarshal([]byte(strings.TrimSpace(raw)), &d) != nil {
+		if json.Unmarshal(payload, &d) != nil {
 			return raw, u, ""
 		}
-		u = Usage{Input: d.Usage.Input, Output: d.Usage.Output, CacheRead: d.Usage.CacheRead, CacheWrite: d.Usage.CacheWrite, CostUSD: d.TotalCost}
+		u = Usage{Model: d.Model, Input: d.Usage.Input, Output: d.Usage.Output, CacheRead: d.Usage.CacheRead, CacheWrite: d.Usage.CacheWrite, CostUSD: d.TotalCost}
 		for m := range d.ModelUsage {
 			u.Model = m
 		}
-		if d.IsError {
-			return d.Result, u, "error del proveedor (" + d.Subtype + "): " + d.Result
+		outText := d.Result
+		if outText == "" {
+			outText = d.Response
 		}
-		return d.Result, u, ""
+		errField := decodeProviderError(d.Error)
+		if d.IsError || strings.EqualFold(d.Type, "error") || errField != "" {
+			msg := outText
+			if msg == "" {
+				msg = errField
+			}
+			if msg == "" {
+				msg = d.Message
+			}
+			sub := d.Subtype
+			if sub == "" {
+				sub = "error"
+			}
+			return outText, u, "error del proveedor (" + sub + "): " + msg
+		}
+		return outText, u, ""
 	case "codex":
 		var last, errMsg string
+		parsedEvents := 0
 		for _, line := range strings.Split(raw, "\n") {
 			var ev struct {
-				Type    string `json:"type"`
-				Message string `json:"message"`
-				Error   *struct {
-					Message string `json:"message"`
-				} `json:"error"`
-				Item struct {
+				Type    string          `json:"type"`
+				Model   string          `json:"model"`
+				Message string          `json:"message"`
+				Error   json.RawMessage `json:"error"`
+				Item    struct {
 					Type string `json:"type"`
 					Text string `json:"text"`
 				} `json:"item"`
@@ -339,12 +455,16 @@ func parseOutput(provider, raw string) (text string, u Usage, provErr string) {
 					Reasoning int `json:"reasoning_output_tokens"`
 				} `json:"usage"`
 			}
-			if json.Unmarshal([]byte(strings.TrimSpace(line)), &ev) != nil {
+			if json.Unmarshal([]byte(strings.TrimSpace(line)), &ev) != nil || ev.Type == "" {
 				continue
+			}
+			parsedEvents++
+			if ev.Model != "" {
+				u.Model = ev.Model
 			}
 			switch ev.Type {
 			case "item.completed":
-				if ev.Item.Type == "agent_message" {
+				if (ev.Item.Type == "agent_message" || ev.Item.Type == "message" || ev.Item.Type == "output_text") && ev.Item.Text != "" {
 					last = ev.Item.Text
 				}
 			case "turn.completed":
@@ -355,17 +475,26 @@ func parseOutput(provider, raw string) (text string, u Usage, provErr string) {
 				u.Reasoning += ev.Usage.Reasoning
 			case "error", "turn.failed":
 				errMsg = ev.Message
-				if ev.Error != nil {
-					errMsg = ev.Error.Message
+				if dec := decodeProviderError(ev.Error); dec != "" {
+					errMsg = dec
 				}
 			}
 		}
+		if parsedEvents == 0 {
+			return raw, u, ""
+		}
 		return last, u, errMsg
 	case "agy":
+		payload, ok := extractJSONObject(raw)
+		if !ok {
+			return raw, u, ""
+		}
 		var d struct {
-			Status   string `json:"status"`
-			Response string `json:"response"`
-			Error    string `json:"error"`
+			Status   string          `json:"status"`
+			Response string          `json:"response"`
+			Result   string          `json:"result"`
+			Error    json.RawMessage `json:"error"`
+			Model    string          `json:"model"`
 			Usage    struct {
 				Input     int `json:"input_tokens"`
 				Output    int `json:"output_tokens"`
@@ -373,14 +502,25 @@ func parseOutput(provider, raw string) (text string, u Usage, provErr string) {
 				CacheRead int `json:"cache_read_tokens"`
 			} `json:"usage"`
 		}
-		if json.Unmarshal([]byte(strings.TrimSpace(raw)), &d) != nil {
+		if json.Unmarshal(payload, &d) != nil {
 			return raw, u, ""
 		}
-		u = Usage{Input: d.Usage.Input, Output: d.Usage.Output, Reasoning: d.Usage.Thinking, CacheRead: d.Usage.CacheRead}
-		if d.Status == "ERROR" || d.Error != "" {
-			return d.Response, u, d.Error
+		u = Usage{Model: d.Model, Input: d.Usage.Input, Output: d.Usage.Output, Reasoning: d.Usage.Thinking, CacheRead: d.Usage.CacheRead}
+		outText := d.Response
+		if outText == "" {
+			outText = d.Result
 		}
-		return d.Response, u, ""
+		errField := decodeProviderError(d.Error)
+		if strings.EqualFold(d.Status, "ERROR") || errField != "" {
+			if errField == "" {
+				errField = outText
+			}
+			if errField == "" {
+				errField = "status=" + d.Status
+			}
+			return outText, u, errField
+		}
+		return outText, u, ""
 	}
 	return raw, u, ""
 }

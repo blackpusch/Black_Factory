@@ -21,23 +21,30 @@ paquete con ID, ciclos, filtro de riesgo).
 | `intake` (triaje) | Claude Sonnet 5.5 | Gemini 3.8 Flash (agy) |
 | `spec` (FTD, spec, plan) | Claude Opus 5.5 | gpt-6.2-astra, razonamiento `high` (codex) |
 | `prep` (verificación y comprobación roja) | Claude Opus 5.5 | gpt-6.2-astra, razonamiento `high` (codex) |
-| `chef` (código) | gpt-6.2-astra, razonamiento `high` (codex) | — (ver abajo) |
-| `reviewer:security` / `reviewer:ui` | Claude Opus 5.5 | Gemini 3.8 Flash (agy) |
-| `reviewer:quality` / `reviewer:ux` | Gemini 3.8 Flash High (agy) | Claude Sonnet 5.5 |
+| `chef` (código) | gpt-6.2-astra, razonamiento `high` (codex) | Claude Opus 5.5 → Gemini 3.8 Flash High (agy) |
+| `reviewer:security` / `reviewer:ui` | Claude Opus 5.5 | Gemini 3.8 Flash (agy) → gpt-6.2-astra (codex) |
+| `reviewer:quality` / `reviewer:ux` | Gemini 3.8 Flash High (agy) | Claude Sonnet 5.5 → gpt-6.2-astra (codex) |
 
 - **La familia la da el modelo, no la CLI**: `agy` también sirve modelos Claude;
   `claude-*` es Anthropic, `gpt-*` OpenAI y `gemini-*` Google. Con
-  `enforce_distinct_reviewer_family`, ningún revisor (ni su respaldo) puede ser
-  de la familia del `chef`: `bf check` lo comprueba y `bf` descarta un respaldo
-  que la rompa.
+  `enforce_distinct_reviewer_family`, ningún revisor puede pertenecer a ninguna
+  de las familias que construyeron código en la tarea (`chef_families`,
+  conservada en `runs/<WI>.json` para `bf resume`): `bf check` verifica la
+  viabilidad de toda la cadena de respaldos, y si el `chef` cae a otra familia
+  (p. ej. Anthropic), los revisores de esa familia conmutan automáticamente a su
+  respaldo independiente.
 - `"swarm": true` es **opt-in**: por defecto está desactivado en `models.json` para
   que `reviewer:quality` y `reviewer:ux` corran como agente único en `agy`. Si se
   activa en `models.json`, envía la petición a `agy -p` con `/swarm`.
 - `timeout_minutes` fija el límite por rol (`15` por defecto en lectura/revisores,
   `25` en `chef`), con aislamiento de grupo de procesos (`Setpgid`/`taskkill /T`)
-  y `WaitDelay` de 5 s. Si un rol supera su timeout, `bf` activa el `fallback`
-  (tras limpiar archivos fuera de alcance si era el `chef`) o pausa la ejecución.
-- El `chef` no tiene respaldo: Anthropic y Google ya revisan.
+  y `WaitDelay` de 5 s. Si un rol supera su timeout o agota cuota, `bf` recorre su
+  cadena `fallback`/`fallbacks` (tras limpiar archivos fuera de alcance si era el
+  `chef`) o pausa la ejecución.
+- **Prompts grandes en `agy`**: cuando el prompt supera el límite de argumentos
+  del sistema operativo (`agyMaxPrompt`), `CLIAgent.Run` lo vuelca a un archivo
+  temporal `.bf-prompt-*.tmp` dentro del directorio de trabajo y lo limpia al
+  terminar la invocación.
 - `effort` (codex, agy) fija el nivel de razonamiento.
 
 ## Consumo, cuota y timeouts

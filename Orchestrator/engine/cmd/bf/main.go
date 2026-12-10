@@ -164,27 +164,42 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
 	}
+	fallbackChains, err := orchestrator.BuildFallbackChains(cfg)
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
 	fallbacks, err := orchestrator.BuildFallbacks(cfg)
 	if err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
 	}
+	if cfg.EnforceDistinctReviewerFamily {
+		if err := orchestrator.CheckFallbackViability(agents, fallbackChains); err != nil {
+			fmt.Fprintln(errOut, "error:", err)
+			return exitError
+		}
+	}
 	if sub == "check" {
 		for _, r := range orchestrator.RequiredRoles {
 			line := fmt.Sprintf("%-18s %s (%s)", r, agents[r].Name(), agents[r].Family())
-			if fb := fallbacks[r]; fb != nil {
-				line += fmt.Sprintf("  · respaldo: %s (%s)", fb.Name(), fb.Family())
+			if chain := fallbackChains[r]; len(chain) > 0 {
+				var parts []string
+				for _, fb := range chain {
+					parts = append(parts, fmt.Sprintf("%s (%s)", fb.Name(), fb.Family()))
+				}
+				line += "  · respaldo: " + strings.Join(parts, " → ")
 			}
 			fmt.Fprintln(out, line)
 		}
 		if cfg.EnforceDistinctReviewerFamily {
-			fmt.Fprintln(out, "OK: los revisores no comparten familia con el constructor")
+			fmt.Fprintln(out, "OK: los revisores no comparten familia con el constructor (incluidos respaldos del chef)")
 		} else {
 			fmt.Fprintln(out, "AVISO: enforce_distinct_reviewer_family está desactivado; no se comprueban las familias")
 		}
-		provs := orchestrator.Providers(agents, fallbacks)
+		provs := orchestrator.ProvidersWithChains(fallbackChains, agents)
 		if ra, err := orchestrator.BuildRoleAgent(cfg, "retro", "intake"); err == nil {
-			provs = orchestrator.Providers(map[string]orchestrator.Agent{"retro": ra}, agents, fallbacks)
+			provs = orchestrator.ProvidersWithChains(fallbackChains, map[string]orchestrator.Agent{"retro": ra}, agents)
 		}
 		findings := append(orchestrator.AuditEnv(os.Environ()), orchestrator.AuditUserConfig("", provs)...)
 		warn, risk := orchestrator.PrintAudit(out, findings)
@@ -198,7 +213,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		fmt.Fprintln(errOut, "falta --repo")
 		return exitUsage
 	}
-	if !auditGate(orchestrator.Providers(agents, fallbacks), *allowUserConfig, errOut) {
+	if !auditGate(orchestrator.ProvidersWithChains(fallbackChains, agents), *allowUserConfig, errOut) {
 		return exitError
 	}
 	if *workdir == "" {
@@ -225,7 +240,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		FactoryRoot: root, Request: *request, Title: *title, Repo: *repo, Vault: *vault, Project: *project,
 		WorkDir: *workdir, Telemetry: *telemetry, Author: *author, Target: *target, Tests: tests, AutoDecide: *autoDecide, MaxCycles: *maxCycles,
 		Maturity: strings.TrimSpace(*maturity), Formatters: parsedFormatters, Sidecars: sidecars, IgnoreGenerated: ignoreGen,
-		Agents: agents, Fallbacks: fallbacks, EnforceDistinct: cfg.EnforceDistinctReviewerFamily, Now: time.Now, Log: errOut,
+		Agents: agents, Fallbacks: fallbacks, FallbackChains: fallbackChains, EnforceDistinct: cfg.EnforceDistinctReviewerFamily, Now: time.Now, Log: errOut,
 		Ask: func(q string) (string, error) {
 			fmt.Fprintf(out, "%s: ", q)
 			line, err := reader.ReadString('\n')

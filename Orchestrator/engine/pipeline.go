@@ -1,12 +1,16 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -67,8 +71,10 @@ type Options struct {
 	// EnforceDistinct exige que ningún revisor sea de la familia del chef.
 	EnforceDistinct bool
 	Agents          map[string]Agent
-	// Fallbacks: agente de respaldo por rol si el principal agota su cuota.
+	// Fallbacks: primer agente de respaldo por rol (compatibilidad).
 	Fallbacks map[string]Agent
+	// FallbackChains: cadena ordenada de agentes de respaldo por rol si el principal agota cuota o supera timeout.
+	FallbackChains map[string][]Agent
 	// Ask hace una pregunta a una persona (aprobación del plan o decisiones del
 	// Autor cuando no hay AutoDecide). nil = no hay persona disponible.
 	Ask func(question string) (string, error)
@@ -90,9 +96,10 @@ type Result struct {
 }
 
 type run struct {
-	o   Options
-	res Result
-	mu  sync.Mutex // eventos desde revisores en paralelo
+	o            Options
+	res          Result
+	mu           sync.Mutex // eventos desde revisores en paralelo y familias del chef
+	chefFamilies map[string]bool
 }
 
 func (o *Options) defaults() error {
@@ -147,33 +154,214 @@ func (r *run) event(stage, actor, outcome string, d time.Duration, extra map[str
 	appendEvent(r.o.Telemetry, ev)
 }
 
-func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string, error) {
-	req.Role = role
-	out, err := r.invoke(ctx, role, r.o.Agents[role], req)
-	isQuota := errors.Is(err, ErrQuota)
-	isTimeout := errors.Is(err, ErrTimeout)
-	if isTimeout && role == "chef" {
-		r.cleanOutOfScopeOnTimeout(req.WorkDir)
+func (r *run) fallbacksFor(role string) []Agent {
+	if list := r.o.FallbackChains[role]; len(list) > 0 {
+		return list
 	}
-	if isQuota || isTimeout {
-		if fb := r.o.Fallbacks[role]; fb != nil {
-			if ferr := r.fallbackAllowed(role, fb); ferr != nil {
-				r.logf("respaldo de %s descartado: %v", role, ferr)
-				return out, err
-			}
-			motivo := "cuota agotada"
-			if isTimeout {
-				motivo = "tiempo límite agotado"
-			}
-			r.logf("%s: %s en %s; uso el respaldo %s", role, motivo, r.o.Agents[role].Name(), fb.Name())
-			fbOut, fbErr := r.invoke(ctx, role, fb, req)
-			if role == "chef" && errors.Is(fbErr, ErrTimeout) {
-				r.cleanOutOfScopeOnTimeout(req.WorkDir)
-			}
-			return fbOut, fbErr
+	if fb := r.o.Fallbacks[role]; fb != nil {
+		return []Agent{fb}
+	}
+	return nil
+}
+
+func (r *run) recordChefFamily(fam string) {
+	if fam == "" || fam == FamilyMock {
+		return
+	}
+	r.mu.Lock()
+	if r.chefFamilies == nil {
+		r.chefFamilies = map[string]bool{}
+	}
+	r.chefFamilies[fam] = true
+	r.mu.Unlock()
+}
+
+func (r *run) chefFamiliesList() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.chefFamilies) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(r.chefFamilies))
+	for f := range r.chefFamilies {
+		out = append(out, f)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (r *run) chefFamiliesSnapshot() map[string]bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := make(map[string]bool, len(r.chefFamilies))
+	for f := range r.chefFamilies {
+		cp[f] = true
+	}
+	return cp
+}
+
+// effectiveChefFamilies devuelve las familias que han construido código en la
+// tarea; si el chef aún no ha editado nada, usa la familia del chef principal.
+func (r *run) effectiveChefFamilies() map[string]bool {
+	cp := r.chefFamiliesSnapshot()
+	if len(cp) == 0 {
+		if chef := r.o.Agents["chef"]; chef != nil && chef.Family() != "" && chef.Family() != FamilyMock {
+			cp[chef.Family()] = true
 		}
 	}
-	return out, err
+	return cp
+}
+
+func sortedFamilyKeys(m map[string]bool) string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return strings.Join(ks, ", ")
+}
+
+// chefCandidateAllowed verifica que añadir cand a las familias constructoras de
+// la tarea deje al menos un candidato revisor de otra familia en cada rol reviewer:*.
+func (r *run) chefCandidateAllowed(cand Agent) error {
+	if !r.o.EnforceDistinct || cand == nil || cand.Family() == "" || cand.Family() == FamilyMock {
+		return nil
+	}
+	fams := r.chefFamiliesSnapshot()
+	fams[cand.Family()] = true
+	var blocked []string
+	for _, role := range RequiredRoles {
+		if !strings.HasPrefix(role, "reviewer:") {
+			continue
+		}
+		cands := append([]Agent{r.o.Agents[role]}, r.fallbacksFor(role)...)
+		ok := false
+		for _, rc := range cands {
+			if rc != nil && (rc.Family() == FamilyMock || !fams[rc.Family()]) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			blocked = append(blocked, role)
+		}
+	}
+	if len(blocked) > 0 {
+		sort.Strings(blocked)
+		return fmt.Errorf("ningún revisor independiente disponible para %s frente a familias constructoras (%s)", strings.Join(blocked, ", "), sortedFamilyKeys(fams))
+	}
+	return nil
+}
+
+// worktreeFingerprint resume el estado actual de git del worktree para saber si
+// un intento fallido o con timeout del chef dejó cambios reales en disco.
+func worktreeFingerprint(worktree string) string {
+	if strings.TrimSpace(worktree) == "" {
+		return ""
+	}
+	head, err := exec.Command("git", "-C", worktree, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	status, err := exec.Command("git", "-C", worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all").Output()
+	if err != nil {
+		return ""
+	}
+	diff, _ := exec.Command("git", "-C", worktree, "diff", "--binary", "HEAD").Output()
+	h := sha256.New()
+	h.Write(bytes.TrimSpace(head))
+	h.Write([]byte{0})
+	h.Write(status)
+	h.Write([]byte{0})
+	h.Write(diff)
+	for _, e := range parseGitStatusZ(status) {
+		if e.xy == "??" {
+			if fi, lerr := os.Lstat(filepath.Join(worktree, filepath.FromSlash(e.path))); lerr == nil {
+				fmt.Fprintf(h, "\x00%s:%d:%d", e.path, fi.Size(), fi.ModTime().UnixNano())
+			}
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string, error) {
+	req.Role = role
+	candidates := append([]Agent{r.o.Agents[role]}, r.fallbacksFor(role)...)
+	isReviewer := strings.HasPrefix(role, "reviewer:")
+	usedChef := r.effectiveChefFamilies()
+
+	var (
+		lastOut            string
+		lastErr            error
+		prevName           string
+		lastReason         string
+		rotatedFromPrimary Agent
+	)
+
+	for i, cand := range candidates {
+		if cand == nil {
+			continue
+		}
+		if role == "chef" && i > 0 {
+			if ferr := r.chefCandidateAllowed(cand); ferr != nil {
+				r.logf("respaldo de chef (%s) descartado: %v", cand.Name(), ferr)
+				continue
+			}
+		}
+		if isReviewer && r.o.EnforceDistinct && cand.Family() != FamilyMock && usedChef[cand.Family()] {
+			if i == 0 {
+				rotatedFromPrimary = cand
+				continue
+			}
+			r.logf("respaldo de %s (%s) descartado: comparte familia con el constructor (%s)", role, cand.Name(), cand.Family())
+			continue
+		}
+
+		if rotatedFromPrimary != nil {
+			r.logf("%s: %s comparte familia con el chef (%s); rota automáticamente a %s", role, rotatedFromPrimary.Name(), rotatedFromPrimary.Family(), cand.Name())
+			rotatedFromPrimary = nil
+		} else if lastErr != nil {
+			r.logf("%s: %s en %s; uso el respaldo %s", role, lastReason, prevName, cand.Name())
+		}
+
+		var beforeFP string
+		if role == "chef" {
+			beforeFP = worktreeFingerprint(req.WorkDir)
+		}
+		out, err := r.invoke(ctx, role, cand, req)
+		isQuota := errors.Is(err, ErrQuota)
+		isTimeout := errors.Is(err, ErrTimeout)
+		if role == "chef" {
+			if isTimeout {
+				r.cleanOutOfScopeOnTimeout(req.WorkDir)
+			}
+			afterFP := worktreeFingerprint(req.WorkDir)
+			if err == nil || (beforeFP != "" && afterFP != "" && beforeFP != afterFP) {
+				r.recordChefFamily(cand.Family())
+				if strings.TrimSpace(r.res.WorkItem) != "" {
+					_ = r.save()
+				}
+			}
+		}
+		if err == nil {
+			return out, nil
+		}
+		if !isQuota && !isTimeout {
+			return out, err
+		}
+		lastOut, lastErr = out, err
+		prevName = cand.Name()
+		if isTimeout {
+			lastReason = "tiempo límite agotado"
+		} else {
+			lastReason = "cuota agotada"
+		}
+	}
+
+	if lastErr != nil {
+		return lastOut, lastErr
+	}
+	return "", fmt.Errorf("%s: ningún agente disponible fuera de las familias que construyeron el código (%s)", role, sortedFamilyKeys(usedChef))
 }
 
 func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest) (string, error) {
@@ -197,19 +385,6 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 	}
 	r.event(role, a.Name(), outcome, res.Duration, extra)
 	return res.Output, err
-}
-
-// fallbackAllowed comprueba que el respaldo no rompa la regla de familias.
-func (r *run) fallbackAllowed(role string, fb Agent) error {
-	if !r.o.EnforceDistinct {
-		return nil
-	}
-	agents := map[string]Agent{}
-	for k, v := range r.o.Agents {
-		agents[k] = v
-	}
-	agents[role] = fb
-	return CheckDistinctFamilies(agents)
 }
 
 // finish convierte una cuota agotada o timeout en una pausa reanudable.
@@ -711,6 +886,7 @@ type Record struct {
 	Formatters      []bfcore.FormatterRule `json:"formatters,omitempty"`
 	Sidecars        []string               `json:"sidecars,omitempty"`
 	IgnoreGenerated []string               `json:"ignore_generated,omitempty"`
+	ChefFamilies    []string               `json:"chef_families,omitempty"`
 }
 
 func (r *run) recordPath() string {
@@ -728,6 +904,7 @@ func (r *run) save() error {
 		Formatters:      r.o.Formatters,
 		Sidecars:        r.o.Sidecars,
 		IgnoreGenerated: r.o.IgnoreGenerated,
+		ChefFamilies:    r.chefFamiliesList(),
 	}, "", "  ")
 	return os.WriteFile(r.recordPath(), append(js, '\n'), 0o644)
 }
@@ -765,6 +942,9 @@ func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
 		return Result{}, err
 	}
 	r := &run{o: o, res: rec.Result}
+	for _, f := range rec.ChefFamilies {
+		r.recordChefFamily(f)
+	}
 	if rec.Stage == StagePaused {
 		rec.Stage, r.res.Stage = rec.ResumeStage, rec.ResumeStage
 	}

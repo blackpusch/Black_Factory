@@ -17,8 +17,23 @@ type RoleConfig struct {
 	Effort         string `json:"effort,omitempty"` // low | medium | high | xhigh (codex, agy)
 	Swarm          bool   `json:"swarm,omitempty"`  // análisis coordinado en agy
 	TimeoutMinutes int    `json:"timeout_minutes,omitempty"`
-	// Fallback se usa si el principal agota su cuota (y no rompe la regla de familias).
-	Fallback *RoleConfig `json:"fallback,omitempty"`
+	// Fallback y Fallbacks se usan en orden si el principal agota cuota o supera timeout.
+	Fallback  *RoleConfig  `json:"fallback,omitempty"`
+	Fallbacks []RoleConfig `json:"fallbacks,omitempty"`
+}
+
+// AllFallbacks devuelve la cadena ordenada de respaldos declarados en fallback y fallbacks.
+func (rc RoleConfig) AllFallbacks() []RoleConfig {
+	var out []RoleConfig
+	if rc.Fallback != nil && rc.Fallback.Provider != "" {
+		out = append(out, *rc.Fallback)
+	}
+	for _, fb := range rc.Fallbacks {
+		if fb.Provider != "" {
+			out = append(out, fb)
+		}
+	}
+	return out
 }
 
 // Config es workflows/models.json.
@@ -65,20 +80,73 @@ func cliAgent(rc RoleConfig) (Agent, error) {
 	}, nil
 }
 
-// BuildFallbacks crea los agentes de respaldo declarados en models.json.
-func BuildFallbacks(c Config) (map[string]Agent, error) {
-	fb := map[string]Agent{}
+// BuildFallbackChains crea la cadena ordenada de agentes de respaldo por rol declarada en models.json.
+func BuildFallbackChains(c Config) (map[string][]Agent, error) {
+	chains := map[string][]Agent{}
 	for role, rc := range c.Roles {
-		if rc.Fallback == nil || rc.Fallback.Provider == "" {
+		fbs := rc.AllFallbacks()
+		if len(fbs) == 0 {
 			continue
 		}
-		a, err := cliAgent(*rc.Fallback)
-		if err != nil {
-			return nil, fmt.Errorf("respaldo de %s: %w", role, err)
+		var list []Agent
+		for i, f := range fbs {
+			a, err := cliAgent(f)
+			if err != nil {
+				return nil, fmt.Errorf("respaldo #%d de %s: %w", i+1, role, err)
+			}
+			list = append(list, a)
 		}
-		fb[role] = a
+		chains[role] = list
+	}
+	return chains, nil
+}
+
+// BuildFallbacks crea el primer agente de respaldo de cada rol (compatibilidad con Options.Fallbacks).
+func BuildFallbacks(c Config) (map[string]Agent, error) {
+	chains, err := BuildFallbackChains(c)
+	if err != nil {
+		return nil, err
+	}
+	fb := map[string]Agent{}
+	for role, list := range chains {
+		if len(list) > 0 {
+			fb[role] = list[0]
+		}
 	}
 	return fb, nil
+}
+
+// CheckFallbackViability comprueba que cada respaldo del chef deje al menos un
+// candidato de otra familia en cada rol revisor cuando enforce_distinct_reviewer_family está activo.
+func CheckFallbackViability(agents map[string]Agent, chains map[string][]Agent) error {
+	for _, chefCand := range chains["chef"] {
+		cf := chefCand.Family()
+		if cf == "" || cf == FamilyMock {
+			continue
+		}
+		var blocked []string
+		for _, role := range RequiredRoles {
+			if !strings.HasPrefix(role, "reviewer:") {
+				continue
+			}
+			cands := append([]Agent{agents[role]}, chains[role]...)
+			ok := false
+			for _, rc := range cands {
+				if rc != nil && (rc.Family() == FamilyMock || rc.Family() != cf) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				blocked = append(blocked, role)
+			}
+		}
+		if len(blocked) > 0 {
+			sort.Strings(blocked)
+			return fmt.Errorf("el respaldo del chef %s (%s) dejaría sin revisor independiente a %s", chefCand.Name(), cf, strings.Join(blocked, ", "))
+		}
+	}
+	return nil
 }
 
 // BuildAgents crea los agentes de cada rol resolviendo las CLI instaladas.
