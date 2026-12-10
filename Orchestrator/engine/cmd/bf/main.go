@@ -3,7 +3,9 @@
 //	bf run    --request "…" --repo R --vault V [--project P] [--workdir D] [--config models.json]
 //	          [--target main --test "cmd"]... [--maturity beta|prod] [--format ".go:gofmt -w"]...
 //	          [--sidecar ".uid"]... [--ignore-generated ".godot/**"]... [--auto-decide] [--author A] [--title T]
-//	bf resume <runs/WI-….json> [mismas banderas de rutas]
+//	bf run    --request-file pedido.txt …   (el texto de la petición desde un archivo)
+//	bf resume <runs/WI-….json>   (reutiliza repo, bóveda, config, --target, --test,
+//	          --auto-decide y --max-cycles de la corrida; una bandera dada los sustituye)
 //	bf check  [--config models.json]   (comprueba CLIs y familias de modelos)
 //	bf stats  <workdir>                 (consumo por proveedor y rol)
 //	bf retro  <workdir> [--pin|--discard|--activate L-NNN]  (lecciones aprendidas)
@@ -80,6 +82,13 @@ func factoryRoot() string {
 	}
 }
 
+func absPath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
+}
+
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
 func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
@@ -97,6 +106,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	root := factoryRoot()
 	cfgPath := fs.String("config", filepath.Join(root, "Orchestrator", "workflows", "models.json"), "proveedor por rol")
 	request := fs.String("request", "", "petición")
+	requestFile := fs.String("request-file", "", "run: archivo con el texto de la petición (en lugar de --request)")
 	title := fs.String("title", "", "título del WorkItem")
 	repo := fs.String("repo", "", "repositorio destino")
 	vault := fs.String("vault", filepath.Join(root, "0_Brain", "vault"), "bóveda de 0_Brain")
@@ -127,6 +137,36 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		if len(rest) > 0 {
 			pos = append(pos, rest[0])
 			rest = rest[1:]
+		}
+	}
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	if *requestFile != "" {
+		if explicit["request"] {
+			fmt.Fprintln(errOut, "usa --request o --request-file, no ambos")
+			return exitUsage
+		}
+		raw, err := os.ReadFile(*requestFile)
+		if err != nil {
+			fmt.Fprintln(errOut, "error en --request-file:", err)
+			return exitUsage
+		}
+		*request = string(raw)
+	}
+	var rec *orchestrator.Record
+	if sub == "resume" && len(pos) == 1 {
+		r, err := orchestrator.ReadRecord(pos[0])
+		if err != nil {
+			fmt.Fprintln(errOut, "error:", err)
+			return exitError
+		}
+		rec = &r
+		if !explicit["config"] && r.Config != "" {
+			*cfgPath = r.Config
+			fmt.Fprintln(errOut, "[bf] config de la corrida:", r.Config)
+		}
+		if !explicit["repo"] && r.Repo != "" {
+			*repo = r.Repo
 		}
 	}
 	if sub == "retro" && *pin+*discard+*activate != "" {
@@ -216,7 +256,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	if !auditGate(orchestrator.ProvidersWithChains(fallbackChains, agents), *allowUserConfig, errOut) {
 		return exitError
 	}
-	if *workdir == "" {
+	if *workdir == "" && rec == nil {
 		abs, _ := filepath.Abs(*repo)
 		*workdir = filepath.Join(filepath.Dir(abs), filepath.Base(abs)+".blackfactory")
 	}
@@ -238,7 +278,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	reader := bufio.NewReader(in)
 	opts := orchestrator.Options{
 		FactoryRoot: root, Request: *request, Title: *title, Repo: *repo, Vault: *vault, Project: *project,
-		WorkDir: *workdir, Telemetry: *telemetry, Author: *author, Target: *target, Tests: tests, AutoDecide: *autoDecide, MaxCycles: *maxCycles,
+		WorkDir: *workdir, Telemetry: *telemetry, ConfigPath: absPath(*cfgPath), Author: *author, Target: *target, Tests: tests, AutoDecide: *autoDecide, MaxCycles: *maxCycles,
 		Maturity: strings.TrimSpace(*maturity), Formatters: parsedFormatters, Sidecars: sidecars, IgnoreGenerated: ignoreGen,
 		Agents: agents, Fallbacks: fallbacks, FallbackChains: fallbackChains, EnforceDistinct: cfg.EnforceDistinctReviewerFamily, Now: time.Now, Log: errOut,
 		Ask: func(q string) (string, error) {
@@ -258,6 +298,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		if len(pos) != 1 {
 			fmt.Fprintln(errOut, "uso: bf resume <runs/WI-….json>")
 			return exitUsage
+		}
+		if rec != nil {
+			orchestrator.ApplyRecordDefaults(&opts, *rec, pos[0], explicit)
 		}
 		res, err = orchestrator.Resume(ctx, opts, pos[0])
 	default:

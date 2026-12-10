@@ -57,6 +57,7 @@ type Options struct {
 	Project         string // proyecto en la bóveda
 	WorkDir         string // estado de bf: wi/, gengis/gengis_task, worktrees/, runs/
 	Telemetry       string // events.jsonl de la factoría (por defecto DefaultTelemetry)
+	ConfigPath      string // models.json usado (se guarda en runs/<WI>.json para bf resume)
 	derivedProject  bool   // el proyecto se dedujo del nombre del repositorio
 	Author          string
 	Target          string   // rama destino para gate integrate (vacío = no integrar)
@@ -887,6 +888,37 @@ type Record struct {
 	Sidecars        []string               `json:"sidecars,omitempty"`
 	IgnoreGenerated []string               `json:"ignore_generated,omitempty"`
 	ChefFamilies    []string               `json:"chef_families,omitempty"`
+	// Parámetros de la corrida: bf resume los reutiliza si no se repiten las banderas.
+	Repo       string   `json:"repo,omitempty"`
+	Vault      string   `json:"vault,omitempty"`
+	Config     string   `json:"config,omitempty"`
+	Target     string   `json:"target,omitempty"`
+	Tests      []string `json:"tests,omitempty"`
+	AutoDecide bool     `json:"auto_decide,omitempty"`
+	MaxCycles  int      `json:"max_cycles,omitempty"`
+}
+
+// ReadRecord lee el estado de una ejecución (runs/<WI>.json).
+func ReadRecord(path string) (Record, error) {
+	var rec Record
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return rec, err
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return rec, fmt.Errorf("%s: %w", path, err)
+	}
+	return rec, nil
+}
+
+// WorkDirFromRecord deduce el directorio de trabajo de bf de la ruta de su
+// record: <workdir>/runs/<WI>.json.
+func WorkDirFromRecord(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	return filepath.Dir(filepath.Dir(abs))
 }
 
 func (r *run) recordPath() string {
@@ -905,22 +937,39 @@ func (r *run) save() error {
 		Sidecars:        r.o.Sidecars,
 		IgnoreGenerated: r.o.IgnoreGenerated,
 		ChefFamilies:    r.chefFamiliesList(),
+		Repo:            r.o.Repo,
+		Vault:           r.o.Vault,
+		Config:          r.o.ConfigPath,
+		Target:          r.o.Target,
+		Tests:           r.o.Tests,
+		AutoDecide:      r.o.AutoDecide,
+		MaxCycles:       r.o.MaxCycles,
 	}, "", "  ")
 	return os.WriteFile(r.recordPath(), append(js, '\n'), 0o644)
 }
 
 // Resume continúa una ejecución detenida (spec aprobada, aprobación HITL
 // registrada o construcción interrumpida).
+//
+// Si Options no trae repo, bóveda o directorio de trabajo, se toman del record
+// (el directorio, de la ruta del record). La herencia del resto de parámetros
+// (config, rama destino, pruebas, --auto-decide, --max-cycles) la decide quien
+// llama, que sabe qué banderas se dieron explícitamente: ver ApplyRecordDefaults.
 func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
-	if err := o.defaults(); err != nil {
-		return Result{}, err
-	}
-	var rec Record
-	raw, err := os.ReadFile(recordPath)
+	rec, err := ReadRecord(recordPath)
 	if err != nil {
 		return Result{}, err
 	}
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	if o.Repo == "" {
+		o.Repo = rec.Repo
+	}
+	if o.Vault == "" {
+		o.Vault = rec.Vault
+	}
+	if o.WorkDir == "" {
+		o.WorkDir = WorkDirFromRecord(recordPath)
+	}
+	if err := o.defaults(); err != nil {
 		return Result{}, err
 	}
 	if rec.Project != "" {
@@ -1041,4 +1090,34 @@ func ProjectFromRepo(repo string) string {
 		return "default"
 	}
 	return name
+}
+
+// ApplyRecordDefaults completa o con los parámetros guardados en rec, salvo los
+// que explicit marca como dados por la persona (nombres de bandera: repo, vault,
+// workdir, config, target, test, auto-decide, max-cycles).
+func ApplyRecordDefaults(o *Options, rec Record, recordPath string, explicit map[string]bool) {
+	if !explicit["repo"] && rec.Repo != "" {
+		o.Repo = rec.Repo
+	}
+	if !explicit["vault"] && rec.Vault != "" {
+		o.Vault = rec.Vault
+	}
+	if !explicit["workdir"] {
+		o.WorkDir = WorkDirFromRecord(recordPath)
+	}
+	if !explicit["config"] && rec.Config != "" {
+		o.ConfigPath = rec.Config
+	}
+	if !explicit["target"] {
+		o.Target = rec.Target
+	}
+	if !explicit["test"] {
+		o.Tests = rec.Tests
+	}
+	if !explicit["auto-decide"] {
+		o.AutoDecide = rec.AutoDecide
+	}
+	if !explicit["max-cycles"] {
+		o.MaxCycles = rec.MaxCycles
+	}
 }

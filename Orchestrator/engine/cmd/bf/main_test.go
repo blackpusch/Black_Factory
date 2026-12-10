@@ -160,3 +160,40 @@ func TestCLIRetroLessonStatusDecision(t *testing.T) {
 		t.Fatalf("retro --pin sobre lección inexistente debía dar exitError: %d (%s)", code, orchestrator.LessonsDocPath)
 	}
 }
+
+func TestCLIRequestFileAndResumeFromRecord(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfgPath := writeStubModelsConfig(t, dir, false)
+	repo := filepath.Join(dir, "repo")
+	_ = os.MkdirAll(repo, 0o755)
+
+	var out, errOut bytes.Buffer
+	if code := run(context.Background(), []string{"run", "--config", cfgPath, "--repo", repo, "--request", "x", "--request-file", cfgPath}, strings.NewReader(""), &out, &errOut); code != exitUsage || !strings.Contains(errOut.String(), "no ambos") {
+		t.Fatalf("--request con --request-file esperaba exitUsage: code=%d err=%q", code, errOut.String())
+	}
+	errOut.Reset()
+	if code := run(context.Background(), []string{"run", "--config", cfgPath, "--repo", repo, "--request-file", filepath.Join(dir, "no-existe.txt")}, strings.NewReader(""), &out, &errOut); code != exitUsage || !strings.Contains(errOut.String(), "--request-file") {
+		t.Fatalf("--request-file inexistente esperaba exitUsage: code=%d err=%q", code, errOut.String())
+	}
+
+	// bf resume sin --config ni --repo usa los de la corrida guardada.
+	runs := filepath.Join(dir, "work", "runs")
+	_ = os.MkdirAll(runs, 0o755)
+	rec := filepath.Join(runs, "WI-20261210-001.json")
+	missingCfg := filepath.Join(dir, "config-de-la-corrida.json")
+	if err := os.WriteFile(rec, []byte(`{"stage":"hitl","work_item":"WI-20261210-001.md","cycles":0,"message":"","project":"demo","repo":"`+filepath.ToSlash(repo)+`","config":"`+filepath.ToSlash(missingCfg)+`"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	errOut.Reset()
+	code := run(context.Background(), []string{"resume", "--telemetry", filepath.Join(dir, "events.jsonl"), rec}, strings.NewReader(""), &out, &errOut)
+	if code != exitError || !strings.Contains(errOut.String(), "config-de-la-corrida.json") {
+		t.Fatalf("resume debía cargar la config guardada en el record: code=%d err=%q", code, errOut.String())
+	}
+	// Con --config explícito se usa ese y no exige --repo (sale del record).
+	errOut.Reset()
+	code = run(context.Background(), []string{"resume", "--config", cfgPath, "--telemetry", filepath.Join(dir, "events.jsonl"), "--allow-user-config", rec}, strings.NewReader(""), &out, &errOut)
+	if strings.Contains(errOut.String(), "falta --repo") || strings.Contains(errOut.String(), "config-de-la-corrida.json") {
+		t.Fatalf("resume con --config explícito: code=%d err=%q", code, errOut.String())
+	}
+}

@@ -383,9 +383,41 @@ func TestASDDStopsForApprovalThenResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	// El record guarda los parámetros de la corrida para que bf resume no
+	// tenga que repetirlos.
+	saved, err := ReadRecord(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absRepo, _ := filepath.Abs(repo)
+	if saved.Repo != absRepo || saved.Target != "main" || len(saved.Tests) != 1 || !saved.AutoDecide {
+		t.Fatalf("record sin los parámetros de la corrida: %+v", saved)
+	}
+	if absWork, _ := filepath.Abs(work); WorkDirFromRecord(rec) != absWork {
+		t.Fatalf("WorkDirFromRecord = %q, quiero %q", WorkDirFromRecord(rec), absWork)
+	}
+	// Reanudar sin repo ni directorio de trabajo: salen del record.
+	o.Repo, o.WorkDir = "", ""
 	res2, err := Resume(context.Background(), o, rec)
 	if err != nil || res2.Stage != StageIntegrated || !strings.Contains(filepath.ToSlash(res2.Doc), "/plans/") {
 		t.Fatalf("resume: %+v %v\n%s", res2, err, log.String())
+	}
+}
+
+func TestApplyRecordDefaultsRespectsExplicitFlags(t *testing.T) {
+	t.Parallel()
+	rec := Record{Repo: "/r", Vault: "/v", Config: "/c/models.json", Target: "main", Tests: []string{"make test"}, AutoDecide: true, MaxCycles: 4}
+	path := filepath.Join("/w", "runs", "WI-1.json")
+	var o Options
+	ApplyRecordDefaults(&o, rec, path, map[string]bool{})
+	if o.Repo != "/r" || o.Vault != "/v" || o.ConfigPath != "/c/models.json" || o.Target != "main" || len(o.Tests) != 1 || !o.AutoDecide || o.MaxCycles != 4 || o.WorkDir != filepath.Clean("/w") {
+		t.Fatalf("sin banderas debe heredar todo: %+v", o)
+	}
+	// Banderas explícitas (incluso vacías o false) ganan al record.
+	o = Options{Repo: "/otro", Target: "", AutoDecide: false, Tests: []string{"go test ./..."}, WorkDir: "/wd"}
+	ApplyRecordDefaults(&o, rec, path, map[string]bool{"repo": true, "target": true, "auto-decide": true, "test": true, "workdir": true})
+	if o.Repo != "/otro" || o.Target != "" || o.AutoDecide || o.Tests[0] != "go test ./..." || o.WorkDir != "/wd" || o.MaxCycles != 4 {
+		t.Fatalf("las banderas explícitas deben ganar: %+v", o)
 	}
 }
 
