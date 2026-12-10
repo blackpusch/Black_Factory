@@ -17,6 +17,7 @@ import (
 	approver "blackfactory/approver"
 	builder "blackfactory/builder"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 	reviewers "blackfactory/reviewers"
 	riskgate "blackfactory/riskgate"
 	specwriter "blackfactory/specwriter"
@@ -44,21 +45,25 @@ const (
 
 // Options configura una ejecución de bf.
 type Options struct {
-	FactoryRoot    string // raíz de Black Factory (skills y prompts de revisores)
-	Request        string
-	Title          string
-	Repo           string // repositorio destino
-	Vault          string // bóveda de 0_Brain
-	Project        string // proyecto en la bóveda
-	WorkDir        string // estado de bf: wi/, gengis/gengis_task, worktrees/, runs/
-	Telemetry      string // events.jsonl de la factoría (por defecto DefaultTelemetry)
-	derivedProject bool   // el proyecto se dedujo del nombre del repositorio
-	Author         string
-	Target         string   // rama destino para gate integrate (vacío = no integrar)
-	Tests          []string // pruebas del proyecto para gate integrate
-	AutoDecide     bool     // decisiones del Autor en GengiSWAP por política (si no, pregunta a una persona)
-	MaxCycles      int
-	MaxRetries     int // reintentos de agente ante una compuerta fallida (por defecto 2)
+	FactoryRoot     string // raíz de Black Factory (skills y prompts de revisores)
+	Request         string
+	Title           string
+	Repo            string // repositorio destino
+	Vault           string // bóveda de 0_Brain
+	Project         string // proyecto en la bóveda
+	WorkDir         string // estado de bf: wi/, gengis/gengis_task, worktrees/, runs/
+	Telemetry       string // events.jsonl de la factoría (por defecto DefaultTelemetry)
+	derivedProject  bool   // el proyecto se dedujo del nombre del repositorio
+	Author          string
+	Target          string   // rama destino para gate integrate (vacío = no integrar)
+	Tests           []string // pruebas del proyecto para gate integrate
+	AutoDecide      bool     // decisiones del Autor en GengiSWAP por política (si no, pregunta a una persona)
+	MaxCycles       int
+	MaxRetries      int // reintentos de agente ante una compuerta fallida (por defecto 2)
+	Maturity        string
+	Formatters      []bfcore.FormatterRule
+	Sidecars        []string
+	IgnoreGenerated []string
 	// EnforceDistinct exige que ningún revisor sea de la familia del chef.
 	EnforceDistinct bool
 	Agents          map[string]Agent
@@ -145,14 +150,27 @@ func (r *run) event(stage, actor, outcome string, d time.Duration, extra map[str
 func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string, error) {
 	req.Role = role
 	out, err := r.invoke(ctx, role, r.o.Agents[role], req)
-	if errors.Is(err, ErrQuota) {
+	isQuota := errors.Is(err, ErrQuota)
+	isTimeout := errors.Is(err, ErrTimeout)
+	if isTimeout && role == "chef" {
+		r.cleanOutOfScopeOnTimeout(req.WorkDir)
+	}
+	if isQuota || isTimeout {
 		if fb := r.o.Fallbacks[role]; fb != nil {
 			if ferr := r.fallbackAllowed(role, fb); ferr != nil {
 				r.logf("respaldo de %s descartado: %v", role, ferr)
 				return out, err
 			}
-			r.logf("%s: cuota agotada en %s; uso el respaldo %s", role, r.o.Agents[role].Name(), fb.Name())
-			return r.invoke(ctx, role, fb, req)
+			motivo := "cuota agotada"
+			if isTimeout {
+				motivo = "tiempo límite agotado"
+			}
+			r.logf("%s: %s en %s; uso el respaldo %s", role, motivo, r.o.Agents[role].Name(), fb.Name())
+			fbOut, fbErr := r.invoke(ctx, role, fb, req)
+			if role == "chef" && errors.Is(fbErr, ErrTimeout) {
+				r.cleanOutOfScopeOnTimeout(req.WorkDir)
+			}
+			return fbOut, fbErr
 		}
 	}
 	return out, err
@@ -165,6 +183,8 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 	switch {
 	case errors.Is(err, ErrQuota):
 		outcome = "quota"
+	case errors.Is(err, ErrTimeout):
+		outcome = "timeout"
 	case err != nil:
 		outcome = "error"
 	}
@@ -192,14 +212,14 @@ func (r *run) fallbackAllowed(role string, fb Agent) error {
 	return CheckDistinctFamilies(agents)
 }
 
-// finish convierte una cuota agotada en una pausa reanudable.
+// finish convierte una cuota agotada o timeout en una pausa reanudable.
 func (r *run) finish(err error) (Result, error) {
-	if errors.Is(err, ErrQuota) {
+	if errors.Is(err, ErrQuota) || errors.Is(err, ErrTimeout) {
 		if r.res.Stage != StagePaused {
 			r.res.ResumeStage = r.res.Stage
 		}
 		r.res.Stage = StagePaused
-		r.res.Message = err.Error() + " — cuando se restablezca la cuota (o con un fallback en models.json): bf resume " + r.recordPath()
+		r.res.Message = err.Error() + " — cuando se restablezca la cuota o quieras reintentar (o con un fallback en models.json): bf resume " + r.recordPath()
 		return r.res, r.save()
 	}
 	return r.res, err
@@ -233,7 +253,20 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if o.derivedProject {
 		r.logf("proyecto %q (deducido del repositorio; indícalo con --project para fijarlo)", o.Project)
 	}
-	wi, err := intake.New(intake.NewOptions{Dir: filepath.Join(o.WorkDir, "wi"), Title: title, Request: o.Request, Source: "cli", Project: o.Project, Now: o.Now()})
+	baseCfg, err := bfcore.LoadProjectConfigFromGit(o.Repo, "HEAD")
+	if err != nil {
+		return r.res, fmt.Errorf("cargando .blackfactory.json: %w", err)
+	}
+	mergedCfg, err := bfcore.MergeProjectConfig(baseCfg, bfcore.ProjectConfig{
+		Maturity:        o.Maturity,
+		Formatters:      o.Formatters,
+		Sidecars:        o.Sidecars,
+		IgnoreGenerated: o.IgnoreGenerated,
+	})
+	if err != nil {
+		return r.res, err
+	}
+	wi, err := intake.New(intake.NewOptions{Dir: filepath.Join(o.WorkDir, "wi"), Title: title, Request: o.Request, Source: "cli", Project: o.Project, Maturity: mergedCfg.Maturity, Now: o.Now()})
 	if err != nil {
 		return r.res, err
 	}
@@ -311,8 +344,17 @@ func issueLines[T fmt.Stringer](issues []T) string {
 // ---------------------------------------------------------------- 3_Builder + GengiSWAP
 
 func (r *run) build(ctx context.Context, doc string) (Result, error) {
-	res, err := builder.Task(builder.TaskOptions{DocPath: doc, Repo: r.o.Repo, TasksRoot: filepath.Join(r.o.WorkDir, "gengis", "gengis_task"),
-		WorktreeRoot: filepath.Join(r.o.WorkDir, "worktrees"), Now: r.o.Now()})
+	res, err := builder.Task(builder.TaskOptions{
+		DocPath:         doc,
+		Repo:            r.o.Repo,
+		TasksRoot:       filepath.Join(r.o.WorkDir, "gengis", "gengis_task"),
+		WorktreeRoot:    filepath.Join(r.o.WorkDir, "worktrees"),
+		Maturity:        r.o.Maturity,
+		Formatters:      r.o.Formatters,
+		Sidecars:        r.o.Sidecars,
+		IgnoreGenerated: r.o.IgnoreGenerated,
+		Now:             r.o.Now(),
+	})
 	if err != nil {
 		return r.res, err
 	}
@@ -397,6 +439,7 @@ func (r *run) ringLoop(ctx context.Context) error {
 			if err := r.chef(ctx, man, c); err != nil {
 				return err
 			}
+			r.autoFormat(ctx, man, st.Scope, c.Scope)
 			if err := ring.CheckChunk(ctx, r.gengisCfg("")); err != nil {
 				return fmt.Errorf("gengis check: %w", err)
 			}
@@ -663,7 +706,11 @@ func (r *run) integrate(ctx context.Context) (Result, error) {
 // Record es el registro de una ejecución (WorkDir/runs/<WI>.json), para bf resume.
 type Record struct {
 	Result
-	Project string `json:"project"`
+	Project         string                 `json:"project"`
+	Maturity        string                 `json:"maturity,omitempty"`
+	Formatters      []bfcore.FormatterRule `json:"formatters,omitempty"`
+	Sidecars        []string               `json:"sidecars,omitempty"`
+	IgnoreGenerated []string               `json:"ignore_generated,omitempty"`
 }
 
 func (r *run) recordPath() string {
@@ -674,7 +721,14 @@ func (r *run) save() error {
 	if err := os.MkdirAll(filepath.Join(r.o.WorkDir, "runs"), 0o755); err != nil {
 		return err
 	}
-	js, _ := json.MarshalIndent(Record{Result: r.res, Project: r.o.Project}, "", "  ")
+	js, _ := json.MarshalIndent(Record{
+		Result:          r.res,
+		Project:         r.o.Project,
+		Maturity:        r.o.Maturity,
+		Formatters:      r.o.Formatters,
+		Sidecars:        r.o.Sidecars,
+		IgnoreGenerated: r.o.IgnoreGenerated,
+	}, "", "  ")
 	return os.WriteFile(r.recordPath(), append(js, '\n'), 0o644)
 }
 
@@ -694,6 +748,18 @@ func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
 	}
 	if rec.Project != "" {
 		o.Project = rec.Project
+	}
+	if o.Maturity == "" && rec.Maturity != "" {
+		o.Maturity = rec.Maturity
+	}
+	if len(o.Formatters) == 0 && len(rec.Formatters) > 0 {
+		o.Formatters = rec.Formatters
+	}
+	if len(o.Sidecars) == 0 && len(rec.Sidecars) > 0 {
+		o.Sidecars = rec.Sidecars
+	}
+	if len(o.IgnoreGenerated) == 0 && len(rec.IgnoreGenerated) > 0 {
+		o.IgnoreGenerated = rec.IgnoreGenerated
 	}
 	if _, err := MigrateLegacyEvents(o.WorkDir, o.Telemetry, o.Project); err != nil {
 		return Result{}, err

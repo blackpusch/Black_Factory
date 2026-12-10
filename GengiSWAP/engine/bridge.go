@@ -205,6 +205,12 @@ func parseScopeLines(lines []string, targetRepo string) Scope {
 			case strings.HasPrefix(nk, "prohibido"), strings.HasPrefix(nk, "fuera de alcance"), strings.HasPrefix(nk, "no tocar"):
 				activeKey = "forbidden"
 				scope.Forbidden = append(scope.Forbidden, cleanScopeItems(val, targetRepo)...)
+			case strings.HasPrefix(nk, "sidecar"):
+				activeKey = "sidecars"
+				scope.Sidecars = append(scope.Sidecars, cleanSidecarItems(val)...)
+			case strings.HasPrefix(nk, "ignorar generados"), strings.HasPrefix(nk, "ignore_generated"), strings.HasPrefix(nk, "ignore generated"), strings.HasPrefix(nk, "generados ignorados"):
+				activeKey = "ignore_generated"
+				scope.IgnoreGenerated = append(scope.IgnoreGenerated, cleanIgnoreGeneratedItems(val)...)
 			default:
 				activeKey = ""
 			}
@@ -213,14 +219,17 @@ func parseScopeLines(lines []string, targetRepo string) Scope {
 
 		if activeKey != "" && reListPrefix.MatchString(line) && leadingSpaces(line) >= 2 {
 			itemText := reListPrefix.ReplaceAllString(trimmed, "")
-			items := cleanScopeItems(itemText, targetRepo)
 			switch activeKey {
 			case "can_modify":
-				scope.CanModify = append(scope.CanModify, items...)
+				scope.CanModify = append(scope.CanModify, cleanScopeItems(itemText, targetRepo)...)
 			case "read_only":
-				scope.ReadOnly = append(scope.ReadOnly, items...)
+				scope.ReadOnly = append(scope.ReadOnly, cleanScopeItems(itemText, targetRepo)...)
 			case "forbidden":
-				scope.Forbidden = append(scope.Forbidden, items...)
+				scope.Forbidden = append(scope.Forbidden, cleanScopeItems(itemText, targetRepo)...)
+			case "sidecars":
+				scope.Sidecars = append(scope.Sidecars, cleanSidecarItems(itemText)...)
+			case "ignore_generated":
+				scope.IgnoreGenerated = append(scope.IgnoreGenerated, cleanIgnoreGeneratedItems(itemText)...)
 			}
 			continue
 		}
@@ -442,6 +451,10 @@ func parseChunkFile(chunkPath, targetRepo string) (Chunk, error) {
 			scope.CanModify = append(scope.CanModify, cleanScopeItems(val, targetRepo)...)
 		case "read_only":
 			scope.ReadOnly = append(scope.ReadOnly, cleanScopeItems(val, targetRepo)...)
+		case "sidecars":
+			scope.Sidecars = append(scope.Sidecars, cleanSidecarItems(val)...)
+		case "ignore_generated":
+			scope.IgnoreGenerated = append(scope.IgnoreGenerated, cleanIgnoreGeneratedItems(val)...)
 		default:
 			if !isBullet {
 				specParts = append(specParts, val)
@@ -551,6 +564,10 @@ func classifyChunkField(label string, fromHeading bool) string {
 		return "can_modify"
 	case nk == "solo lectura":
 		return "read_only"
+	case strings.HasPrefix(nk, "sidecar"):
+		return "sidecars"
+	case strings.HasPrefix(nk, "ignorar generados") || strings.HasPrefix(nk, "ignore_generated") || strings.HasPrefix(nk, "ignore generated") || strings.HasPrefix(nk, "generados ignorados"):
+		return "ignore_generated"
 	case nk == "reglas" || nk == "entradas" || nk == "salidas" || nk == "entregables" || nk == "notas" || nk == "contexto":
 		return "other"
 	}
@@ -680,6 +697,76 @@ func cleanScopeItems(raw, targetRepo string) []string {
 		}
 	}
 	return out
+}
+
+func isEmptyScopeKeyword(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "ninguno", "ninguna", "ningún", "nada", "none", "n/a", "-", "—":
+		return true
+	}
+	return false
+}
+
+func cleanSidecarItems(raw string) []string {
+	var out []string
+	for _, part := range splitScopeComma(raw) {
+		s := strings.TrimSpace(part)
+		s = stripTrailingParens(s)
+		s = strings.TrimSpace(strings.Trim(s, "`\"'"))
+		if isEmptyScopeKeyword(s) {
+			continue
+		}
+		if suf := NormalizeSidecarSuffix(s); suf != "" {
+			out = append(out, suf)
+		}
+	}
+	return out
+}
+
+func cleanIgnoreGeneratedItems(raw string) []string {
+	var out []string
+	for _, part := range splitScopeComma(raw) {
+		s := strings.TrimSpace(part)
+		s = stripTrailingParens(s)
+		s = strings.TrimSpace(strings.Trim(s, "`\"'"))
+		if isEmptyScopeKeyword(s) {
+			continue
+		}
+		s = strings.ReplaceAll(s, `\`, "/")
+		s = strings.TrimPrefix(s, "./")
+		if s != "" && s != "." && s != ".." && !strings.HasPrefix(s, "../") {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// FormatScopeSection serializa Scope como sección "## Alcance" de index.md.
+// Sidecars e IgnoreGenerated solo se emiten cuando están presentes para
+// mantener 100 % de compatibilidad con index.md existentes.
+func FormatScopeSection(sc Scope) string {
+	formatList := func(items []string) string {
+		if len(items) == 0 {
+			return "ninguno"
+		}
+		quoted := make([]string, len(items))
+		for i, it := range items {
+			quoted[i] = "`" + it + "`"
+		}
+		return strings.Join(quoted, ", ")
+	}
+	var b strings.Builder
+	b.WriteString("## Alcance\n")
+	fmt.Fprintf(&b, "- **Puede modificar:** %s\n", formatList(sc.CanModify))
+	fmt.Fprintf(&b, "- **Solo lectura:** %s\n", formatList(sc.ReadOnly))
+	fmt.Fprintf(&b, "- **Prohibido:** %s\n", formatList(sc.Forbidden))
+	if len(sc.Sidecars) > 0 {
+		fmt.Fprintf(&b, "- **Sidecars:** %s\n", formatList(sc.Sidecars))
+	}
+	if len(sc.IgnoreGenerated) > 0 {
+		fmt.Fprintf(&b, "- **Ignorar generados:** %s\n", formatList(sc.IgnoreGenerated))
+	}
+	return b.String()
 }
 
 func cleanPathTokensOnly(raw, targetRepo string) []string {
@@ -1552,6 +1639,10 @@ func printPlanSummary(out io.Writer, st *State, repo string) {
 	fmt.Fprintf(out, "Repositorio destino: %s\n", orDash(repo))
 	fmt.Fprintf(out, "Alcance — Modificar: %v | Lectura: %v | Prohibido: %v\n",
 		st.Scope.CanModify, st.Scope.ReadOnly, st.Scope.Forbidden)
+	if len(st.Scope.Sidecars) > 0 || len(st.Scope.IgnoreGenerated) > 0 {
+		fmt.Fprintf(out, "Generados — Sidecars: %v | Ignorados: %v\n",
+			st.Scope.Sidecars, st.Scope.IgnoreGenerated)
+	}
 	fmt.Fprintf(out, "Máx. intentos por chunk: %d | Chunks: %d\n", st.MaxRetries, len(st.Chunks))
 	for i, c := range st.Chunks {
 		fmt.Fprintf(out, "  %d. %s: %s (verif=%d, failureProof=%v)\n",

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	builder "blackfactory/builder"
+	bfcore "blackfactory/pkg/bfcore"
 )
 
 const (
@@ -127,8 +128,38 @@ func findRepoRoot() (string, error) {
 	}
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+type formatterSliceFlag []bfcore.FormatterRule
+
+func (f *formatterSliceFlag) String() string { return fmt.Sprintf("%d regla(s)", len(*f)) }
+func (f *formatterSliceFlag) Set(v string) error {
+	rule, err := bfcore.ParseFormatterSpec(v)
+	if err != nil {
+		return err
+	}
+	*f = append(*f, rule)
+	return nil
+}
+
 func cmdTask(args []string, out, errOut io.Writer, now func() time.Time) int {
-	flags, pos := splitArgs(args, map[string]bool{"repo": true, "tasks-root": true, "worktree-root": true, "branch": true, "from": true})
+	flags, pos := splitArgs(args, map[string]bool{
+		"repo":             true,
+		"tasks-root":       true,
+		"worktree-root":    true,
+		"branch":           true,
+		"from":             true,
+		"maturity":         true,
+		"format":           true,
+		"sidecar":          true,
+		"ignore-generated": true,
+	})
 	fs := flag.NewFlagSet("task", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	repo := fs.String("repo", "", "repositorio destino")
@@ -136,9 +167,16 @@ func cmdTask(args []string, out, errOut io.Writer, now func() time.Time) int {
 	wtRoot := fs.String("worktree-root", "", "carpeta de worktrees (por defecto <repo>/../<repo>.worktrees)")
 	branch := fs.String("branch", "", "rama nueva del build (por defecto bf/<slug>; no debe existir)")
 	from := fs.String("from", "", "la rama nueva parte de este ref (p. ej. la rama de un FTD promovido)")
+	maturity := fs.String("maturity", "", "perfil de madurez (beta | prod)")
+	var formatters formatterSliceFlag
+	var sidecars stringSliceFlag
+	var ignoreGenerated stringSliceFlag
+	fs.Var(&formatters, "format", "regla de auto-formateo '.ext1,.ext2:bin args' (repetible)")
+	fs.Var(&sidecars, "sidecar", "sufijo o patrón sidecar permitido junto a CanModify (repetible)")
+	fs.Var(&ignoreGenerated, "ignore-generated", "patrón de artefacto generado a ignorar (repetible)")
 	asJSON := fs.Bool("json", false, "salida JSON")
 	if err := fs.Parse(flags); err != nil || len(pos) != 1 || *repo == "" {
-		fmt.Fprintln(errOut, "uso: build task <ftd.md|plan.md> --repo R [--branch B] [--from REF] [--tasks-root D] [--worktree-root W] [--json]")
+		fmt.Fprintln(errOut, "uso: build task <ftd.md|plan.md> --repo R [--branch B] [--from REF] [--tasks-root D] [--worktree-root W] [--maturity beta|prod] [--format SPEC] [--sidecar PAT] [--ignore-generated PAT] [--json]")
 		return exitUsage
 	}
 	if *tasksRoot == "" {
@@ -149,7 +187,19 @@ func cmdTask(args []string, out, errOut io.Writer, now func() time.Time) int {
 		}
 		*tasksRoot = filepath.Join(root, "GengiSWAP", "gengis_task")
 	}
-	res, err := builder.Task(builder.TaskOptions{DocPath: pos[0], Repo: *repo, TasksRoot: *tasksRoot, WorktreeRoot: *wtRoot, Branch: *branch, From: *from, Now: now()})
+	res, err := builder.Task(builder.TaskOptions{
+		DocPath:         pos[0],
+		Repo:            *repo,
+		TasksRoot:       *tasksRoot,
+		WorktreeRoot:    *wtRoot,
+		Branch:          *branch,
+		From:            *from,
+		Maturity:        *maturity,
+		Formatters:      []bfcore.FormatterRule(formatters),
+		Sidecars:        []string(sidecars),
+		IgnoreGenerated: []string(ignoreGenerated),
+		Now:             now(),
+	})
 	if err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError

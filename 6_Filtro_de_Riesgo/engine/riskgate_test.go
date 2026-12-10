@@ -325,3 +325,99 @@ func TestNarrowedCoversCountsCurrentScope(t *testing.T) {
 		t.Fatalf("reducir el alcance debe contar: %+v %v", r, err)
 	}
 }
+
+func TestSidecarsAndIgnoreGeneratedGodot(t *testing.T) {
+	t.Parallel()
+	b := buildtest.New(t, buildtest.Options{
+		InitFiles: map[string]string{
+			".blackfactory.json": `{"sidecars":[".uid"],"ignore_generated":[".godot/**"]}` + "\n",
+		},
+		Files: map[string]string{
+			"client/scripts/hero.gd":     "extends Node\n",
+			"client/scripts/hero.gd.uid": "uid://hero123\n",
+		},
+		Covers: []string{"client/scripts/hero.gd"},
+	})
+	os.MkdirAll(filepath.Join(b.Worktree, ".godot"), 0o755)
+	os.WriteFile(filepath.Join(b.Worktree, ".godot", "uid_cache.bin"), []byte("cache\n"), 0o644)
+	b.Finish(t)
+	if _, err := os.Stat(filepath.Join(b.Worktree, ".godot", "uid_cache.bin")); !os.IsNotExist(err) {
+		t.Fatalf(".godot/uid_cache.bin debe haberse limpiado por ignore_generated")
+	}
+	p, err := reviewers.Packet(b.TaskDir, b.Vault, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range p.Required {
+		f := filepath.Join(t.TempDir(), role+".md")
+		os.WriteFile(f, []byte("[✅ LGTM]\n"), 0o644)
+		if _, err := reviewers.Submit(b.TaskDir, p.ID, role, f, now); err != nil {
+			t.Fatalf("submit %s: %v", role, err)
+		}
+	}
+	if _, err := approver.Decide(b.TaskDir, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Check(b.TaskDir, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Route != RouteFast || len(r.OutOfScope) != 0 {
+		t.Fatalf("sidecar de archivo cubierto debe aprobar FAST_TRACK: route=%s reasons=%v out=%v", r.Route, r.Reasons, r.OutOfScope)
+	}
+}
+
+func TestSidecarOutsideCoversBlocksHITL(t *testing.T) {
+	t.Parallel()
+	b := buildtest.Built(t, buildtest.Options{
+		InitFiles: map[string]string{
+			".blackfactory.json": `{"sidecars":[".uid"]}` + "\n",
+		},
+		Files: map[string]string{
+			"client/scripts/hero.gd": "extends Node\n",
+		},
+		Covers: []string{"client/scripts/hero.gd"},
+	})
+	os.WriteFile(filepath.Join(b.Worktree, "client", "scripts", "other.gd.uid"), []byte("uid://other\n"), 0o644)
+	runGit(t, b.Worktree, "add", "-A")
+	runGit(t, b.Worktree, "commit", "-qm", "extra sidecar")
+	if rv, _, err := builder.Reverify(b.TaskDir, now); err != nil || !rv.Passed {
+		t.Fatalf("reverify: %+v %v", rv, err)
+	}
+	p, err := reviewers.Packet(b.TaskDir, b.Vault, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range p.Required {
+		f := filepath.Join(t.TempDir(), role+".md")
+		os.WriteFile(f, []byte("[✅ LGTM]\n"), 0o644)
+		if _, err := reviewers.Submit(b.TaskDir, p.ID, role, f, now); err != nil {
+			t.Fatalf("submit %s: %v", role, err)
+		}
+	}
+	if _, err := approver.Decide(b.TaskDir, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Check(b.TaskDir, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Route != RouteHITL || !containsStr(r.OutOfScope, "client/scripts/other.gd.uid") {
+		t.Fatalf("sidecar cuya base está fuera de covers_paths debe forzar HITL: %+v", r)
+	}
+}
+
+func TestBlackfactoryJSONForcesHITL(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, opts{
+		files:  map[string]string{".blackfactory.json": `{"maturity":"beta"}` + "\n"},
+		covers: []string{".blackfactory.json"},
+	})
+	r, err := Check(task, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Route != RouteHITL || r.Tier != 2 {
+		t.Fatalf("modificar .blackfactory.json debe forzar Tier 2 y HITL: %+v", r)
+	}
+}

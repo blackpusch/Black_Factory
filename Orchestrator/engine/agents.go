@@ -61,6 +61,9 @@ type AgentResult struct {
 // ErrQuota indica que el proveedor rechazó la petición por cuota o límite de uso.
 var ErrQuota = errors.New("cuota o límite de uso agotado")
 
+// ErrTimeout indica que la invocación del agente superó el tiempo límite configurado.
+var ErrTimeout = errors.New("tiempo límite de agente agotado")
+
 // No incluye «overloaded» (529): una sobrecarga es pasajera y no debe pausar
 // la ejecución ni gastar el respaldo. Un 429 suelto tampoco basta (puede ser un
 // número de línea o un ID): debe ir precedido de status/http/error/code.
@@ -87,6 +90,8 @@ type CLIAgent struct {
 	Binary   string // ruta o nombre del ejecutable
 	Model    string // opcional
 	Effort   string // opcional: nivel de razonamiento (codex y agy)
+	Swarm    bool
+	Timeout  time.Duration // opcional: 0 usa el valor por defecto del rol
 }
 
 // Family devuelve la familia del MODELO: un proveedor puede servir modelos de
@@ -175,12 +180,20 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 		// agy no lee el prompt de stdin: va como argumento, con un tope por debajo
 		// del límite del sistema (Linux: 128 KiB por argumento; Windows: ~32 K
 		// caracteres para toda la línea de comandos).
-		if n, max := len(req.Prompt), agyMaxPrompt(runtime.GOOS); n > max {
+		prompt := req.Prompt
+		if a.Swarm {
+			if req.Edit {
+				return nil, "", fmt.Errorf("%s: el análisis con /swarm requiere solo lectura", req.Role)
+			}
+			prompt = "/swarm Distribuye el análisis entre trabajadores de solo lectura del mismo modelo. Espera sus hallazgos y la comprobación del verificador. Devuelve un único informe final en el formato solicitado.\n\n" + prompt
+		}
+		if n, max := len(prompt), agyMaxPrompt(runtime.GOOS); n > max {
 			return nil, "", fmt.Errorf("%s: el prompt (%d bytes) supera el máximo que agy admite como argumento en %s (%d bytes); usa claude o codex para este rol", req.Role, n, runtime.GOOS, max)
 		}
-		args = []string{"-p", req.Prompt, "--output-format", "json", "--settings", AgyIsolationSettings}
 		if req.Edit {
-			args = append(args, "--mode", "accept-edits")
+			args = []string{"-p", prompt, "--output-format", "json", "--mode", "accept-edits", "--sandbox", "--settings", AgyEditSettings}
+		} else {
+			args = []string{"-p", prompt, "--output-format", "json", "--settings", AgyIsolationSettings}
 		}
 		if a.Effort != "" {
 			args = append(args, "--effort", a.Effort)
@@ -199,7 +212,7 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 		// En modo edición los directorios adicionales serían escribibles.
 		return nil, "", fmt.Errorf("%s: un rol de edición no recibe directorios adicionales", req.Role)
 	}
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := commandContext(ctx, bin, args...)
 	cmd.Dir = req.WorkDir
 	return cmd, stdin, nil
 }
@@ -219,7 +232,14 @@ var ClaudeIsolationFlags = []string{"--strict-mcp-config", "--settings", `{"disa
 func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error) {
 	timeout := req.Timeout
 	if timeout <= 0 {
-		timeout = 30 * time.Minute
+		timeout = a.Timeout
+	}
+	if timeout <= 0 {
+		if req.Edit || req.Role == "chef" {
+			timeout = 25 * time.Minute
+		} else {
+			timeout = 15 * time.Minute
+		}
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -237,6 +257,9 @@ func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error
 	res := AgentResult{Duration: time.Since(start)}
 	text, usage, provErr := parseOutput(a.Provider, out.String())
 	res.Output, res.Usage = text, usage
+	if ctx.Err() == nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
+		return res, fmt.Errorf("%s (%s): %w tras %s", a.Name(), req.Role, ErrTimeout, timeout)
+	}
 	stderr := tailStr(strings.TrimSpace(errOut.String()), 2000)
 	if provErr != "" {
 		if q := quotaErr(a.Name(), req.Role, provErr); q != nil {

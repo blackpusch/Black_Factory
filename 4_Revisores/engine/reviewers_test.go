@@ -548,3 +548,155 @@ func TestRemovingAccessControlRequiresSecurity(t *testing.T) {
 		t.Fatalf("un archivo borrado aporta sus señales eliminadas: %+v", s)
 	}
 }
+
+func TestBlackfactoryJSONTriggersHarnessTier2(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{".blackfactory.json", "sub/.blackfactory.json"} {
+		t.Run(path, func(t *testing.T) {
+			task, _ := fixture(t, map[string]string{path: `{"maturity":"beta"}` + "\n"})
+			p, err := Packet(task, emptyVault(t), now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.Tier != 2 || strings.Join(p.Required, ",") != "security,quality" {
+				t.Fatalf("tier=%d required=%v; esperado 2 [security quality]", p.Tier, p.Required)
+			}
+			if !IsHarnessPath(path) {
+				t.Fatalf("IsHarnessPath(%q) debe ser true", path)
+			}
+		})
+	}
+}
+
+func TestSnapshotIgnoreGeneratedAndSidecars(t *testing.T) {
+	t.Parallel()
+	task, wt := fixture(t, map[string]string{
+		"client/scripts/hero.gd":     "extends Node\n",
+		"client/scripts/hero.gd.uid": "uid://abc123\n",
+	})
+	// Añadir archivo trackeado en base que coincide con IgnoreGenerated (no debe ignorarse al modificarse).
+	repoDir := filepath.Join(filepath.Dir(task), "app")
+	os.WriteFile(filepath.Join(repoDir, "tracked.tmp"), []byte("base\n"), 0o644)
+	runGit(t, repoDir, "add", "tracked.tmp")
+	runGit(t, repoDir, "commit", "-qm", "add tracked.tmp")
+	baseCommitOut, _ := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD").Output()
+	baseCommit := strings.TrimSpace(string(baseCommitOut))
+
+	// Actualizar worktree para que baseCommit sea ancestro y modificar tracked.tmp.
+	runGit(t, wt, "merge", "--no-edit", "-q", baseCommit)
+	os.WriteFile(filepath.Join(wt, "tracked.tmp"), []byte("modified\n"), 0o644)
+	runGit(t, wt, "add", "tracked.tmp")
+	runGit(t, wt, "commit", "-qm", "modify tracked.tmp")
+
+	// Actualizar build.json con BaseCommit, Sidecars e IgnoreGenerated.
+	var man builder.Manifest
+	raw, _ := os.ReadFile(filepath.Join(task, "build.json"))
+	json.Unmarshal(raw, &man)
+	man.BaseCommit = baseCommit
+	man.Sidecars = []string{".uid"}
+	man.IgnoreGenerated = []string{".godot/**", "*.tmp"}
+	js, _ := json.Marshal(man)
+	os.WriteFile(filepath.Join(task, "build.json"), js, 0o644)
+
+	// Crear archivos untracked ignorados en el worktree.
+	os.MkdirAll(filepath.Join(wt, ".godot"), 0o755)
+	os.WriteFile(filepath.Join(wt, ".godot", "uid_cache.bin"), []byte("cache1"), 0o644)
+	os.WriteFile(filepath.Join(wt, "ephemeral.tmp"), []byte("tmp1"), 0o644)
+
+	vault := emptyVault(t)
+	p1, err := Packet(task, vault, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(p1.ChangedFiles, ",")
+	if strings.Contains(joined, ".godot/uid_cache.bin") || strings.Contains(joined, "ephemeral.tmp") {
+		t.Fatalf("archivos untracked ignorados no deben aparecer en ChangedFiles: %v", p1.ChangedFiles)
+	}
+	if !strings.Contains(joined, "tracked.tmp") {
+		t.Fatalf("archivo ya trackeado en base nunca debe ignorarse: %v", p1.ChangedFiles)
+	}
+	if !strings.Contains(joined, "client/scripts/hero.gd.uid") {
+		t.Fatalf("sidecar commiteado debe permanecer en ChangedFiles: %v", p1.ChangedFiles)
+	}
+
+	// Cambiar contenido de archivo untracked ignorado no debe cambiar DirtyHash.
+	os.WriteFile(filepath.Join(wt, ".godot", "uid_cache.bin"), []byte("cache2"), 0o644)
+	p2, err := Compute(task, vault, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p1.DirtyHash != p2.DirtyHash {
+		t.Fatalf("DirtyHash cambió por archivo untracked ignorado: %s != %s", p1.DirtyHash, p2.DirtyHash)
+	}
+
+	// Un secreto en el sidecar sí debe disparar G4.
+	os.WriteFile(filepath.Join(wt, "client", "scripts", "hero.gd.uid"), []byte(`dsn="postgres://admin:hunter2@db:5432/app"`+"\n"), 0o644)
+	runGit(t, wt, "add", "client/scripts/hero.gd.uid")
+	runGit(t, wt, "commit", "-qm", "secret in sidecar")
+	p3, err := Packet(task, vault, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p3.G4Warnings) == 0 || p3.Tier != 2 {
+		t.Fatalf("sidecar con secreto debe disparar G4 y Tier 2: g4=%v tier=%d", p3.G4Warnings, p3.Tier)
+	}
+}
+
+func TestPacketMaturityAndReworkDelta(t *testing.T) {
+	t.Parallel()
+	var aLines, cLines []string
+	for i := 1; i <= 30; i++ {
+		aLines = append(aLines, fmt.Sprintf("line %d", i))
+		cLines = append(cLines, fmt.Sprintf("c %d", i))
+	}
+	task, wt := fixture(t, map[string]string{
+		"a.go": strings.Join(aLines, "\n") + "\n",
+		"c.go": strings.Join(cLines, "\n") + "\n",
+	})
+	head1Out, _ := exec.Command("git", "-C", wt, "rev-parse", "HEAD").Output()
+	head1 := strings.TrimSpace(string(head1Out))
+
+	// Fijar maturity=beta en build.json y simular ciclo 1 previo.
+	var man builder.Manifest
+	raw, _ := os.ReadFile(filepath.Join(task, "build.json"))
+	json.Unmarshal(raw, &man)
+	man.Maturity = "beta"
+	js, _ := json.Marshal(man)
+	os.WriteFile(filepath.Join(task, "build.json"), js, 0o644)
+
+	os.MkdirAll(filepath.Join(task, "cycle"), 0o755)
+	os.WriteFile(filepath.Join(task, "cycle", "history.json"), []byte(fmt.Sprintf(`[{"cycle":1,"head":%q,"verdict":"REWORK","max_cycles":3}]`, head1)), 0o644)
+	os.WriteFile(filepath.Join(task, "cycle", "ledger.json"), []byte(`{"next":2,"items":[{"id":"F-001","observations":[{"cycle":1,"severity":"P1","file":"a.go","line":10,"summary":"bug"}]}]}`), 0o644)
+
+	// Rework: modificar líneas 10..12 de a.go y borrar línea 5 de c.go (count == 0).
+	aLines[9] = "line 10 fixed"
+	aLines[11] = "line 12 fixed"
+	os.WriteFile(filepath.Join(wt, "a.go"), []byte(strings.Join(aLines, "\n")+"\n"), 0o644)
+	cLines = append(cLines[:4], cLines[5:]...)
+	os.WriteFile(filepath.Join(wt, "c.go"), []byte(strings.Join(cLines, "\n")+"\n"), 0o644)
+	runGit(t, wt, "add", "-A")
+	runGit(t, wt, "commit", "-qm", "rework c01")
+
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Maturity != "beta" || p.PrevCycleHead != head1 {
+		t.Fatalf("Maturity=%q PrevCycleHead=%q; esperado beta y %q", p.Maturity, p.PrevCycleHead, head1)
+	}
+	if len(p.ReworkRanges["a.go"]) == 0 || len(p.ReworkRanges["c.go"]) == 0 {
+		t.Fatalf("ReworkRanges incompleto: %+v", p.ReworkRanges)
+	}
+	mdRaw, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	md := string(mdRaw)
+	for _, want := range []string{
+		"Madurez de la entrega: `beta`",
+		"## Alcance de esta ronda (Verificación de Rework — Ciclo 2)",
+		"F-001 [P1] a.go:10 (abierto)",
+		"### Diff incremental",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("packet.md no contiene %q:\n%s", want, md)
+		}
+	}
+}

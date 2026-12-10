@@ -6,14 +6,17 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 )
 
 // RoleConfig asigna un proveedor (y opcionalmente un modelo o binario) a un rol.
 type RoleConfig struct {
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-	Binary   string `json:"binary,omitempty"`
-	Effort   string `json:"effort,omitempty"` // low | medium | high | xhigh (codex, agy)
+	Provider       string `json:"provider"`
+	Model          string `json:"model"`
+	Binary         string `json:"binary,omitempty"`
+	Effort         string `json:"effort,omitempty"` // low | medium | high | xhigh (codex, agy)
+	Swarm          bool   `json:"swarm,omitempty"`  // análisis coordinado en agy
+	TimeoutMinutes int    `json:"timeout_minutes,omitempty"`
 	// Fallback se usa si el principal agota su cuota (y no rompe la regla de familias).
 	Fallback *RoleConfig `json:"fallback,omitempty"`
 }
@@ -41,6 +44,9 @@ func LoadConfig(path string) (Config, error) {
 }
 
 func cliAgent(rc RoleConfig) (Agent, error) {
+	if rc.Swarm && rc.Provider != "agy" {
+		return nil, fmt.Errorf("swarm requiere el proveedor agy")
+	}
 	bin := rc.Binary
 	if bin == "" {
 		p, err := LookPath(rc.Provider)
@@ -49,7 +55,14 @@ func cliAgent(rc RoleConfig) (Agent, error) {
 		}
 		bin = p
 	}
-	return CLIAgent{Provider: rc.Provider, Binary: bin, Model: rc.Model, Effort: rc.Effort}, nil
+	return CLIAgent{
+		Provider: rc.Provider,
+		Binary:   bin,
+		Model:    rc.Model,
+		Effort:   rc.Effort,
+		Swarm:    rc.Swarm,
+		Timeout:  time.Duration(rc.TimeoutMinutes) * time.Minute,
+	}, nil
 }
 
 // BuildFallbacks crea los agentes de respaldo declarados en models.json.

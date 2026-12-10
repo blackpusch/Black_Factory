@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	brain "blackfactory/brain"
+	bfcore "blackfactory/pkg/bfcore"
 )
 
 // Valores permitidos de los campos que rellena el agente.
@@ -38,6 +39,7 @@ type WorkItem struct {
 	Status                  string   `json:"status"`
 	Source                  string   `json:"source"`
 	Project                 string   `json:"project,omitempty"`
+	Maturity                string   `json:"maturity,omitempty"`
 	CreatedAt               string   `json:"created_at"`
 	AuthorizesChange        string   `json:"authorizes_change"`
 	ScopeSize               string   `json:"scope_size"`
@@ -105,6 +107,7 @@ func Parse(path, content string) (WorkItem, error) {
 		Status:                  doc.Meta.Status,
 		Source:                  get("source"),
 		Project:                 strings.TrimSpace(doc.Meta.Project),
+		Maturity:                get("maturity"),
 		CreatedAt:               get("created_at"),
 		AuthorizesChange:        strings.ToLower(get("authorizes_change")),
 		ScopeSize:               strings.ToLower(get("scope_size")),
@@ -173,6 +176,11 @@ func ValidateInput(wi WorkItem) []Issue {
 	}
 	if wi.Source != "" && wi.Source != "cli" && wi.Source != "file" {
 		out = append(out, Issue{Field: "source", Message: "valor no permitido (cli | file): " + wi.Source})
+	}
+	if wi.Maturity != "" {
+		if err := bfcore.ValidateMaturity(wi.Maturity); err != nil {
+			out = append(out, Issue{Field: "maturity", Message: err.Error()})
+		}
 	}
 	if wi.ScopeSize != "" && wi.ScopeSize != ScopeBounded && wi.ScopeSize != ScopeLarge {
 		out = append(out, Issue{Field: "scope_size", Message: "valor no permitido (bounded | large): " + wi.ScopeSize})

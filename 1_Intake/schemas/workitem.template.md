@@ -3,6 +3,7 @@ id: "{{ID}}"
 title: "{{TITLE}}"
 type: work_item
 project: "{{PROJECT}}"
+maturity: "{{MATURITY}}"
 status: draft
 source: {{SOURCE}}
 created_at: "{{CREATED_AT}}"

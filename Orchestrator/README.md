@@ -19,33 +19,45 @@ paquete con ID, ciclos, filtro de riesgo).
 | Segmento | Modelo | Respaldo si se agota la cuota |
 | :--- | :--- | :--- |
 | `intake` (triaje) | Claude Sonnet 5.5 | Gemini 3.8 Flash (agy) |
-| `spec` (FTD, spec, plan) | Claude Opus 5.5 | gpt-6.2-astra (codex) |
-| `prep` (verificación y comprobación roja) | Claude Opus 5.5 | gpt-6.2-astra (codex) |
-| `chef` (código) | gpt-6.2-astra, razonamiento `medium` (codex) | — (ver abajo) |
+| `spec` (FTD, spec, plan) | Claude Opus 5.5 | gpt-6.2-astra, razonamiento `high` (codex) |
+| `prep` (verificación y comprobación roja) | Claude Opus 5.5 | gpt-6.2-astra, razonamiento `high` (codex) |
+| `chef` (código) | gpt-6.2-astra, razonamiento `high` (codex) | — (ver abajo) |
 | `reviewer:security` / `reviewer:ui` | Claude Opus 5.5 | Gemini 3.8 Flash (agy) |
-| `reviewer:quality` / `reviewer:ux` | Gemini 3.8 Flash (agy) | Claude Sonnet 5.5 |
+| `reviewer:quality` / `reviewer:ux` | Gemini 3.8 Flash High (agy) | Claude Sonnet 5.5 |
 
 - **La familia la da el modelo, no la CLI**: `agy` también sirve modelos Claude;
   `claude-*` es Anthropic, `gpt-*` OpenAI y `gemini-*` Google. Con
   `enforce_distinct_reviewer_family`, ningún revisor (ni su respaldo) puede ser
   de la familia del `chef`: `bf check` lo comprueba y `bf` descarta un respaldo
   que la rompa.
+- `"swarm": true` es **opt-in**: por defecto está desactivado en `models.json` para
+  que `reviewer:quality` y `reviewer:ux` corran como agente único en `agy`. Si se
+  activa en `models.json`, envía la petición a `agy -p` con `/swarm`.
+- `timeout_minutes` fija el límite por rol (`15` por defecto en lectura/revisores,
+  `25` en `chef`), con aislamiento de grupo de procesos (`Setpgid`/`taskkill /T`)
+  y `WaitDelay` de 5 s. Si un rol supera su timeout, `bf` activa el `fallback`
+  (tras limpiar archivos fuera de alcance si era el `chef`) o pausa la ejecución.
 - El `chef` no tiene respaldo: Anthropic y Google ya revisan.
 - `effort` (codex, agy) fija el nivel de razonamiento.
 
-## Consumo y cuota
+## Consumo, cuota y timeouts
 
 - Cada invocación usa el modo JSON de su CLI y registra en la telemetría de la
   factoría los tokens (entrada, salida, caché, razonamiento) y el coste en USD
   cuando la CLI lo informa (claude). `bf stats [--project p]` lo resume por
   agente y por rol, de todos los proyectos o de uno.
-- **Cuota agotada a mitad de un paso:** `bf` reconoce el error («quota»,
-  «rate limit», «resets in»…). Si el rol tiene un respaldo válido, sigue con él;
-  si no, guarda la ejecución en `paused-quota` (con la etapa desde la que
-  continuar y el mensaje del proveedor, p. ej. «Resets in 1h2m») y termina con
-  el código 3. `bf resume` continúa desde ese punto. Los motores no avanzan con
-  una respuesta incompleta: un paso a medias se repite (el trabajo sin commit
-  del chef queda en el worktree y gengis lo verifica en el siguiente `check`).
+- **Cuota agotada o timeout a mitad de un paso:** `bf` reconoce el error de cuota
+  («quota», «rate limit», «resets in»…) y `ErrTimeout`. Si el rol tiene un respaldo
+  válido, sigue con él; si no, guarda la ejecución en `paused-quota` (con la etapa
+  desde la que continuar) y termina con el código 3. `bf resume` continúa desde
+  ese punto. Los motores no avanzan con una respuesta incompleta: un paso a medias
+  se repite (el trabajo sin commit del chef queda en el worktree y gengis lo
+  verifica en el siguiente `check`).
+- **Auto-formateo mecánico:** inmediatamente después de cada entrega del `chef` y
+  antes de `gengis check`, `bf` ejecuta las reglas `formatters` congeladas en
+  `build.json` sin shell y **solo** sobre archivos modificados o nuevos
+  permitidos directamente en `CanModify` (nunca sobre sidecars ni archivos fuera
+  de alcance).
 - Al cerrar el anillo, `bf` ejecuta `build reverify`: si alguna verificación de
   un chunk ya no se cumple sobre el HEAD final, se detiene antes de gastar
   revisores.
@@ -56,9 +68,24 @@ paquete con ID, ciclos, filtro de riesgo).
 cd Orchestrator/engine && CGO_ENABLED=0 go build -o ../bf ./cmd/bf && cd ../..
 Orchestrator/bf check
 Orchestrator/bf run --request "Añade la media a calc" --repo /ruta/app --vault 0_Brain/vault --project app \
-  --target main --test "go test ./..." [--auto-decide]
+  --target main --test "go test ./..." [--maturity beta|prod] [--format ".go:gofmt -w"] \
+  [--sidecar ".uid"] [--ignore-generated ".godot/**"] [--auto-decide]
 Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 ```
+
+### Configuración por proyecto (`.blackfactory.json`) y banderas CLI
+
+- Opcionalmente, la raíz del repositorio destino puede declarar `.blackfactory.json`
+  con `maturity` (`"beta"` | `"prod"`, por defecto `"prod"`), `formatters`
+  (`[{"extensions": [".go"], "command": ["gofmt", "-w"]}]`, sin intérpretes de
+  shell), `sidecars` (`[".uid", ".import"]`) e `ignore_generated` (`[".godot/**"]`).
+- **Inmutabilidad:** `bf` y `3_Builder` leen `.blackfactory.json` desde Git (`HEAD`
+  en triaje y `BaseCommit` al construir la tarea), nunca desde el worktree
+  mutable del `chef`, y lo congelan en `build.json`.
+- **Precedencia:** las banderas explícitas de `bf run` (`--maturity`, `--format`,
+  `--sidecar`, `--ignore-generated`, todas repetibles salvo `--maturity`) tienen
+  precedencia sobre `.blackfactory.json` y se conservan en `runs/<WI>.json` para
+  `bf resume`.
 
 - **Decisiones del Autor en GengiSWAP** (aprobar el plan, GO_NEXT/RETRY/ABORT):
   por defecto las toma una persona en la terminal. Con `--auto-decide` las

@@ -405,3 +405,41 @@ func TestTriageRiskZonesRespectWorkItemProject(t *testing.T) {
 		}
 	}
 }
+
+func TestMaturity_NewLoadAndValidate(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	// Valores válidos: beta, prod y vacío.
+	for _, m := range []string{"", "beta", "prod"} {
+		p, err := New(NewOptions{Dir: dir, Title: "Madurez " + m, Request: "Petición", Source: "cli", Maturity: m, Now: now})
+		if err != nil {
+			t.Fatalf("New(%q): %v", m, err)
+		}
+		wi := fill(t, p, map[string]string{"authorizes_change": "no"})
+		if wi.Maturity != m {
+			t.Fatalf("Maturity = %q, esperado %q", wi.Maturity, m)
+		}
+		if issues := Validate(wi); len(issues) > 0 {
+			t.Fatalf("Validate(%q): %v", m, issues)
+		}
+	}
+
+	// New rechaza maturity inválido.
+	if _, err := New(NewOptions{Dir: dir, Title: "Inválida", Request: "Petición", Source: "cli", Maturity: "alpha", Now: now}); err == nil {
+		t.Fatal("New debía rechazar maturity=alpha")
+	}
+
+	// Validate rechaza maturity inválido en frontmatter.
+	p := mustNew(t, dir, "Editado inválido", "Petición")
+	wi := fill(t, p, map[string]string{"authorizes_change": "no", "maturity": `"staging"`})
+	var found bool
+	for _, iss := range Validate(wi) {
+		if iss.Field == "maturity" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Validate debía rechazar maturity=staging: %v", Validate(wi))
+	}
+}

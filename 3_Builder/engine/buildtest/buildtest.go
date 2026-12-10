@@ -28,8 +28,9 @@ var Now = time.Date(2026, 11, 26, 17, 0, 0, 0, time.UTC)
 
 // Options describe la tarea de prueba.
 type Options struct {
-	Files  map[string]string // lo que escribe el chunk de la tarea (dentro de Covers)
-	Covers []string          // affected_paths del WorkItem → covers_paths del FTD
+	Files     map[string]string // lo que escribe el chunk de la tarea (dentro de Covers)
+	Covers    []string          // affected_paths del WorkItem → covers_paths del FTD
+	InitFiles map[string]string // archivos iniciales sembrados antes del commit base (p. ej. .blackfactory.json)
 }
 
 // Build es una tarea de prueba. Step avanza un chunk; Finish termina y
@@ -81,6 +82,38 @@ func New(t *testing.T, o Options) *Build {
 	b.Repo = filepath.Join(base, "app")
 	os.MkdirAll(b.Repo, 0o755)
 	os.WriteFile(filepath.Join(b.Repo, "README.md"), []byte("app\n"), 0o644)
+	for rel, content := range o.InitFiles {
+		dst := filepath.Join(b.Repo, filepath.FromSlash(rel))
+		os.MkdirAll(filepath.Dir(dst), 0o755)
+		os.WriteFile(dst, []byte(content), 0o644)
+	}
+	seedDir := func(relDir string) {
+		relDir = strings.Trim(strings.ReplaceAll(strings.TrimSpace(relDir), "\\", "/"), "/")
+		if relDir == "" || relDir == "." {
+			return
+		}
+		dir := filepath.Join(b.Repo, filepath.FromSlash(relDir))
+		os.MkdirAll(dir, 0o755)
+		keep := filepath.Join(dir, ".gitkeep")
+		if _, err := os.Stat(keep); os.IsNotExist(err) {
+			os.WriteFile(keep, []byte(""), 0o644)
+		}
+	}
+	for _, c := range o.Covers {
+		norm := strings.ReplaceAll(strings.TrimSpace(c), "\\", "/")
+		if strings.HasSuffix(norm, "/") {
+			seedDir(norm)
+		}
+	}
+	for rel := range o.Files {
+		norm := strings.ReplaceAll(strings.TrimSpace(rel), "\\", "/")
+		if idx := strings.LastIndexByte(norm, '/'); idx > 0 {
+			parent := norm[:idx]
+			if strings.Contains(parent, "/") {
+				seedDir(parent)
+			}
+		}
+	}
 	git(t, b.Repo, "init", "-q")
 	git(t, b.Repo, "config", "user.email", "t@t")
 	git(t, b.Repo, "config", "user.name", "t")

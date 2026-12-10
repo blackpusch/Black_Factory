@@ -1,7 +1,8 @@
 // Comando bf: orquestador de Black Factory.
 //
 //	bf run    --request "…" --repo R --vault V [--project P] [--workdir D] [--config models.json]
-//	          [--target main --test "cmd"]... [--auto-decide] [--author A] [--title T]
+//	          [--target main --test "cmd"]... [--maturity beta|prod] [--format ".go:gofmt -w"]...
+//	          [--sidecar ".uid"]... [--ignore-generated ".godot/**"]... [--auto-decide] [--author A] [--title T]
 //	bf resume <runs/WI-….json> [mismas banderas de rutas]
 //	bf check  [--config models.json]   (comprueba CLIs y familias de modelos)
 //	bf stats  <workdir>                 (consumo por proveedor y rol)
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	orchestrator "blackfactory/orchestrator"
+	bfcore "blackfactory/pkg/bfcore"
 )
 
 const (
@@ -110,8 +112,12 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	activate := fs.String("activate", "", "retro: reactiva una lección")
 	strict := fs.Bool("strict", false, "check: falla si la configuración de usuario tiene avisos o riesgos")
 	allowUserConfig := fs.Bool("allow-user-config", false, "run/resume: continúa aunque la configuración de usuario tenga riesgos")
-	var tests multi
+	maturity := fs.String("maturity", "", "run: perfil de madurez (beta | prod; por defecto .blackfactory.json o prod)")
+	var tests, formats, sidecars, ignoreGen multi
 	fs.Var(&tests, "test", "prueba del proyecto para gate integrate (repetible)")
+	fs.Var(&formats, "format", "regla de auto-formateo '.ext1,.ext2:bin args' sin shell (repetible)")
+	fs.Var(&sidecars, "sidecar", "sufijo o patrón sidecar permitido junto a CanModify (repetible)")
+	fs.Var(&ignoreGen, "ignore-generated", "patrón de archivo efímero generado a ignorar (repetible)")
 	var pos []string
 	for len(rest) > 0 {
 		if err := fs.Parse(rest); err != nil {
@@ -199,10 +205,26 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		abs, _ := filepath.Abs(*repo)
 		*workdir = filepath.Join(filepath.Dir(abs), filepath.Base(abs)+".blackfactory")
 	}
+	var parsedFormatters []bfcore.FormatterRule
+	for _, spec := range formats {
+		rule, ferr := bfcore.ParseFormatterSpec(spec)
+		if ferr != nil {
+			fmt.Fprintln(errOut, "error en --format:", ferr)
+			return exitUsage
+		}
+		parsedFormatters = append(parsedFormatters, rule)
+	}
+	if m := strings.TrimSpace(*maturity); m != "" {
+		if merr := bfcore.ValidateMaturity(m); merr != nil {
+			fmt.Fprintln(errOut, "error en --maturity:", merr)
+			return exitUsage
+		}
+	}
 	reader := bufio.NewReader(in)
 	opts := orchestrator.Options{
 		FactoryRoot: root, Request: *request, Title: *title, Repo: *repo, Vault: *vault, Project: *project,
 		WorkDir: *workdir, Telemetry: *telemetry, Author: *author, Target: *target, Tests: tests, AutoDecide: *autoDecide, MaxCycles: *maxCycles,
+		Maturity: strings.TrimSpace(*maturity), Formatters: parsedFormatters, Sidecars: sidecars, IgnoreGenerated: ignoreGen,
 		Agents: agents, Fallbacks: fallbacks, EnforceDistinct: cfg.EnforceDistinctReviewerFamily, Now: time.Now, Log: errOut,
 		Ask: func(q string) (string, error) {
 			fmt.Fprintf(out, "%s: ", q)

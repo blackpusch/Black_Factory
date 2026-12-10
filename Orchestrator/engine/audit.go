@@ -37,6 +37,9 @@ type AuditFinding struct {
 // AgyIsolationSettings vacía la lista de comandos permitidos del usuario en agy.
 const AgyIsolationSettings = `{"permissions":{"allow":[]}}`
 
+// AgyEditSettings permite comandos dentro de --sandbox para el rol de edición (chef) en agy.
+const AgyEditSettings = `{"permissions":{"allow":["command(*)"]}}`
+
 // reSensitiveEnv: variables que desvían el tráfico, cambian la credencial o
 // inyectan código en las CLI (no «*_TOKENS», que son límites de salida).
 var reSensitiveEnv = regexp.MustCompile(`(?i)(_BASE_URL|_API_KEY|_AUTH_TOKEN|_OAUTH_TOKEN|_CUSTOM_HEADERS|^(HTTPS?|ALL|NO)_PROXY|BEDROCK|VERTEX|FOUNDRY|^NODE_OPTIONS|^NODE_EXTRA_CA_CERTS|^NODE_TLS_REJECT_UNAUTHORIZED|^SSL_CERT_(FILE|DIR)|^REQUESTS_CA_BUNDLE|^CODEX_HOME|^OPENAI_ORG|^GOOGLE_APPLICATION_CREDENTIALS)$|(_BASE_URL|_API_KEY|_AUTH_TOKEN|_OAUTH_TOKEN|_CUSTOM_HEADERS|BEDROCK|VERTEX|FOUNDRY)`)

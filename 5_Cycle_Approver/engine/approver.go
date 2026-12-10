@@ -15,6 +15,7 @@ import (
 	"time"
 
 	builder "blackfactory/builder"
+	bfcore "blackfactory/pkg/bfcore"
 	reviewers "blackfactory/reviewers"
 )
 
@@ -50,6 +51,7 @@ type Decision struct {
 	Reason    string   `json:"reason"`
 	Cycle     int      `json:"cycle"`
 	MaxCycles int      `json:"max_cycles"`
+	Maturity  string   `json:"maturity,omitempty"`
 	Tier      int      `json:"tier"`
 	Base      string   `json:"base"`
 	Head      string   `json:"head"`
@@ -75,8 +77,17 @@ type Entry struct {
 
 var sevRank = map[string]int{"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 
-// Blocking indica si una severidad bloquea la aprobación.
-func Blocking(sev string) bool { return sev == "P0" || sev == "P1" }
+// Blocking indica si una severidad bloquea la aprobación (perfil prod).
+func Blocking(sev string) bool { return BlockingFor(sev, bfcore.MaturityProd) }
+
+// BlockingFor indica si una severidad bloquea la aprobación según la madurez
+// ("prod": P0 y P1; "beta": solo P0).
+func BlockingFor(sev, maturity string) bool {
+	if maturity == bfcore.MaturityBeta {
+		return sev == "P0"
+	}
+	return sev == "P0" || sev == "P1"
+}
 
 func readJSON(path string, v any) error {
 	raw, err := os.ReadFile(path)
@@ -99,29 +110,37 @@ func readHistory(taskDir string) ([]Entry, error) {
 }
 
 type config struct {
-	MaxCycles int `json:"max_cycles"`
+	MaxCycles int    `json:"max_cycles"`
+	Maturity  string `json:"maturity,omitempty"`
 }
 
-// fixedMax devuelve el máximo de ciclos fijado en la primera decisión
-// (cycle/config.json; o el del historial), o 0 si aún no hay ninguna.
-func fixedMax(taskDir string, h []Entry) (int, error) {
+// fixedConfig devuelve el máximo de ciclos y la madurez fijados en la primera
+// decisión (cycle/config.json; o el del historial), o 0/"" si aún no hay ninguna.
+func fixedConfig(taskDir string, h []Entry) (int, string, error) {
 	var c config
 	err := readJSON(filepath.Join(taskDir, "cycle", "config.json"), &c)
 	switch {
 	case err == nil:
 		if c.MaxCycles < 1 {
-			return 0, fmt.Errorf("cycle/config.json sin máximo de ciclos válido")
+			return 0, "", fmt.Errorf("cycle/config.json sin máximo de ciclos válido")
 		}
-		return c.MaxCycles, nil
+		mat := strings.TrimSpace(c.Maturity)
+		if mat == "" {
+			mat = bfcore.MaturityProd
+		}
+		if err := bfcore.ValidateMaturity(mat); err != nil {
+			return 0, "", fmt.Errorf("cycle/config.json con madurez inválida: %w", err)
+		}
+		return c.MaxCycles, mat, nil
 	case !errors.Is(err, os.ErrNotExist):
-		return 0, fmt.Errorf("cycle/config.json ilegible: %w", err)
+		return 0, "", fmt.Errorf("cycle/config.json ilegible: %w", err)
 	case len(h) > 0:
 		if h[0].MaxCycles < 1 {
-			return 0, fmt.Errorf("historial de ciclos sin máximo válido")
+			return 0, "", fmt.Errorf("historial de ciclos sin máximo válido")
 		}
-		return h[0].MaxCycles, nil
+		return h[0].MaxCycles, "", nil
 	}
-	return 0, nil
+	return 0, "", nil
 }
 
 // cycleFor devuelve el número de ciclo del estado (head, dirty): el ya
@@ -142,6 +161,12 @@ func cycleFor(h []Entry, head, dirty string) int {
 // Consolidate agrupa los hallazgos por archivo:línea y los separa en
 // bloqueantes (P0/P1) y notas (P2/P3), ordenados por severidad y ubicación.
 func Consolidate(reports []reviewers.Report) (blocking, notes []Item) {
+	return ConsolidateFor(reports, bfcore.MaturityProd)
+}
+
+// ConsolidateFor agrupa los hallazgos por archivo:línea y los separa en
+// bloqueantes y notas según la madurez ("prod" o "beta").
+func ConsolidateFor(reports []reviewers.Report, maturity string) (blocking, notes []Item) {
 	byKey := map[string]*Item{}
 	var keys []string
 	for _, r := range reports {
@@ -168,26 +193,27 @@ func Consolidate(reports []reviewers.Report) (blocking, notes []Item) {
 	for _, k := range keys {
 		it := *byKey[k]
 		sort.Strings(it.Reviewers)
-		if Blocking(it.Severity) {
+		if BlockingFor(it.Severity, maturity) {
 			blocking = append(blocking, it)
 		} else {
 			notes = append(notes, it)
 		}
 	}
-	less := func(s []Item) func(i, j int) bool {
-		return func(i, j int) bool {
-			if sevRank[s[i].Severity] != sevRank[s[j].Severity] {
-				return sevRank[s[i].Severity] < sevRank[s[j].Severity]
-			}
-			if s[i].File != s[j].File {
-				return s[i].File < s[j].File
-			}
-			return s[i].Line < s[j].Line
-		}
-	}
-	sort.SliceStable(blocking, less(blocking))
-	sort.SliceStable(notes, less(notes))
+	sortItems(blocking)
+	sortItems(notes)
 	return blocking, notes
+}
+
+func sortItems(s []Item) {
+	sort.SliceStable(s, func(i, j int) bool {
+		if sevRank[s[i].Severity] != sevRank[s[j].Severity] {
+			return sevRank[s[i].Severity] < sevRank[s[j].Severity]
+		}
+		if s[i].File != s[j].File {
+			return s[i].File < s[j].File
+		}
+		return s[i].Line < s[j].Line
+	})
 }
 
 func contains(s []string, x string) bool {
@@ -219,7 +245,7 @@ func evaluate(taskDir string, maxCycles int) (Decision, Ledger, error) {
 	if err != nil {
 		return Decision{}, Ledger{}, err
 	}
-	fixed, err := fixedMax(taskDir, h)
+	fixed, fixedMaturity, err := fixedConfig(taskDir, h)
 	if err != nil {
 		return Decision{}, Ledger{}, err
 	}
@@ -234,6 +260,20 @@ func evaluate(taskDir string, maxCycles int) (Decision, Ledger, error) {
 	var p reviewers.PacketInfo
 	if err := readJSON(filepath.Join(taskDir, "review", "packet.json"), &p); err != nil {
 		return Decision{}, Ledger{}, fmt.Errorf("no hay paquete de revisión legible (ejecuta review packet): %w", err)
+	}
+	maturity := strings.TrimSpace(p.Maturity)
+	var man builder.Manifest
+	if err := readJSON(filepath.Join(taskDir, "build.json"), &man); err == nil && strings.TrimSpace(man.Maturity) != "" {
+		maturity = strings.TrimSpace(man.Maturity)
+	}
+	if maturity == "" {
+		maturity = bfcore.MaturityProd
+	}
+	if err := bfcore.ValidateMaturity(maturity); err != nil {
+		return Decision{}, Ledger{}, err
+	}
+	if fixedMaturity != "" && fixedMaturity != maturity {
+		return Decision{}, Ledger{}, fmt.Errorf("la madurez de esta tarea quedó fijada en %q en la primera decisión (actual: %q)", fixedMaturity, maturity)
 	}
 	st, err := reviewers.GetStatus(taskDir)
 	if err != nil {
@@ -257,10 +297,10 @@ func evaluate(taskDir string, maxCycles int) (Decision, Ledger, error) {
 		reports = append(reports, rep)
 	}
 	d := Decision{
-		Cycle: cycleFor(h, p.Head, p.DirtyHash), MaxCycles: maxCycles, Tier: p.Tier,
+		Cycle: cycleFor(h, p.Head, p.DirtyHash), MaxCycles: maxCycles, Maturity: maturity, Tier: p.Tier,
 		Base: p.Base, Head: p.Head, Dirty: p.DirtyHash, Reviewers: st.Submitted,
 	}
-	d.Blocking, d.Notes = Consolidate(reports)
+	d.Blocking, d.Notes = ConsolidateFor(reports, maturity)
 	prevLedger, err := readLedger(taskDir)
 	if err != nil {
 		return Decision{}, Ledger{}, err
@@ -273,6 +313,9 @@ func evaluate(taskDir string, maxCycles int) (Decision, Ledger, error) {
 		ptrs = append(ptrs, &d.Notes[i])
 	}
 	led := assign(prevLedger, d.Cycle, ptrs)
+	if d.Cycle >= 2 {
+		applyDeltaGate(&d, prevLedger, h, p)
+	}
 	for _, it := range d.Blocking {
 		if it.State == StateDisputed {
 			d.Disputed = append(d.Disputed, it.ID)
@@ -347,9 +390,9 @@ func Decide(taskDir string, maxCycles int, now time.Time) (Decision, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return d, err
 	}
-	// La primera decisión, sea cual sea su veredicto, fija el máximo.
+	// La primera decisión, sea cual sea su veredicto, fija el máximo y la madurez.
 	if _, err := os.Stat(filepath.Join(dir, "config.json")); errors.Is(err, os.ErrNotExist) {
-		if err := writeJSON(filepath.Join(dir, "config.json"), config{MaxCycles: d.MaxCycles}); err != nil {
+		if err := writeJSON(filepath.Join(dir, "config.json"), config{MaxCycles: d.MaxCycles, Maturity: d.Maturity}); err != nil {
 			return d, err
 		}
 	}
@@ -438,8 +481,12 @@ func renderItems(b *strings.Builder, items []Item, checkbox bool) {
 func renderReport(taskDir string, d Decision, led Ledger) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Ciclo %d de %d: %s\n\n", d.Cycle, d.MaxCycles, d.Verdict)
-	fmt.Fprintf(&b, "- Tarea: `%s`\n- Nivel de riesgo: %d\n- Commit revisado: `%s` (base `%s`)\n- Revisores: %s\n- Motivo: %s\n\n",
-		filepath.ToSlash(taskDir), d.Tier, d.Head, d.Base, orNone(d.Reviewers), d.Reason)
+	matLine := ""
+	if d.Maturity != "" {
+		matLine = fmt.Sprintf("- Madurez: `%s`\n", d.Maturity)
+	}
+	fmt.Fprintf(&b, "- Tarea: `%s`\n%s- Nivel de riesgo: %d\n- Commit revisado: `%s` (base `%s`)\n- Revisores: %s\n- Motivo: %s\n\n",
+		filepath.ToSlash(taskDir), matLine, d.Tier, d.Head, d.Base, orNone(d.Reviewers), d.Reason)
 	if len(d.Blocking) > 0 {
 		b.WriteString("## Hallazgos bloqueantes (P0/P1)\n\n")
 		renderItems(&b, d.Blocking, d.Verdict == VerdictRework)
@@ -516,6 +563,9 @@ func Verify(taskDir string) (Decision, error) {
 		return d, fmt.Errorf("la decisión registrada (%s) no coincide con la recalculada (%s)", d.Verdict, now.Verdict)
 	}
 	now.DecidedAt = d.DecidedAt
+	if d.Maturity == "" && now.Maturity == bfcore.MaturityProd {
+		now.Maturity = ""
+	}
 	if legacyDecision(d) {
 		// decision.json anterior al registro de hallazgos: sin IDs ni resúmenes.
 		clearIDs(now.Blocking)
@@ -576,4 +626,71 @@ func lockTask(taskDir string) (func(), error) {
 		return nil, ErrBusy
 	}
 	return nil, ErrBusy
+}
+
+const deltaMarginLines = 15
+
+func applyDeltaGate(d *Decision, prevLedger Ledger, h []Entry, p reviewers.PacketInfo) {
+	prevIDs := make(map[string]bool, len(prevLedger.Items))
+	for _, it := range prevLedger.Items {
+		for _, o := range it.Observations {
+			if o.Cycle < d.Cycle {
+				prevIDs[it.ID] = true
+				break
+			}
+		}
+	}
+	reworkRanges := p.ReworkRanges
+	if len(reworkRanges) == 0 {
+		prevHead := strings.TrimSpace(p.PrevCycleHead)
+		if prevHead == "" {
+			prevCycle := 0
+			for _, e := range h {
+				if e.Cycle < d.Cycle && e.Cycle > prevCycle {
+					prevCycle = e.Cycle
+					prevHead = strings.TrimSpace(e.Head)
+				}
+			}
+		}
+		if prevHead != "" && strings.TrimSpace(p.Worktree) != "" {
+			if r, _, err := reviewers.DiffRanges(p.Worktree, prevHead); err == nil {
+				reworkRanges = r
+			}
+		}
+	}
+	tag := fmt.Sprintf("[fuera-de-delta-ciclo-%d]", d.Cycle)
+	var kept []Item
+	degraded := false
+	for _, it := range d.Blocking {
+		if prevIDs[it.ID] || it.Severity == "P0" || inDeltaRanges(reworkRanges, it.File, it.Line, deltaMarginLines) {
+			kept = append(kept, it)
+			continue
+		}
+		if !strings.Contains(it.Summary, tag) {
+			it.Summary += " " + tag
+		}
+		if !contains(it.Details, tag) {
+			it.Details = append(it.Details, tag)
+		}
+		d.Notes = append(d.Notes, it)
+		degraded = true
+	}
+	if degraded {
+		d.Blocking = kept
+		sortItems(d.Notes)
+	}
+}
+
+func inDeltaRanges(ranges map[string][]reviewers.LineRange, file string, line, margin int) bool {
+	for _, r := range ranges[file] {
+		start := r.Start - margin
+		if start < 1 {
+			start = 1
+		}
+		end := r.End + margin
+		if line >= start && line <= end {
+			return true
+		}
+	}
+	return false
 }
