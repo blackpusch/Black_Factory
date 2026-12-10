@@ -18,7 +18,7 @@ Repositorio oficial: `https://github.com/blackpusch/Black_Factory`
 - `Docs`: [./Docs/BLACK_FACTORY_BRAIN.md](./Docs/BLACK_FACTORY_BRAIN.md) — Documentación técnica transversal de arquitectura y protocolos ([`PROYECTO_TUNGSTENO.md`](./Docs/PROYECTO_TUNGSTENO.md)).
 - `GengiSWAP`: [./GengiSWAP/README.md](./GengiSWAP/README.md) — Núcleo de ejecución determinista por chunks (`gengis.exe`), protocolos v2 y plantillas canónicas.
 
-1. [`0_Brain/`](0_Brain/README.md) — Memoria persistente (*The Brain*): estándar OKF/RSC + motor Go `brain` (`brain.exe` en Windows) con índice SQLite FTS5, validación `G4`/enlaces, detección de *drift* Git y futura exposición MCP. Bajo **Opción i**, `0_Brain/vault/` permanece *untracked* en `.gitignore`.
+1. [`0_Brain/`](0_Brain/README.md) — Memoria persistente (*The Brain*): estándar OKF/RSC + motor Go `brain` (`brain.exe` en Windows) con índice SQLite FTS5, validación `G4`/enlaces, detección de *drift* Git y servidor MCP `stdio` (`brain mcp`). Bajo **Opción i**, `0_Brain/vault/` permanece *untracked* en `.gitignore`.
 2. [`1_Intake/`](1_Intake/README.md) — Recepción y normalización de incidencias/peticiones (`WorkItem`) y triaje de carril (`ASDD` / `FTD`).
 3. [`2_Spec_Writer/`](2_Spec_Writer/README.md) — Generación de especificaciones técnicas consultando `0_Brain` antes de construir.
 4. [`3_Builder/`](3_Builder/README.md) — Construcción y remediación bajo TDD en ramas/worktrees aislados, integrando el anillo determinista de **`GengiSWAP/` (`gengis`)**.

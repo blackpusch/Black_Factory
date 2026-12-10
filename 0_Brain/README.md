@@ -24,7 +24,7 @@ Responsable de mantener la memoria persistente, trazable y rápida de **Black Fa
 │   ├── index.go / query.go    (índice atómico SQLite FTS5/BM25 y ContextForFiles por covers_paths)
 │   ├── drift.go / vault.go    (CheckDrift vía git diff, InitVault, ProposeUpdate, ApplyUpdate, SignProposal, diario .brain-journal.json)
 │   ├── lock_*.go / reparse_*.go (cerrojo de SO .brain.lock y protección contra enlaces/reparse points)
-│   └── cmd/brain/main.go      (CLI brain con subcomando sign y BrainService preparado para MCP)
+│   └── cmd/brain/main.go      (CLI brain con subcomandos sign y mcp JSON-RPC 2.0 stdio sobre BrainService)
 ├── brain                      (compilado localmente; brain.exe en Windows; ignorado por .gitignore)
 └── vault/                     (bóveda privada local e índice .index/brain.db; ignorada por .gitignore)
 ```
@@ -49,7 +49,7 @@ Responsable de mantener la memoria persistente, trazable y rápida de **Black Fa
   - Índice local **SQLite FTS5** (BM25, `modernc.org/sqlite` *pure-Go* sin CGO) + cruce por `covers_paths` e inclusión de transversales ([`index.go`](engine/index.go), [`query.go`](engine/query.go)).
   - Detección de *drift* comparando `verified_head..HEAD` vía `git diff --name-only` ([`drift.go`](engine/drift.go)).
   - Flujo gobernado de propuestas (`propose` / `sign` / `apply`, exigiendo firma Ed25519 `--autor-sig` / `--approve-autor` contra `.autor/autor.pub` para `constitution.md` y `wiki/risk_zones.md`, cerrojo `.brain.lock`, diario *fail-closed* `.brain-journal.json`, registro *append-only* en `log.md` y reindexación) ([`vault.go`](engine/vault.go)).
-  - Interfaz [`BrainService`](engine/cmd/brain/main.go#L18-L28) preparada para acoplar un servidor **MCP** local (`brain mcp`) en Fase 2.
+  - Servidor **MCP** local (`brain mcp` sobre `stdio` JSON-RPC 2.0) exponiendo `brain_query`, `brain_context`, `brain_verify`, `brain_propose` y `brain_apply` (exigiendo firma Ed25519 `autor_sig` en documentos gobernados) sobre [`BrainService`](engine/cmd/brain/main.go#L18-L28) ([`mcp.go`](engine/cmd/brain/mcp.go)).
 - **Privacidad (`Opción i`):**
   - **Versionado en Git:** `README.md`, [`schemas/`](schemas/AGENTS.template.md), [`skills/`](skills/README.md) y [`engine/`](engine/README.md).
   - **Untracked ([`.gitignore`](../.gitignore)):** `vault/` (bóveda local, `_proposals/`, `log.md` e índice `.index/brain.db`) y `brain` (`brain.exe` en Windows) (confirmado con `!!` en `git status --ignored -s`).
