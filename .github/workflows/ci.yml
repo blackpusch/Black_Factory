@@ -65,3 +65,60 @@ jobs:
           for m in pkg/bfcore GengiSWAP/engine 0_Brain/engine 1_Intake/engine 2_Spec_Writer/engine 3_Builder/engine 4_Revisores/engine 5_Cycle_Approver/engine 6_Filtro_de_Riesgo/engine Orchestrator/engine; do
             (cd "$m" && "$(go env GOPATH)/bin/govulncheck" ./...)
           done
+
+  race:
+    # El detector de carreras necesita cgo; solo Ubuntu (gcc ya instalado).
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 0_Brain/engine/go.mod
+      - name: git identity (tests que crean repos)
+        run: |
+          git config --global user.email ci@example.invalid
+          git config --global user.name ci
+          git config --global init.defaultBranch main
+      - name: go test -race de los diez módulos
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=()
+          for m in pkg/bfcore GengiSWAP/engine 0_Brain/engine 1_Intake/engine 2_Spec_Writer/engine 3_Builder/engine 4_Revisores/engine 5_Cycle_Approver/engine 6_Filtro_de_Riesgo/engine Orchestrator/engine; do
+            echo "::group::$m"
+            (cd "$m" && go test -race -count=1 ./...) || { failed+=("$m"); echo "::error::$m: carrera o test falla"; }
+            echo "::endgroup::"
+          done
+          [ ${#failed[@]} -eq 0 ] || { echo "Módulos con fallos: ${failed[*]}"; exit 1; }
+
+  fuzz:
+    # Fuzzing corto de los parsers y guardas (G4, FTD, gate). Un fallo deja la
+    # entrada en testdata/fuzz/: súbela al repo como test de regresión.
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 0_Brain/engine/go.mod
+      - name: go test -fuzz (20 s por objetivo)
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=()
+          for m in pkg/bfcore 2_Spec_Writer/engine; do
+            for t in $(cd "$m" && go test -list '^Fuzz' . | grep '^Fuzz'); do
+              echo "::group::$m $t"
+              (cd "$m" && go test -run '^$' -fuzz "^${t}\$" -fuzztime 20s .) || { failed+=("$m:$t"); echo "::error::$m $t falla"; }
+              echo "::endgroup::"
+            done
+          done
+          [ ${#failed[@]} -eq 0 ] || { echo "Fuzzers con fallos: ${failed[*]}"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashers
+          path: "**/testdata/fuzz/**"
