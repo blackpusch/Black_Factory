@@ -408,9 +408,11 @@ func TestApplyRecordDefaultsRespectsExplicitFlags(t *testing.T) {
 	t.Parallel()
 	rec := Record{Repo: "/r", Vault: "/v", Config: "/c/models.json", Target: "main", Tests: []string{"make test"}, AutoDecide: true, MaxCycles: 4}
 	path := filepath.Join("/w", "runs", "WI-1.json")
+	// WorkDirFromRecord hace la ruta absoluta: en Windows "/w" es "D:\w".
+	wantWork, _ := filepath.Abs("/w")
 	var o Options
 	ApplyRecordDefaults(&o, rec, path, map[string]bool{})
-	if o.Repo != "/r" || o.Vault != "/v" || o.ConfigPath != "/c/models.json" || o.Target != "main" || len(o.Tests) != 1 || !o.AutoDecide || o.MaxCycles != 4 || o.WorkDir != filepath.Clean("/w") {
+	if o.Repo != "/r" || o.Vault != "/v" || o.ConfigPath != "/c/models.json" || o.Target != "main" || len(o.Tests) != 1 || !o.AutoDecide || o.MaxCycles != 4 || o.WorkDir != wantWork {
 		t.Fatalf("sin banderas debe heredar todo: %+v", o)
 	}
 	// Banderas explícitas (incluso vacías o false) ganan al record.
