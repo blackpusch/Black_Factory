@@ -146,6 +146,15 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   ciclo), `total_tokens` (`input` incluye la caché), `cost_usd` y `cost_source`
   (`reported`, o `partial` con `unpriced_calls` llamadas sin coste informado).
   Una tarea reabierta con `resume` puede cerrarse otra vez: vale el último.
+- **Defectos post-integración (`bf stats --post-integrate [--window-days 14]
+  [--target-repo <repo>]... [--json]`).** Sin LLM, sobre `git log --all` de los
+  repositorios destino (los de las corridas registradas, más `--target-repo`):
+  por cada commit de tarea (trailer `Work-Item`, o los anteriores al trailer con
+  «Integrado por Black Factory … Tarea: <slug>», marcados *legado*) cuenta los
+  commits `fix:`/`hotfix:`/`revert:` (también con alcance o `Revert "…"`)
+  posteriores que tocan alguno de sus archivos dentro de la ventana. La tasa se
+  calcula solo sobre tareas con la ventana cerrada. Es una estimación por
+  archivo: en archivos muy tocados puede contar fixes de otra cosa.
 - **Corridas abandonadas.** `bf check` y `bf stats` barren primero los workdirs
   del registro `telemetria/workdirs.txt` (lo actualizan `bf run`/`resume`; con
   `--workdir` se añade otro): una corrida en `intake`, `doc-draft`,

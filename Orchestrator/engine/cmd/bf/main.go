@@ -122,6 +122,11 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	activate := fs.String("activate", "", "retro: reactiva una lección")
 	strict := fs.Bool("strict", false, "check: falla si la configuración de usuario tiene avisos o riesgos")
 	allowUserConfig := fs.Bool("allow-user-config", false, "run/resume: continúa aunque la configuración de usuario tenga riesgos")
+	postIntegrate := fs.Bool("post-integrate", false, "stats: defectos post-integración (fix:/hotfix:/revert: sobre archivos de tareas integradas)")
+	windowDays := fs.Int("window-days", orchestrator.DefaultDefectWindowDays, "stats --post-integrate: ventana en días tras integrar")
+	jsonOut := fs.Bool("json", false, "stats --post-integrate: salida JSON")
+	var extraRepos multi
+	fs.Var(&extraRepos, "target-repo", "stats --post-integrate: repositorio destino adicional (repetible)")
 	noRetro := fs.Bool("no-retro", false, "run/resume: no destila lecciones al terminar la tarea")
 	maturity := fs.String("maturity", "", "run: perfil de madurez (beta | prod; por defecto .blackfactory.json o prod)")
 	var tests, formats, sidecars, ignoreGen multi
@@ -180,6 +185,24 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	}
 	if sub == "stats" || sub == "check" {
 		sweepAbandoned(cfg, *telemetry, *workdir, errOut)
+	}
+	if sub == "stats" && *postIntegrate {
+		dirs := orchestrator.RegisteredWorkdirs(*telemetry)
+		if *workdir != "" {
+			dirs = append(dirs, *workdir)
+		}
+		repos := append(orchestrator.ReposFromWorkdirs(dirs), extraRepos...)
+		if *repo != "" {
+			repos = append(repos, *repo)
+		}
+		rep := orchestrator.PostIntegrationDefects(repos, *windowDays, time.Now())
+		if *jsonOut {
+			js, _ := json.MarshalIndent(rep, "", "  ")
+			fmt.Fprintln(out, string(js))
+		} else {
+			orchestrator.PrintDefectReport(out, rep)
+		}
+		return exitOK
 	}
 	if sub == "stats" {
 		// Por defecto, la telemetría de la factoría; un workdir antiguo con su
