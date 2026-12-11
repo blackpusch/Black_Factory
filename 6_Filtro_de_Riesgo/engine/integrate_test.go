@@ -308,6 +308,10 @@ func TestIntegrateAddsWorkItemTrailer(t *testing.T) {
 		if err != nil || !in.Applied || in.WorkItem != wi {
 			t.Fatalf("keep=%v: %+v %v", keep, in, err)
 		}
+		// git log --grep lo encuentra y el mensaje termina en el trailer.
+		if out, _ := exec.Command("git", "-C", repo, "log", "-1", "--grep=^Work-Item: "+wi+"$", "--format=%H").Output(); strings.TrimSpace(string(out)) == "" {
+			t.Fatalf("keep=%v: git log --grep no encuentra el trailer", keep)
+		}
 		if got := trailer(repo); got != wi {
 			t.Fatalf("keep=%v: trailer Work-Item = %q, quiero %q\n%s", keep, got, wi, exec.Command("git", "-C", repo, "log", "-1", "--format=%B").String())
 		}

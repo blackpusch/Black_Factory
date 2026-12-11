@@ -166,10 +166,12 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 		case <-done:
 		}
 	}()
-	msg := integrationMessage(man, filepath.Base(filepath.Clean(taskDir)), in.ReviewedHead, o.Target, wi)
+	msg := integrationMessage(man, filepath.Base(filepath.Clean(taskDir)), in.ReviewedHead, o.Target)
+	// La fusión no crea el commit: lo crea siempre git commit --trailer, para
+	// que el trailer Work-Item lo escriba git de forma nativa.
 	mergeArgs := []string{"merge", "--squash", in.ReviewedHead}
 	if o.KeepHistory {
-		mergeArgs = []string{"merge", "--no-ff", "--no-edit", "-m", msg, in.ReviewedHead}
+		mergeArgs = []string{"merge", "--no-ff", "--no-commit", in.ReviewedHead}
 	}
 	if out, err := gitC(tmp, mergeArgs...); err != nil {
 		gitC(tmp, "merge", "--abort")
@@ -178,10 +180,12 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 		in.Actions = append(in.Actions, fmt.Sprintf("conflicto al fusionar con %s: una persona debe resolverlo en la rama de la tarea (merge de %s en el worktree), y repetir build reverify, review packet, el panel, cycle decide y gate check", o.Target, o.Target))
 		return in, save(taskDir, in)
 	}
-	if !o.KeepHistory {
-		// --allow-empty: si el destino ya tiene el mismo contenido, el flujo sigue
-		// igual que con --no-ff (comprobaciones y re-revisión por solapamiento).
-		if out, err := gitC(tmp, "commit", "-q", "--allow-empty", "-m", msg); err != nil {
+	// --allow-empty (squash): si el destino ya tiene el mismo contenido, el flujo
+	// sigue igual que con --no-ff (comprobaciones y re-revisión por solapamiento).
+	// Con --keep-history y el revisado ya contenido no hay MERGE_HEAD ni commit.
+	commitArgs := []string{"commit", "-q", "--allow-empty", "-m", msg, "--trailer", WorkItemTrailer + ": " + wi}
+	if _, mergeErr := gitC(tmp, "rev-parse", "-q", "--verify", "MERGE_HEAD"); !o.KeepHistory || mergeErr == nil {
+		if out, err := gitC(tmp, commitArgs...); err != nil {
 			return fail(fmt.Errorf("no se pudo crear el commit de integración: %s", out))
 		}
 	}
@@ -278,7 +282,7 @@ func squashedBefore(taskDir, repo string, in Integration) bool {
 
 // integrationMessage es el mensaje del commit de integración: el título del
 // documento (FTD o spec) y de dónde sale, para que el historial se lea solo.
-func integrationMessage(man builder.Manifest, task, reviewed, target, workItem string) string {
+func integrationMessage(man builder.Manifest, task, reviewed, target string) string {
 	title := ""
 	if raw, err := os.ReadFile(man.Doc); err == nil {
 		for _, l := range strings.Split(string(raw), "\n") {
@@ -295,9 +299,8 @@ func integrationMessage(man builder.Manifest, task, reviewed, target, workItem s
 	if len(short) > 12 {
 		short = short[:12]
 	}
-	// El trailer va solo en el último párrafo para que git lo reconozca
-	// (git interpret-trailers, %(trailers:key=Work-Item)).
-	return fmt.Sprintf("%s\n\nIntegrado por Black Factory desde %s (commit revisado %s).\nTarea: %s\n\n%s: %s\n", title, man.Branch, short, task, WorkItemTrailer, workItem)
+	// El trailer Work-Item no va aquí: lo añade git commit --trailer.
+	return fmt.Sprintf("%s\n\nIntegrado por Black Factory desde %s (commit revisado %s).\nTarea: %s\n", title, man.Branch, short, task)
 }
 
 // WorkItemTrailer es la clave del trailer git que liga un commit integrado con
