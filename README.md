@@ -106,3 +106,19 @@ go build -o ../brain ./cmd/brain
 ## Orquestador
 
 [`Orchestrator/`](Orchestrator/README.md) — `bf`: ejecuta la tubería completa con un agente por rol (Claude, ChatGPT/Codex, Antigravity/Gemini), con revisores de otra familia de modelos que el constructor.
+
+## Medición de la factoría
+
+`bf` deja telemetría en `Orchestrator/telemetria/events.jsonl` (ignorada por git) y, con ella, una línea base de la propia factoría:
+
+- **`task_closed`**: un evento por tarea cerrada (integrada, abortada, escalada o abandonada) con horas, intentos de QA, ciclos de revisión, ruta del gate y coste. Se consulta con `bf stats --tasks`.
+- **Trailer `Work-Item`**: cada commit integrado lleva `Work-Item: WI-…` y enlaza el código con su tarea.
+- **Corridas abandonadas**: `bf check` y `bf stats` marcan como `abandoned` las corridas sin actividad durante `stale_after_days` (3 por defecto). `bf resume` las recupera.
+- **Defectos post-integración**: `bf stats --post-integrate [--by-file]` cuenta los `fix:`/`hotfix:`/`revert:` que tocan las líneas de una tarea (±3) en los 14 días siguientes.
+- **Retro automática**: tras integrar, `bf` extrae lecciones a `0_Brain/vault/wiki/bf-lecciones.md` (`--no-retro` la omite).
+
+Detalle en [`Orchestrator/README.md`](Orchestrator/README.md).
+
+## Calidad del propio Black Factory
+
+El CI corre en cada push y además una vez al día: tests en Linux y Windows, `-race`, `staticcheck`, `govulncheck` y fuzzing con corpus persistente. Si la corrida diaria falla, abre un issue `mantenimiento`. Detalle en [`Docs/CI.md`](Docs/CI.md).
