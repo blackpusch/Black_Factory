@@ -171,6 +171,19 @@ func TestRunEndToEndWithRework(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(work, "runs", filepath.Base(strings.TrimSuffix(res.WorkItem, ".md"))+".json")); err != nil {
 		t.Fatal("debe quedar el registro de la ejecución")
 	}
+	// Una sola línea task_closed, la última, con el resumen de toda la tarea.
+	lines := strings.Split(strings.TrimSpace(string(ev)), "\n")
+	if n := strings.Count(string(ev), `"event":"task_closed"`); n != 1 || !strings.Contains(lines[len(lines)-1], `"event":"task_closed"`) {
+		t.Fatalf("esperaba un único task_closed al final (hay %d):\n%s", n, ev)
+	}
+	var tc TaskClosed
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &tc); err != nil {
+		t.Fatal(err)
+	}
+	if tc.FinalStage != StageIntegrated || tc.WorkItemID != strings.TrimSuffix(filepath.Base(res.WorkItem), ".md") || tc.TargetRepo != "demo" ||
+		tc.GateRoute != GateRouteFast || tc.ReviewCycles != 2 || !tc.HadRework || tc.QAAttempts < 1 {
+		t.Fatalf("task_closed incoherente: %+v", tc)
+	}
 }
 
 func TestRunStopsOnConsulta(t *testing.T) {
@@ -181,6 +194,10 @@ func TestRunStopsOnConsulta(t *testing.T) {
 	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
 	if err != nil || res.Stage != StageConsulta {
 		t.Fatalf("%+v %v", res, err)
+	}
+	// Una consulta no es una tarea cerrada: no emite task_closed.
+	if ev, _ := os.ReadFile(filepath.Join(work, "events.jsonl")); strings.Contains(string(ev), `"task_closed"`) {
+		t.Fatalf("consulta no debe emitir task_closed:\n%s", ev)
 	}
 }
 

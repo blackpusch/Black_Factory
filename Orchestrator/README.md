@@ -136,6 +136,16 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   es conocimiento, así que tampoco va a la bóveda.
 - El `events.jsonl` de un workdir de versiones anteriores se migra solo en la
   siguiente `bf run`, `resume` o `retro` (queda como `events.jsonl.migrado`).
+- **Cierre por tarea (`task_closed`).** Al terminar una tarea en `integrated`,
+  `aborted` o `escalated`, `bf run`/`resume` añade un resumen calculado sin LLM
+  releyendo la telemetría de ese WorkItem (incluidas corridas anteriores de
+  `resume`): `work_item_id`, `target_repo`, `final_stage`, `gate_route`
+  (`fast_track` | `human_review` | `none` si no llegó al filtro),
+  `duration_sec` (reloj de pared desde el primer evento, incluye esperas),
+  `qa_attempts`, `review_cycles`, `had_rework` (algún QA falló o hubo más de un
+  ciclo), `total_tokens` (`input` incluye la caché), `cost_usd` y `cost_source`
+  (`reported`, o `partial` con `unpriced_calls` llamadas sin coste informado).
+  Una tarea reabierta con `resume` puede cerrarse otra vez: vale el último.
 
 ## Integración
 

@@ -406,7 +406,9 @@ func (r *run) skill(rel string) string {
 }
 
 // Run ejecuta la tubería completa para una petición nueva.
-func Run(ctx context.Context, o Options) (Result, error) {
+func Run(ctx context.Context, o Options) (_ Result, err error) {
+	var r *run
+	defer func() { r.closeTask() }()
 	if err := o.defaults(); err != nil {
 		return Result{}, err
 	}
@@ -421,7 +423,7 @@ func Run(ctx context.Context, o Options) (Result, error) {
 			return Result{}, err
 		}
 	}
-	r := &run{o: o}
+	r = &run{o: o}
 	title := o.Title
 	if title == "" {
 		title = firstWords(o.Request, 8)
@@ -991,6 +993,7 @@ func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
 		return Result{}, err
 	}
 	r := &run{o: o, res: rec.Result}
+	defer r.closeTask()
 	for _, f := range rec.ChefFamilies {
 		r.recordChefFamily(f)
 	}
