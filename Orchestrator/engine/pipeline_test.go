@@ -669,8 +669,12 @@ func TestGrandchildHangTimeoutAndFallback(t *testing.T) {
 	}
 
 	hangAgent := CLIAgent{Provider: "claude", Binary: script, Timeout: 200 * time.Millisecond}
-	start := time.Now()
-	_, err := hangAgent.Run(context.Background(), AgentRequest{Role: "reviewer:quality", WorkDir: dir, Prompt: "revisa"})
+	var start time.Time
+	err := retryTextBusy(func() error {
+		start = time.Now()
+		_, err := hangAgent.Run(context.Background(), AgentRequest{Role: "reviewer:quality", WorkDir: dir, Prompt: "revisa"})
+		return err
+	})
 	elapsed := time.Since(start)
 	if !errors.Is(err, ErrTimeout) {
 		t.Fatalf("esperaba ErrTimeout, obtuvo: %v", err)
@@ -1216,7 +1220,11 @@ printf '{"status":"OK","response":"leidos:%s","model":"gemini-3.8-flash-high","u
 	bigLen := agyMaxPrompt(runtime.GOOS) + 5000
 	big := strings.Repeat("x", bigLen)
 	agent := CLIAgent{Provider: "agy", Binary: script, Model: "gemini-3.8-flash-high"}
-	res, err := agent.Run(context.Background(), AgentRequest{Role: "chef", WorkDir: work, Prompt: big, Edit: true})
+	var res AgentResult
+	err := retryTextBusy(func() (err error) {
+		res, err = agent.Run(context.Background(), AgentRequest{Role: "chef", WorkDir: work, Prompt: big, Edit: true})
+		return err
+	})
 	if err != nil {
 		t.Fatalf("CLIAgent.Run con prompt grande en agy: %v", err)
 	}
@@ -1250,4 +1258,19 @@ func TestParseOutputHardeningObjectErrorsAndNoise(t *testing.T) {
 	if u.Model != "gpt-6.2-astra" || !errors.Is(quotaErr("codex", "chef", perr), ErrQuota) {
 		t.Fatalf("codex error objeto: model=%q perr=%q", u.Model, perr)
 	}
+}
+
+// retryTextBusy reintenta f mientras falle con ETXTBSY («text file busy»): en
+// Linux, un test paralelo que hace fork justo cuando otro acaba de escribir su
+// script ejecutable retiene el descriptor de escritura hasta su exec, y el exec
+// del script falla. Es una carrera del entorno de pruebas, no del código.
+func retryTextBusy(f func() error) error {
+	var err error
+	for i := 0; i < 20; i++ {
+		if err = f(); err == nil || !strings.Contains(err.Error(), "text file busy") {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return err
 }
