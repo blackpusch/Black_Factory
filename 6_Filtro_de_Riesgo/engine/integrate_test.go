@@ -283,3 +283,72 @@ func TestIntegrateRechecksGateBeforeAdvancing(t *testing.T) {
 		t.Fatalf("un cambio durante las pruebas debe impedir el avance: %+v %v", in, err)
 	}
 }
+
+// Todo commit integrado (squash por defecto o merge con KeepHistory) lleva el
+// trailer Work-Item del documento, y git lo reconoce como trailer.
+func TestIntegrateAddsWorkItemTrailer(t *testing.T) {
+	t.Parallel()
+	trailer := func(repo string) string {
+		out, err := exec.Command("git", "-C", repo, "log", "-1", "--format=%(trailers:key=Work-Item,valueonly)").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	for _, keep := range []bool{false, true} {
+		task, repo, target := cleared(t)
+		var man builder.Manifest
+		raw, _ := os.ReadFile(filepath.Join(task, "build.json"))
+		json.Unmarshal(raw, &man)
+		wi, err := WorkItemOf(man.Doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{"true"}, Apply: true, KeepHistory: keep, Now: now})
+		if err != nil || !in.Applied || in.WorkItem != wi {
+			t.Fatalf("keep=%v: %+v %v", keep, in, err)
+		}
+		if got := trailer(repo); got != wi {
+			t.Fatalf("keep=%v: trailer Work-Item = %q, quiero %q\n%s", keep, got, wi, exec.Command("git", "-C", repo, "log", "-1", "--format=%B").String())
+		}
+	}
+}
+
+func TestWorkItemOf(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		os.WriteFile(p, []byte(content), 0o644)
+		return p
+	}
+	ok := map[string]string{
+		"---\nid: x\nwork_item: WI-20261211-001\n---\n# T\n":     "WI-20261211-001",
+		"---\r\nwork_item: \"WI-20261211-002\"\r\n---\r\n":       "WI-20261211-002",
+		"---\ntype: plan\nwork_item: 'WI-abc_1'\nspec: s\n---\n": "WI-abc_1",
+		"---\nwork_item: WI-1\nInyectado: x\n---\n":              "WI-1",
+	}
+	i := 0
+	for content, want := range ok {
+		i++
+		if got, err := WorkItemOf(write("ok"+string(rune('a'+i))+".md", content)); err != nil || got != want {
+			t.Fatalf("%q → %q %v, quiero %q", content, got, err, want)
+		}
+	}
+	bad := []string{
+		"# sin frontmatter\nwork_item: WI-1\n",
+		"---\nid: x\n---\nwork_item: WI-1\n", // fuera del frontmatter
+		"---\nwork_item:\n---\n",
+		"---\nwork_item: WI-1 extra\n---\n",
+		"---\nwork_item: WI-1\\nOtro-Trailer: x\n---\n",
+		"---\nwork_item: ../../etc\n---\n",
+	}
+	for j, content := range bad {
+		if _, err := WorkItemOf(write("bad"+string(rune('a'+j))+".md", content)); err == nil {
+			t.Fatalf("debía rechazar %q", content)
+		}
+	}
+	if _, err := WorkItemOf(filepath.Join(dir, "no-existe.md")); err == nil {
+		t.Fatal("documento inexistente debía fallar")
+	}
+}

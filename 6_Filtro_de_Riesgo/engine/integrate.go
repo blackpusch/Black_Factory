@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -23,6 +24,7 @@ type Integration struct {
 	ReviewedHead   string                `json:"reviewed_head"`
 	MergeBase      string                `json:"merge_base"`
 	MergeCommit    string                `json:"merge_commit,omitempty"`
+	WorkItem       string                `json:"work_item,omitempty"` // valor del trailer Work-Item del commit integrado
 	AlreadyMerged  bool                  `json:"already_merged"`
 	TargetAdvanced bool                  `json:"target_advanced"` // la rama destino avanzó desde que partió la rama
 	TargetFiles    []string              `json:"target_files,omitempty"`
@@ -92,7 +94,12 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 	if s, err := gitC(man.Worktree, "status", "--porcelain"); err != nil || s != "" {
 		return Integration{}, errors.New("el worktree de la tarea tiene cambios sin commitear: lo revisado debe estar commiteado para integrarse")
 	}
-	in := Integration{Target: o.Target, ReviewedHead: st.Result.Head, At: o.Now.Format(time.RFC3339)}
+	// Todo commit integrado lleva el trailer Work-Item: sin él no se integra.
+	wi, err := WorkItemOf(man.Doc)
+	if err != nil {
+		return Integration{}, err
+	}
+	in := Integration{Target: o.Target, ReviewedHead: st.Result.Head, WorkItem: wi, At: o.Now.Format(time.RFC3339)}
 	// Todo error a partir de aquí deja un informe que lo dice (nunca uno anterior).
 	fail := func(err error) (Integration, error) {
 		in.Ready = false
@@ -159,7 +166,7 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 		case <-done:
 		}
 	}()
-	msg := integrationMessage(man, filepath.Base(filepath.Clean(taskDir)), in.ReviewedHead, o.Target)
+	msg := integrationMessage(man, filepath.Base(filepath.Clean(taskDir)), in.ReviewedHead, o.Target, wi)
 	mergeArgs := []string{"merge", "--squash", in.ReviewedHead}
 	if o.KeepHistory {
 		mergeArgs = []string{"merge", "--no-ff", "--no-edit", "-m", msg, in.ReviewedHead}
@@ -271,7 +278,7 @@ func squashedBefore(taskDir, repo string, in Integration) bool {
 
 // integrationMessage es el mensaje del commit de integración: el título del
 // documento (FTD o spec) y de dónde sale, para que el historial se lea solo.
-func integrationMessage(man builder.Manifest, task, reviewed, target string) string {
+func integrationMessage(man builder.Manifest, task, reviewed, target, workItem string) string {
 	title := ""
 	if raw, err := os.ReadFile(man.Doc); err == nil {
 		for _, l := range strings.Split(string(raw), "\n") {
@@ -288,7 +295,42 @@ func integrationMessage(man builder.Manifest, task, reviewed, target string) str
 	if len(short) > 12 {
 		short = short[:12]
 	}
-	return fmt.Sprintf("%s\n\nIntegrado por Black Factory desde %s (commit revisado %s).\nTarea: %s\n", title, man.Branch, short, task)
+	// El trailer va solo en el último párrafo para que git lo reconozca
+	// (git interpret-trailers, %(trailers:key=Work-Item)).
+	return fmt.Sprintf("%s\n\nIntegrado por Black Factory desde %s (commit revisado %s).\nTarea: %s\n\n%s: %s\n", title, man.Branch, short, task, WorkItemTrailer, workItem)
+}
+
+// WorkItemTrailer es la clave del trailer git que liga un commit integrado con
+// su WorkItem: git log --format='%(trailers:key=Work-Item,valueonly)'.
+const WorkItemTrailer = "Work-Item"
+
+var reWorkItemID = regexp.MustCompile(`^WI-[0-9A-Za-z][0-9A-Za-z_-]*$`)
+
+// WorkItemOf lee el campo work_item del frontmatter del documento de la tarea
+// (FTD, spec o plan: los tres lo escriben al crearse) y exige un id WI-… válido.
+func WorkItemOf(doc string) (string, error) {
+	raw, err := os.ReadFile(doc)
+	if err != nil {
+		return "", fmt.Errorf("no se pudo leer el documento de la tarea para el trailer %s: %w", WorkItemTrailer, err)
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+		return "", fmt.Errorf("%s: sin frontmatter; no se puede poner el trailer %s", doc, WorkItemTrailer)
+	}
+	for _, l := range lines[1:] {
+		t := strings.TrimSpace(l)
+		if t == "---" || t == "..." {
+			break
+		}
+		if v, ok := strings.CutPrefix(t, "work_item:"); ok {
+			v = strings.Trim(strings.TrimSpace(v), `"'`)
+			if !reWorkItemID.MatchString(v) {
+				return "", fmt.Errorf("%s: work_item %q no es un id WI-… válido para el trailer %s", doc, v, WorkItemTrailer)
+			}
+			return v, nil
+		}
+	}
+	return "", fmt.Errorf("%s: el frontmatter no declara work_item; todo commit integrado debe llevar el trailer %s", doc, WorkItemTrailer)
 }
 
 // advance mueve la rama destino de old a next solo si sigue en old. Si la
