@@ -122,6 +122,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	activate := fs.String("activate", "", "retro: reactiva una lección")
 	strict := fs.Bool("strict", false, "check: falla si la configuración de usuario tiene avisos o riesgos")
 	allowUserConfig := fs.Bool("allow-user-config", false, "run/resume: continúa aunque la configuración de usuario tenga riesgos")
+	noRetro := fs.Bool("no-retro", false, "run/resume: no destila lecciones al terminar la tarea")
 	maturity := fs.String("maturity", "", "run: perfil de madurez (beta | prod; por defecto .blackfactory.json o prod)")
 	var tests, formats, sidecars, ignoreGen multi
 	fs.Var(&tests, "test", "prueba del proyecto para gate integrate (repetible)")
@@ -323,6 +324,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		fmt.Fprintln(errOut, "pausa:", res.Message)
 		return exitHuman
 	case orchestrator.StageIntegrated, orchestrator.StageReady:
+		if !*noRetro {
+			autoRetro(ctx, cfg, opts.Vault, opts.Telemetry, opts.WorkDir, *allowUserConfig, errOut)
+		}
 		return exitOK
 	case orchestrator.StageConsulta:
 		return exitConsulta
@@ -378,6 +382,31 @@ func retro(ctx context.Context, cfg orchestrator.Config, vault, telemetry, dir s
 	}
 	fmt.Fprintln(errOut, "lecciones:", filepath.Join(vault, filepath.FromSlash(orchestrator.LessonsDocPath)))
 	return exitOK
+}
+
+// autoRetro cierra el ciclo de retroalimentación al terminar una tarea: destila
+// en lecciones las observaciones nuevas del workdir (sin observaciones nuevas no
+// llama a ningún agente). Es best-effort: un fallo se avisa por errOut y no
+// cambia el resultado de la corrida; la salida JSON de stdout no se toca.
+func autoRetro(ctx context.Context, cfg orchestrator.Config, vault, telemetry, workdir string, allowUserConfig bool, errOut io.Writer) {
+	warn := func(err error) { fmt.Fprintln(errOut, "aviso: retro automática omitida:", err) }
+	agent, err := orchestrator.BuildRoleAgent(cfg, "retro", "intake")
+	if err != nil {
+		warn(err)
+		return
+	}
+	for _, f := range orchestrator.AuditUserConfig("", orchestrator.Providers(map[string]orchestrator.Agent{"retro": agent})) {
+		if f.Level == orchestrator.AuditRisk && !allowUserConfig {
+			warn(fmt.Errorf("la configuración del agente de retro tiene riesgos (revísala con bf check)"))
+			return
+		}
+	}
+	res, err := orchestrator.Retro(ctx, orchestrator.RetroOptions{Vault: vault, Telemetry: telemetry, WorkDir: workdir, Agent: agent, Log: errOut})
+	if err != nil {
+		warn(err)
+		return
+	}
+	fmt.Fprintf(errOut, "retro: %d observación(es) nueva(s), %d lección(es), %d inyectable(s)\n", res.NewObservations, res.Total, res.Injectable)
 }
 
 // auditGate muestra los avisos y riesgos de la configuración heredada por los

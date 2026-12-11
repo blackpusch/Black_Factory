@@ -197,3 +197,35 @@ func TestCLIRequestFileAndResumeFromRecord(t *testing.T) {
 		t.Fatalf("resume con --config explícito: code=%d err=%q", code, errOut.String())
 	}
 }
+
+func TestAutoRetroIsBestEffort(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg, err := orchestrator.LoadConfig(writeStubModelsConfig(t, dir, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault := filepath.Join(dir, "vault")
+	work := filepath.Join(dir, "work")
+	_ = os.MkdirAll(vault, 0o755)
+	_ = os.MkdirAll(work, 0o755)
+
+	// Sin tareas terminadas no hay observaciones: no se llama al agente ni se crea el documento.
+	var errOut bytes.Buffer
+	autoRetro(context.Background(), cfg, vault, filepath.Join(dir, "events.jsonl"), work, true, &errOut)
+	if !strings.Contains(errOut.String(), "retro: 0 observación(es) nueva(s)") {
+		t.Fatalf("retro automática sin observaciones: %q", errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(vault, filepath.FromSlash(orchestrator.LessonsDocPath))); !os.IsNotExist(err) {
+		t.Fatalf("no debía crear el documento de lecciones: %v", err)
+	}
+
+	// Sin proveedor para retro ni intake: aviso, sin pánico ni error.
+	delete(cfg.Roles, "intake")
+	delete(cfg.Roles, "retro")
+	errOut.Reset()
+	autoRetro(context.Background(), cfg, vault, filepath.Join(dir, "events.jsonl"), work, true, &errOut)
+	if !strings.Contains(errOut.String(), "aviso: retro automática omitida") {
+		t.Fatalf("esperaba aviso de retro omitida: %q", errOut.String())
+	}
+}

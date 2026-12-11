@@ -162,6 +162,10 @@ Orchestrator/bf retro [--vault 0_Brain/vault] <workdir>          # destila las t
 Orchestrator/bf retro [--vault 0_Brain/vault] --pin L-003        # o --discard / --activate
 ```
 
+- **Automática:** `bf run` y `bf resume` ejecutan la retro al terminar una
+  tarea lista o integrada (`--no-retro` la desactiva). Sin observaciones nuevas
+  no llama a ningún agente; si falla, solo avisa por stderr y no cambia el
+  código de salida ni el JSON de stdout.
 - `bf retro` recoge observaciones deterministas de las tareas terminadas del
   workdir (QA que falló, con la prueba que falló; entregas fuera de alcance;
   hallazgos corregidos o descartados; y lo que una persona corrigió de lo
