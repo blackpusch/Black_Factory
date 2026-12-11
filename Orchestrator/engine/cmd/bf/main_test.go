@@ -73,7 +73,7 @@ func TestCLICheckAndFallbackViability(t *testing.T) {
 	goodCfg := writeStubModelsConfig(t, dir, false)
 
 	var out, errOut bytes.Buffer
-	code := run(context.Background(), []string{"check", "--config", goodCfg}, strings.NewReader(""), &out, &errOut)
+	code := run(context.Background(), []string{"check", "--config", goodCfg, "--telemetry", filepath.Join(t.TempDir(), "events.jsonl")}, strings.NewReader(""), &out, &errOut)
 	if code != exitOK {
 		t.Fatalf("bf check válido falló (%d): %s", code, errOut.String())
 	}
@@ -85,7 +85,7 @@ func TestCLICheckAndFallbackViability(t *testing.T) {
 	badCfg := writeStubModelsConfig(t, badDir, true)
 	out.Reset()
 	errOut.Reset()
-	code = run(context.Background(), []string{"check", "--config", badCfg}, strings.NewReader(""), &out, &errOut)
+	code = run(context.Background(), []string{"check", "--config", badCfg, "--telemetry", filepath.Join(t.TempDir(), "events.jsonl")}, strings.NewReader(""), &out, &errOut)
 	if code != exitError || !strings.Contains(errOut.String(), "reviewer:security") {
 		t.Fatalf("bf check debía rechazar fallback inviable del chef: code=%d err=%q", code, errOut.String())
 	}

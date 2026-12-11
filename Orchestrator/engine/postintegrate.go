@@ -285,18 +285,34 @@ func fixTouchesTaskLines(repo string, fx gitCommit, files []string, own map[stri
 }
 
 // ReposFromWorkdirs lee el repositorio destino de las corridas de los workdirs.
+// Las corridas anteriores a v1.1 no guardan el repo: para ellas se usa la
+// convención del workdir por defecto, <repo>.blackfactory junto al repositorio.
 func ReposFromWorkdirs(workdirs []string) []string {
 	seen := map[string]bool{}
 	var out []string
+	add := func(repo string) {
+		if repo != "" && !seen[repo] {
+			seen[repo] = true
+			out = append(out, repo)
+		}
+	}
 	for _, wd := range workdirs {
 		files, _ := filepath.Glob(filepath.Join(wd, "runs", "*.json"))
+		found := false
 		for _, f := range files {
 			var rec struct {
 				Repo string `json:"repo"`
 			}
-			if raw, err := os.ReadFile(f); err == nil && json.Unmarshal(raw, &rec) == nil && rec.Repo != "" && !seen[rec.Repo] {
-				seen[rec.Repo] = true
-				out = append(out, rec.Repo)
+			if raw, err := os.ReadFile(f); err == nil && json.Unmarshal(raw, &rec) == nil && rec.Repo != "" {
+				add(rec.Repo)
+				found = true
+			}
+		}
+		if !found {
+			if repo, ok := strings.CutSuffix(filepath.Clean(wd), ".blackfactory"); ok {
+				if st, err := os.Stat(filepath.Join(repo, ".git")); err == nil && st != nil {
+					add(repo)
+				}
 			}
 		}
 	}

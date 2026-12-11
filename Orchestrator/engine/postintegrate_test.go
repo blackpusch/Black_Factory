@@ -214,3 +214,25 @@ func TestPostIntegrationDefectsDeletionsAndEdges(t *testing.T) {
 		t.Fatalf("borrado limpio y borrado del archivo son defectos; el fix lejano no: %+v (del=%s gone=%s)", x, del[:7], gone[:7])
 	}
 }
+
+func TestReposFromWorkdirsFallsBackToConvention(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	// Repo con workdir por convención y records viejos sin campo repo.
+	repo := filepath.Join(dir, "My Game")
+	os.MkdirAll(filepath.Join(repo, ".git"), 0o755)
+	old := repo + ".blackfactory"
+	os.MkdirAll(filepath.Join(old, "runs"), 0o755)
+	os.WriteFile(filepath.Join(old, "runs", "WI-1.json"), []byte(`{"stage":"integrated"}`), 0o644)
+	// Workdir con records nuevos que sí guardan el repo.
+	other := filepath.Join(dir, "x", "otro.blackfactory")
+	os.MkdirAll(filepath.Join(other, "runs"), 0o755)
+	os.WriteFile(filepath.Join(other, "runs", "WI-2.json"), []byte(`{"repo":"/r/otro"}`), 0o644)
+	// Workdir sin convención ni repo: se ignora.
+	lost := filepath.Join(dir, "suelto")
+	os.MkdirAll(filepath.Join(lost, "runs"), 0o755)
+	got := ReposFromWorkdirs([]string{old, other, lost})
+	if len(got) != 2 || got[0] != "/r/otro" || got[1] != repo {
+		t.Fatalf("repos: %v", got)
+	}
+}
