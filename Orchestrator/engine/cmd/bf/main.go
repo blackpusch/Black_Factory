@@ -178,6 +178,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
 	}
+	if sub == "stats" || sub == "check" {
+		sweepAbandoned(cfg, *telemetry, *workdir, errOut)
+	}
 	if sub == "stats" {
 		// Por defecto, la telemetría de la factoría; un workdir antiguo con su
 		// propio events.jsonl también se puede leer.
@@ -382,6 +385,23 @@ func retro(ctx context.Context, cfg orchestrator.Config, vault, telemetry, dir s
 	}
 	fmt.Fprintln(errOut, "lecciones:", filepath.Join(vault, filepath.FromSlash(orchestrator.LessonsDocPath)))
 	return exitOK
+}
+
+// sweepAbandoned marca como abandonadas las corridas estancadas de los workdirs
+// registrados (más --workdir) antes de bf check y bf stats. Nunca hace fallar el
+// comando: un error se avisa por errOut.
+func sweepAbandoned(cfg orchestrator.Config, telemetry, workdir string, errOut io.Writer) {
+	dirs := orchestrator.RegisteredWorkdirs(telemetry)
+	if workdir != "" {
+		dirs = append(dirs, workdir)
+	}
+	marked, err := orchestrator.SweepAbandoned(telemetry, dirs, cfg.StaleAfter(), time.Now())
+	for _, a := range marked {
+		fmt.Fprintf(errOut, "[bf] abandonada: %s/%s (etapa %s, sin actividad desde %s)\n", a.Project, a.WorkItem, a.FromStage, a.LastActivity.Format("2006-01-02"))
+	}
+	if err != nil {
+		fmt.Fprintln(errOut, "aviso: barrido de corridas abandonadas incompleto:", err)
+	}
 }
 
 // autoRetro cierra el ciclo de retroalimentación al terminar una tarea: destila

@@ -418,6 +418,7 @@ func Run(ctx context.Context, o Options) (_ Result, err error) {
 	if _, err := MigrateLegacyEvents(o.WorkDir, o.Telemetry, o.Project); err != nil {
 		return Result{}, err
 	}
+	RegisterWorkdir(o.Telemetry, o.WorkDir)
 	for _, d := range []string{"wi", "gengis/gengis_task", "worktrees"} {
 		if err := os.MkdirAll(filepath.Join(o.WorkDir, filepath.FromSlash(d)), 0o755); err != nil {
 			return Result{}, err
@@ -992,12 +993,13 @@ func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
 	if _, err := MigrateLegacyEvents(o.WorkDir, o.Telemetry, o.Project); err != nil {
 		return Result{}, err
 	}
+	RegisterWorkdir(o.Telemetry, o.WorkDir)
 	r := &run{o: o, res: rec.Result}
 	defer r.closeTask()
 	for _, f := range rec.ChefFamilies {
 		r.recordChefFamily(f)
 	}
-	if rec.Stage == StagePaused {
+	if rec.Stage == StagePaused || rec.Stage == StageAbandoned {
 		rec.Stage, r.res.Stage = rec.ResumeStage, rec.ResumeStage
 	}
 	res, err := r.resumeFrom(ctx, rec)

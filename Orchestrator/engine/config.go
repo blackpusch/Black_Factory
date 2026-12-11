@@ -40,6 +40,9 @@ func (rc RoleConfig) AllFallbacks() []RoleConfig {
 type Config struct {
 	Roles                         map[string]RoleConfig `json:"roles"`
 	EnforceDistinctReviewerFamily bool                  `json:"enforce_distinct_reviewer_family"`
+	// StaleAfterDays: días sin actividad tras los que una corrida detenida en una
+	// etapa intermedia pasa a abandoned (0 = DefaultStaleAfterDays; <0 = nunca).
+	StaleAfterDays int `json:"stale_after_days,omitempty"`
 }
 
 // Roles obligatorios del pipeline.

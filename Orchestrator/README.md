@@ -146,6 +146,16 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   ciclo), `total_tokens` (`input` incluye la caché), `cost_usd` y `cost_source`
   (`reported`, o `partial` con `unpriced_calls` llamadas sin coste informado).
   Una tarea reabierta con `resume` puede cerrarse otra vez: vale el último.
+- **Corridas abandonadas.** `bf check` y `bf stats` barren primero los workdirs
+  del registro `telemetria/workdirs.txt` (lo actualizan `bf run`/`resume`; con
+  `--workdir` se añade otro): una corrida en `intake`, `doc-draft`,
+  `plan-draft`, `building`, `incomplete` o `paused-quota` sin actividad
+  (último evento de su WorkItem o última escritura de su `runs/*.json`) durante
+  más de `stale_after_days` (en `models.json`; por defecto 3, negativo lo
+  desactiva) pasa a `abandoned` y emite su `task_closed`. Las etapas que
+  esperan a una persona (`hitl`, `spec-approval`, `aclarar`, `needs-action`,
+  `ready`) no se tocan. Es reversible: la etapa anterior queda en
+  `resume_stage` y `bf resume` la retoma.
 
 ## Integración
 
