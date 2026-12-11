@@ -125,6 +125,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	postIntegrate := fs.Bool("post-integrate", false, "stats: defectos post-integración (fix:/hotfix:/revert: sobre archivos de tareas integradas)")
 	windowDays := fs.Int("window-days", orchestrator.DefaultDefectWindowDays, "stats --post-integrate: ventana en días tras integrar")
 	jsonOut := fs.Bool("json", false, "stats --post-integrate: salida JSON")
+	byFile := fs.Bool("by-file", false, "stats --post-integrate: muestra también la atribución por archivo (apoyo)")
 	var extraRepos multi
 	fs.Var(&extraRepos, "target-repo", "stats --post-integrate: repositorio destino adicional (repetible)")
 	noRetro := fs.Bool("no-retro", false, "run/resume: no destila lecciones al terminar la tarea")
@@ -200,7 +201,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 			js, _ := json.MarshalIndent(rep, "", "  ")
 			fmt.Fprintln(out, string(js))
 		} else {
-			orchestrator.PrintDefectReport(out, rep)
+			orchestrator.PrintDefectReport(out, rep, *byFile)
 		}
 		return exitOK
 	}

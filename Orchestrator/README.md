@@ -152,9 +152,13 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   por cada commit de tarea (trailer `Work-Item`, o los anteriores al trailer con
   «Integrado por Black Factory … Tarea: <slug>», marcados *legado*) cuenta los
   commits `fix:`/`hotfix:`/`revert:` (también con alcance o `Revert "…"`)
-  posteriores que tocan alguno de sus archivos dentro de la ventana. La tasa se
-  calcula solo sobre tareas con la ventana cerrada. Es una estimación por
-  archivo: en archivos muy tocados puede contar fixes de otra cosa.
+  posteriores dentro de la ventana que tocan **sus líneas**: alguna línea de la
+  vecindad ±3 de los hunks del fix (lado del padre, así cuentan también los
+  borrados), vista con `git blame` en el padre del fix, pertenece a la tarea. Un
+  revert que cita «This reverts commit <sha>» se atribuye directo por SHA.
+  `--by-file` añade el criterio por archivo (cualquier fix en un archivo de la
+  tarea) como apoyo para ver archivos calientes. La tasa se calcula solo sobre
+  tareas con la ventana cerrada.
 - **Corridas abandonadas.** `bf check` y `bf stats` barren primero los workdirs
   del registro `telemetria/workdirs.txt` (lo actualizan `bf run`/`resume`; con
   `--workdir` se añade otro): una corrida en `intake`, `doc-draft`,
