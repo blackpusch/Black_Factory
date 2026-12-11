@@ -70,6 +70,25 @@ func prose(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// agentScope limpia el alcance del agente. Una línea «- [ ] Decisión: …» que
+// escribe el agente no es una decisión heredada: es parte del alcance y pasa a
+// viñeta («- Decisión tomada: …»). Sin esto, prose() la deja en [ ], applyFTD
+// la conserva en cada reintento como si fuera heredada y el gate no converge.
+// Las heredadas del WorkItem siguen sembradas en el archivo y solo las resuelve
+// una persona.
+func agentScope(s string) string {
+	lines := strings.Split(prose(s), "\n")
+	for i, l := range lines {
+		t := strings.TrimSpace(l)
+		if rest, ok := strings.CutPrefix(t, "- [ ] Decisión:"); ok {
+			lines[i] = "- Decisión tomada:" + rest
+		} else if rest, ok := strings.CutPrefix(t, "- [ ] Decision:"); ok {
+			lines[i] = "- Decisión tomada:" + rest
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 // oneLine deja un valor en una línea, sin acentos graves (para comandos).
 func cmdValue(s string) (string, error) {
 	s = strings.TrimSpace(s)
@@ -282,7 +301,7 @@ func applyFTD(path, repoRoot string, a ftdAnswer) error {
 			kept = append(kept, strings.TrimSpace(l))
 		}
 	}
-	scope := prose(a.Scope)
+	scope := agentScope(a.Scope)
 	if len(kept) > 0 {
 		scope += "\n\n" + strings.Join(kept, "\n")
 	}
