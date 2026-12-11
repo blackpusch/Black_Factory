@@ -122,9 +122,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	activate := fs.String("activate", "", "retro: reactiva una lección")
 	strict := fs.Bool("strict", false, "check: falla si la configuración de usuario tiene avisos o riesgos")
 	allowUserConfig := fs.Bool("allow-user-config", false, "run/resume: continúa aunque la configuración de usuario tenga riesgos")
+	tasksFlag := fs.Bool("tasks", false, "stats: resumen por tarea de los eventos task_closed (retrabajo, etapa final, coste)")
 	postIntegrate := fs.Bool("post-integrate", false, "stats: defectos post-integración (fix:/hotfix:/revert: sobre archivos de tareas integradas)")
 	windowDays := fs.Int("window-days", orchestrator.DefaultDefectWindowDays, "stats --post-integrate: ventana en días tras integrar")
-	jsonOut := fs.Bool("json", false, "stats --post-integrate: salida JSON")
+	jsonOut := fs.Bool("json", false, "stats --tasks / --post-integrate: salida JSON")
 	byFile := fs.Bool("by-file", false, "stats --post-integrate: muestra también la atribución por archivo (apoyo)")
 	var extraRepos multi
 	fs.Var(&extraRepos, "target-repo", "stats --post-integrate: repositorio destino adicional (repetible)")
@@ -186,6 +187,20 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	}
 	if sub == "stats" || sub == "check" {
 		sweepAbandoned(cfg, *telemetry, *workdir, errOut)
+	}
+	if sub == "stats" && *tasksFlag {
+		rep, err := orchestrator.TaskStats(*telemetry, *project)
+		if err != nil {
+			fmt.Fprintln(errOut, "error:", err)
+			return exitError
+		}
+		if *jsonOut {
+			js, _ := json.MarshalIndent(rep, "", "  ")
+			fmt.Fprintln(out, string(js))
+		} else {
+			orchestrator.PrintTasksReport(out, rep)
+		}
+		return exitOK
 	}
 	if sub == "stats" && *postIntegrate {
 		dirs := orchestrator.RegisteredWorkdirs(*telemetry)

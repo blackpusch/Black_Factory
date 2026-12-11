@@ -146,6 +146,10 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   ciclo), `total_tokens` (`input` incluye la caché), `cost_usd` y `cost_source`
   (`reported`, o `partial` con `unpriced_calls` llamadas sin coste informado).
   Una tarea reabierta con `resume` puede cerrarse otra vez: vale el último.
+- **Resumen por tarea (`bf stats --tasks [--project p] [--json]`).** Lee los
+  `task_closed` (el último de cada WorkItem): etapa final, ruta del gate,
+  horas, intentos de QA, ciclos, retrabajo y coste, con la tasa de retrabajo
+  sobre las tareas terminadas (sin contar abandonadas).
 - **Defectos post-integración (`bf stats --post-integrate [--window-days 14]
   [--target-repo <repo>]... [--json]`).** Sin LLM, sobre `git log --all` de los
   repositorios destino (los de las corridas registradas, más `--target-repo`):
