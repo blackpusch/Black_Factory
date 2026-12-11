@@ -36,31 +36,6 @@ func git(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func setFM(t *testing.T, path string, kv map[string]string) {
-	t.Helper()
-	raw, _ := os.ReadFile(path)
-	s := string(raw)
-	for k, v := range kv {
-		re := regexp.MustCompile(`(?m)^` + k + `:.*$`)
-		s = re.ReplaceAllString(s, k+": "+v)
-	}
-	os.WriteFile(path, []byte(s), 0o644)
-}
-
-func replaceSection(path, heading, content string) {
-	raw, _ := os.ReadFile(path)
-	s := string(raw)
-	i := strings.Index(s, heading+"\n")
-	if i < 0 {
-		return
-	}
-	end := len(s)
-	if j := strings.Index(s[i+len(heading):], "\n## "); j >= 0 {
-		end = i + len(heading) + j + 1
-	}
-	os.WriteFile(path, []byte(s[:i]+heading+"\n\n"+content+"\n\n"+s[end:]), 0o644)
-}
-
 var reChunkID = regexp.MustCompile(`Implementa el chunk (\S+) en tu`)
 
 // mockFactory devuelve agentes simulados que hacen lo que haría cada rol.

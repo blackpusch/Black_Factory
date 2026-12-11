@@ -77,7 +77,7 @@ func Search(dbPath string, opts QueryOptions) ([]SearchResult, error) {
 	}
 
 	rawQuery := strings.TrimSpace(opts.Query)
-	results := make([]SearchResult, 0)
+	var results []SearchResult
 	if rawQuery == "" {
 		results, err = searchByMetadata(db, opts, limit)
 	} else {
