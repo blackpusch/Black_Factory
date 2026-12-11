@@ -73,3 +73,15 @@ func TestGateDuplicateHeadingKeepsOpenTasks(t *testing.T) {
 		t.Fatalf("open=%d done=%d, quiero 1 y 1", open, done)
 	}
 }
+
+// Un encabezado dentro de un comentario HTML no abre sección.
+func TestGateHeadingInsideCommentIgnored(t *testing.T) {
+	body := "## Checklist\n<!--\n## Falsa\n-->\n- [ ] tarea — prueba\n"
+	secs := parseSections(body)
+	if _, ok := secs["## Falsa"]; ok {
+		t.Fatal("«## Falsa» está dentro de un comentario")
+	}
+	if open, _, _ := secs["## Checklist"].tasks(); open != 1 {
+		t.Fatalf("la tarea debe quedar en ## Checklist: open=%d", open)
+	}
+}

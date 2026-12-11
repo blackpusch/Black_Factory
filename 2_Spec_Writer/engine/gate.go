@@ -259,6 +259,19 @@ func parseSections(body string) map[string]section {
 	inComment := false
 	for _, l := range strings.Split(body, "\n") {
 		t := strings.TrimSpace(l)
+		// Los comentarios HTML (también multilínea) fuera de fences se descartan
+		// antes que nada: un «## » o un fence dentro de un comentario no cuentan
+		// (mismas reglas que ListTasks).
+		if open == "" {
+			if inComment {
+				inComment = !strings.Contains(t, "-->")
+				continue
+			}
+			if strings.HasPrefix(t, "<!--") {
+				inComment = !strings.Contains(t, "-->")
+				continue
+			}
+		}
 		m := reFence.FindString(t)
 		isFenced := open != ""
 		if open == "" && fenceOpener(t) != "" {
@@ -277,19 +290,6 @@ func parseSections(body string) map[string]section {
 		}
 		if cur == "" {
 			continue
-		}
-		// Los comentarios HTML (también multilínea) se descartan fuera de fences.
-		if !isFenced {
-			if inComment {
-				if strings.Contains(t, "-->") {
-					inComment = false
-				}
-				continue
-			}
-			if strings.HasPrefix(t, "<!--") {
-				inComment = !strings.Contains(t, "-->")
-				continue
-			}
 		}
 		sec := out[cur]
 		sec.lines = append(sec.lines, l)
