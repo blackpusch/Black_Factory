@@ -1,8 +1,11 @@
 // Comando bf: orquestador de Black Factory.
 //
 //	bf run    --request "…" --repo R --vault V [--project P] [--workdir D] [--config models.json]
-//	          [--target main --test "cmd"]... [--auto-decide] [--author A] [--title T]
-//	bf resume <runs/WI-….json> [mismas banderas de rutas]
+//	          [--target main --test "cmd"]... [--maturity beta|prod] [--format ".go:gofmt -w"]...
+//	          [--sidecar ".uid"]... [--ignore-generated ".godot/**"]... [--auto-decide] [--author A] [--title T]
+//	bf run    --request-file pedido.txt …   (el texto de la petición desde un archivo)
+//	bf resume <runs/WI-….json>   (reutiliza repo, bóveda, config, --target, --test,
+//	          --auto-decide y --max-cycles de la corrida; una bandera dada los sustituye)
 //	bf check  [--config models.json]   (comprueba CLIs y familias de modelos)
 //	bf stats  <workdir>                 (consumo por proveedor y rol)
 //	bf retro  <workdir> [--pin|--discard|--activate L-NNN]  (lecciones aprendidas)
@@ -25,6 +28,7 @@ import (
 	"time"
 
 	orchestrator "blackfactory/orchestrator"
+	bfcore "blackfactory/pkg/bfcore"
 )
 
 const (
@@ -78,6 +82,13 @@ func factoryRoot() string {
 	}
 }
 
+func absPath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
+}
+
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
 func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
@@ -95,6 +106,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	root := factoryRoot()
 	cfgPath := fs.String("config", filepath.Join(root, "Orchestrator", "workflows", "models.json"), "proveedor por rol")
 	request := fs.String("request", "", "petición")
+	requestFile := fs.String("request-file", "", "run: archivo con el texto de la petición (en lugar de --request)")
 	title := fs.String("title", "", "título del WorkItem")
 	repo := fs.String("repo", "", "repositorio destino")
 	vault := fs.String("vault", filepath.Join(root, "0_Brain", "vault"), "bóveda de 0_Brain")
@@ -110,8 +122,20 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	activate := fs.String("activate", "", "retro: reactiva una lección")
 	strict := fs.Bool("strict", false, "check: falla si la configuración de usuario tiene avisos o riesgos")
 	allowUserConfig := fs.Bool("allow-user-config", false, "run/resume: continúa aunque la configuración de usuario tenga riesgos")
-	var tests multi
+	tasksFlag := fs.Bool("tasks", false, "stats: resumen por tarea de los eventos task_closed (retrabajo, etapa final, coste)")
+	postIntegrate := fs.Bool("post-integrate", false, "stats: defectos post-integración (fix:/hotfix:/revert: sobre archivos de tareas integradas)")
+	windowDays := fs.Int("window-days", orchestrator.DefaultDefectWindowDays, "stats --post-integrate: ventana en días tras integrar")
+	jsonOut := fs.Bool("json", false, "stats --tasks / --post-integrate: salida JSON")
+	byFile := fs.Bool("by-file", false, "stats --post-integrate: muestra también la atribución por archivo (apoyo)")
+	var extraRepos multi
+	fs.Var(&extraRepos, "target-repo", "stats --post-integrate: repositorio destino adicional (repetible)")
+	noRetro := fs.Bool("no-retro", false, "run/resume: no destila lecciones al terminar la tarea")
+	maturity := fs.String("maturity", "", "run: perfil de madurez (beta | prod; por defecto .blackfactory.json o prod)")
+	var tests, formats, sidecars, ignoreGen multi
 	fs.Var(&tests, "test", "prueba del proyecto para gate integrate (repetible)")
+	fs.Var(&formats, "format", "regla de auto-formateo '.ext1,.ext2:bin args' sin shell (repetible)")
+	fs.Var(&sidecars, "sidecar", "sufijo o patrón sidecar permitido junto a CanModify (repetible)")
+	fs.Var(&ignoreGen, "ignore-generated", "patrón de archivo efímero generado a ignorar (repetible)")
 	var pos []string
 	for len(rest) > 0 {
 		if err := fs.Parse(rest); err != nil {
@@ -123,6 +147,36 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 			rest = rest[1:]
 		}
 	}
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	if *requestFile != "" {
+		if explicit["request"] {
+			fmt.Fprintln(errOut, "usa --request o --request-file, no ambos")
+			return exitUsage
+		}
+		raw, err := os.ReadFile(*requestFile)
+		if err != nil {
+			fmt.Fprintln(errOut, "error en --request-file:", err)
+			return exitUsage
+		}
+		*request = string(raw)
+	}
+	var rec *orchestrator.Record
+	if sub == "resume" && len(pos) == 1 {
+		r, err := orchestrator.ReadRecord(pos[0])
+		if err != nil {
+			fmt.Fprintln(errOut, "error:", err)
+			return exitError
+		}
+		rec = &r
+		if !explicit["config"] && r.Config != "" {
+			*cfgPath = r.Config
+			fmt.Fprintln(errOut, "[bf] config de la corrida:", r.Config)
+		}
+		if !explicit["repo"] && r.Repo != "" {
+			*repo = r.Repo
+		}
+	}
 	if sub == "retro" && *pin+*discard+*activate != "" {
 		return lessonStatus(*vault, *pin, *discard, *activate, out, errOut)
 	}
@@ -130,6 +184,41 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	if err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
+	}
+	if sub == "stats" || sub == "check" {
+		sweepAbandoned(cfg, *telemetry, *workdir, errOut)
+	}
+	if sub == "stats" && *tasksFlag {
+		rep, err := orchestrator.TaskStats(*telemetry, *project)
+		if err != nil {
+			fmt.Fprintln(errOut, "error:", err)
+			return exitError
+		}
+		if *jsonOut {
+			js, _ := json.MarshalIndent(rep, "", "  ")
+			fmt.Fprintln(out, string(js))
+		} else {
+			orchestrator.PrintTasksReport(out, rep)
+		}
+		return exitOK
+	}
+	if sub == "stats" && *postIntegrate {
+		dirs := orchestrator.RegisteredWorkdirs(*telemetry)
+		if *workdir != "" {
+			dirs = append(dirs, *workdir)
+		}
+		repos := append(orchestrator.ReposFromWorkdirs(dirs), extraRepos...)
+		if *repo != "" {
+			repos = append(repos, *repo)
+		}
+		rep := orchestrator.PostIntegrationDefects(repos, *windowDays, time.Now())
+		if *jsonOut {
+			js, _ := json.MarshalIndent(rep, "", "  ")
+			fmt.Fprintln(out, string(js))
+		} else {
+			orchestrator.PrintDefectReport(out, rep, *byFile)
+		}
+		return exitOK
 	}
 	if sub == "stats" {
 		// Por defecto, la telemetría de la factoría; un workdir antiguo con su
@@ -158,32 +247,52 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
 	}
+	fallbackChains, err := orchestrator.BuildFallbackChains(cfg)
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
 	fallbacks, err := orchestrator.BuildFallbacks(cfg)
 	if err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
 	}
+	if cfg.EnforceDistinctReviewerFamily {
+		if err := orchestrator.CheckFallbackViability(agents, fallbackChains); err != nil {
+			fmt.Fprintln(errOut, "error:", err)
+			return exitError
+		}
+	}
 	if sub == "check" {
 		for _, r := range orchestrator.RequiredRoles {
 			line := fmt.Sprintf("%-18s %s (%s)", r, agents[r].Name(), agents[r].Family())
-			if fb := fallbacks[r]; fb != nil {
-				line += fmt.Sprintf("  · respaldo: %s (%s)", fb.Name(), fb.Family())
+			if chain := fallbackChains[r]; len(chain) > 0 {
+				var parts []string
+				for _, fb := range chain {
+					parts = append(parts, fmt.Sprintf("%s (%s)", fb.Name(), fb.Family()))
+				}
+				line += "  · respaldo: " + strings.Join(parts, " → ")
 			}
 			fmt.Fprintln(out, line)
 		}
 		if cfg.EnforceDistinctReviewerFamily {
-			fmt.Fprintln(out, "OK: los revisores no comparten familia con el constructor")
+			fmt.Fprintln(out, "OK: los revisores no comparten familia con el constructor (incluidos respaldos del chef)")
 		} else {
 			fmt.Fprintln(out, "AVISO: enforce_distinct_reviewer_family está desactivado; no se comprueban las familias")
 		}
-		provs := orchestrator.Providers(agents, fallbacks)
+		stale := orchestrator.StaleBinaries(root)
+		for _, b := range stale {
+			fmt.Fprintf(out, "  [aviso] binario desactualizado: %s (compilado %s) es más viejo que %s (%s); recompílalo\n",
+				b.Binary, b.Built.Format("2006-01-02 15:04"), b.Source, b.Edited.Format("2006-01-02 15:04"))
+		}
+		provs := orchestrator.ProvidersWithChains(fallbackChains, agents)
 		if ra, err := orchestrator.BuildRoleAgent(cfg, "retro", "intake"); err == nil {
-			provs = orchestrator.Providers(map[string]orchestrator.Agent{"retro": ra}, agents, fallbacks)
+			provs = orchestrator.ProvidersWithChains(fallbackChains, map[string]orchestrator.Agent{"retro": ra}, agents)
 		}
 		findings := append(orchestrator.AuditEnv(os.Environ()), orchestrator.AuditUserConfig("", provs)...)
 		warn, risk := orchestrator.PrintAudit(out, findings)
-		if *strict && warn+risk > 0 {
-			fmt.Fprintf(errOut, "--strict: %d aviso(s) y %d riesgo(s) en la configuración de usuario\n", warn, risk)
+		if *strict && warn+risk+len(stale) > 0 {
+			fmt.Fprintf(errOut, "--strict: %d aviso(s) y %d riesgo(s) en la configuración de usuario, %d binario(s) desactualizado(s)\n", warn, risk, len(stale))
 			return exitError
 		}
 		return exitOK
@@ -192,18 +301,34 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		fmt.Fprintln(errOut, "falta --repo")
 		return exitUsage
 	}
-	if !auditGate(orchestrator.Providers(agents, fallbacks), *allowUserConfig, errOut) {
+	if !auditGate(orchestrator.ProvidersWithChains(fallbackChains, agents), *allowUserConfig, errOut) {
 		return exitError
 	}
-	if *workdir == "" {
+	if *workdir == "" && rec == nil {
 		abs, _ := filepath.Abs(*repo)
 		*workdir = filepath.Join(filepath.Dir(abs), filepath.Base(abs)+".blackfactory")
+	}
+	var parsedFormatters []bfcore.FormatterRule
+	for _, spec := range formats {
+		rule, ferr := bfcore.ParseFormatterSpec(spec)
+		if ferr != nil {
+			fmt.Fprintln(errOut, "error en --format:", ferr)
+			return exitUsage
+		}
+		parsedFormatters = append(parsedFormatters, rule)
+	}
+	if m := strings.TrimSpace(*maturity); m != "" {
+		if merr := bfcore.ValidateMaturity(m); merr != nil {
+			fmt.Fprintln(errOut, "error en --maturity:", merr)
+			return exitUsage
+		}
 	}
 	reader := bufio.NewReader(in)
 	opts := orchestrator.Options{
 		FactoryRoot: root, Request: *request, Title: *title, Repo: *repo, Vault: *vault, Project: *project,
-		WorkDir: *workdir, Telemetry: *telemetry, Author: *author, Target: *target, Tests: tests, AutoDecide: *autoDecide, MaxCycles: *maxCycles,
-		Agents: agents, Fallbacks: fallbacks, EnforceDistinct: cfg.EnforceDistinctReviewerFamily, Now: time.Now, Log: errOut,
+		WorkDir: *workdir, Telemetry: *telemetry, ConfigPath: absPath(*cfgPath), Author: *author, Target: *target, Tests: tests, AutoDecide: *autoDecide, MaxCycles: *maxCycles,
+		Maturity: strings.TrimSpace(*maturity), Formatters: parsedFormatters, Sidecars: sidecars, IgnoreGenerated: ignoreGen,
+		Agents: agents, Fallbacks: fallbacks, FallbackChains: fallbackChains, EnforceDistinct: cfg.EnforceDistinctReviewerFamily, Now: time.Now, Log: errOut,
 		Ask: func(q string) (string, error) {
 			fmt.Fprintf(out, "%s: ", q)
 			line, err := reader.ReadString('\n')
@@ -222,6 +347,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 			fmt.Fprintln(errOut, "uso: bf resume <runs/WI-….json>")
 			return exitUsage
 		}
+		if rec != nil {
+			orchestrator.ApplyRecordDefaults(&opts, *rec, pos[0], explicit)
+		}
 		res, err = orchestrator.Resume(ctx, opts, pos[0])
 	default:
 		usage(errOut)
@@ -238,6 +366,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		fmt.Fprintln(errOut, "pausa:", res.Message)
 		return exitHuman
 	case orchestrator.StageIntegrated, orchestrator.StageReady:
+		if !*noRetro {
+			autoRetro(ctx, cfg, opts.Vault, opts.Telemetry, opts.WorkDir, *allowUserConfig, errOut)
+		}
 		return exitOK
 	case orchestrator.StageConsulta:
 		return exitConsulta
@@ -293,6 +424,48 @@ func retro(ctx context.Context, cfg orchestrator.Config, vault, telemetry, dir s
 	}
 	fmt.Fprintln(errOut, "lecciones:", filepath.Join(vault, filepath.FromSlash(orchestrator.LessonsDocPath)))
 	return exitOK
+}
+
+// sweepAbandoned marca como abandonadas las corridas estancadas de los workdirs
+// registrados (más --workdir) antes de bf check y bf stats. Nunca hace fallar el
+// comando: un error se avisa por errOut.
+func sweepAbandoned(cfg orchestrator.Config, telemetry, workdir string, errOut io.Writer) {
+	dirs := orchestrator.RegisteredWorkdirs(telemetry)
+	if workdir != "" {
+		dirs = append(dirs, workdir)
+	}
+	marked, err := orchestrator.SweepAbandoned(telemetry, dirs, cfg.StaleAfter(), time.Now())
+	for _, a := range marked {
+		fmt.Fprintf(errOut, "[bf] abandonada: %s/%s (etapa %s, sin actividad desde %s)\n", a.Project, a.WorkItem, a.FromStage, a.LastActivity.Format("2006-01-02"))
+	}
+	if err != nil {
+		fmt.Fprintln(errOut, "aviso: barrido de corridas abandonadas incompleto:", err)
+	}
+}
+
+// autoRetro cierra el ciclo de retroalimentación al terminar una tarea: destila
+// en lecciones las observaciones nuevas del workdir (sin observaciones nuevas no
+// llama a ningún agente). Es best-effort: un fallo se avisa por errOut y no
+// cambia el resultado de la corrida; la salida JSON de stdout no se toca.
+func autoRetro(ctx context.Context, cfg orchestrator.Config, vault, telemetry, workdir string, allowUserConfig bool, errOut io.Writer) {
+	warn := func(err error) { fmt.Fprintln(errOut, "aviso: retro automática omitida:", err) }
+	agent, err := orchestrator.BuildRoleAgent(cfg, "retro", "intake")
+	if err != nil {
+		warn(err)
+		return
+	}
+	for _, f := range orchestrator.AuditUserConfig("", orchestrator.Providers(map[string]orchestrator.Agent{"retro": agent})) {
+		if f.Level == orchestrator.AuditRisk && !allowUserConfig {
+			warn(fmt.Errorf("la configuración del agente de retro tiene riesgos (revísala con bf check)"))
+			return
+		}
+	}
+	res, err := orchestrator.Retro(ctx, orchestrator.RetroOptions{Vault: vault, Telemetry: telemetry, WorkDir: workdir, Agent: agent, Log: errOut})
+	if err != nil {
+		warn(err)
+		return
+	}
+	fmt.Fprintf(errOut, "retro: %d observación(es) nueva(s), %d lección(es), %d inyectable(s)\n", res.NewObservations, res.Total, res.Injectable)
 }
 
 // auditGate muestra los avisos y riesgos de la configuración heredada por los

@@ -12,6 +12,7 @@ import (
 
 	builder "blackfactory/builder"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 	specwriter "blackfactory/specwriter"
 	ring "gengiswap/ring"
 )
@@ -67,6 +68,25 @@ func prose(s string) string {
 	s = strings.ReplaceAll(s, "[x]", "[ ]")
 	s = strings.ReplaceAll(s, "[X]", "[ ]")
 	return strings.TrimSpace(s)
+}
+
+// agentScope limpia el alcance del agente. Una línea «- [ ] Decisión: …» que
+// escribe el agente no es una decisión heredada: es parte del alcance y pasa a
+// viñeta («- Decisión tomada: …»). Sin esto, prose() la deja en [ ], applyFTD
+// la conserva en cada reintento como si fuera heredada y el gate no converge.
+// Las heredadas del WorkItem siguen sembradas en el archivo y solo las resuelve
+// una persona.
+func agentScope(s string) string {
+	lines := strings.Split(prose(s), "\n")
+	for i, l := range lines {
+		t := strings.TrimSpace(l)
+		if rest, ok := strings.CutPrefix(t, "- [ ] Decisión:"); ok {
+			lines[i] = "- Decisión tomada:" + rest
+		} else if rest, ok := strings.CutPrefix(t, "- [ ] Decision:"); ok {
+			lines[i] = "- Decisión tomada:" + rest
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // oneLine deja un valor en una línea, sin acentos graves (para comandos).
@@ -177,6 +197,15 @@ Responde SOLO con un objeto JSON con estas claves: authorizes_change ("yes" | "n
 			feedback = "\n\nTu respuesta no era el JSON pedido (" + err.Error() + "). Responde solo con el objeto JSON."
 			continue
 		}
+		if strings.EqualFold(strings.TrimSpace(a.AuthorizesChange), intake.AuthYes) || len(a.AffectedPaths) > 0 {
+			if issues := bfcore.ValidateRepoCoverPaths(r.o.Repo, a.AffectedPaths); len(issues) > 0 {
+				if attempt < r.o.MaxRetries {
+					feedback = "\n\nLas rutas en affected_paths no son válidas respecto al repositorio real; corrígelas usando rutas existentes:\n" + bfcore.FormatRepoPathIssues(issues)
+					continue
+				}
+				return true, fmt.Errorf("triaje: affected_paths inválidos:\n%s", bfcore.FormatRepoPathIssues(issues))
+			}
+		}
 		if err := applyIntake(r.res.WorkItem, a); err != nil {
 			return true, err
 		}
@@ -225,19 +254,42 @@ func taskLines(ts []taskLine) (string, error) {
 	return b.String(), nil
 }
 
-type ftdAnswer struct {
-	Intent    string     `json:"intent"`
-	Scope     string     `json:"scope"`
-	Checklist []taskLine `json:"checklist"`
-	Next      string     `json:"next"`
+func updateCoversPaths(content, repoRoot string, rawPaths []string) (string, error) {
+	if len(rawPaths) == 0 {
+		return content, nil
+	}
+	var paths []string
+	for _, p := range rawPaths {
+		if p = inline(p); p != "" {
+			paths = append(paths, p)
+		}
+	}
+	if len(paths) == 0 {
+		return content, nil
+	}
+	if issues := bfcore.ValidateRepoCoverPaths(repoRoot, paths); len(issues) > 0 {
+		return content, fmt.Errorf("covers_paths inválidos respecto al repositorio:\n%s", bfcore.FormatRepoPathIssues(issues))
+	}
+	return intake.SetFrontmatter(content, []string{"covers_paths"}, map[string]string{"covers_paths": intake.InlineList(paths)})
 }
 
-func applyFTD(path string, a ftdAnswer) error {
+type ftdAnswer struct {
+	Intent      string     `json:"intent"`
+	Scope       string     `json:"scope"`
+	Checklist   []taskLine `json:"checklist"`
+	Next        string     `json:"next"`
+	CoversPaths []string   `json:"covers_paths,omitempty"`
+}
+
+func applyFTD(path, repoRoot string, a ftdAnswer) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
 	s := string(raw)
+	if s, err = updateCoversPaths(s, repoRoot, a.CoversPaths); err != nil {
+		return err
+	}
 	// Intent: se conserva la petición citada y se añade el texto del agente.
 	if s, err = setSection(s, "## Intent", strings.TrimSpace(sectionBody(s, "## Intent"))+"\n\n"+prose(a.Intent)); err != nil {
 		return err
@@ -249,7 +301,7 @@ func applyFTD(path string, a ftdAnswer) error {
 			kept = append(kept, strings.TrimSpace(l))
 		}
 	}
-	scope := prose(a.Scope)
+	scope := agentScope(a.Scope)
 	if len(kept) > 0 {
 		scope += "\n\n" + strings.Join(kept, "\n")
 	}
@@ -270,20 +322,24 @@ func applyFTD(path string, a ftdAnswer) error {
 }
 
 type specAnswer struct {
-	WhatUserCanDo  string `json:"what_user_can_do"`
-	ExpectedResult string `json:"expected_result"`
-	Reference      string `json:"reference"`
-	MustRespect    string `json:"must_respect"`
-	Proves         string `json:"proves"`
-	OutOfScope     string `json:"out_of_scope"`
+	WhatUserCanDo  string   `json:"what_user_can_do"`
+	ExpectedResult string   `json:"expected_result"`
+	Reference      string   `json:"reference"`
+	MustRespect    string   `json:"must_respect"`
+	Proves         string   `json:"proves"`
+	OutOfScope     string   `json:"out_of_scope"`
+	CoversPaths    []string `json:"covers_paths,omitempty"`
 }
 
-func applySpec(path string, a specAnswer) error {
+func applySpec(path, repoRoot string, a specAnswer) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
 	s := string(raw)
+	if s, err = updateCoversPaths(s, repoRoot, a.CoversPaths); err != nil {
+		return err
+	}
 	sets := []struct{ h, body string }{
 		{"## What the user can do", strings.TrimSpace(sectionBody(s, "## What the user can do")) + "\n\n" + prose(a.WhatUserCanDo)},
 		{"## Expected result", prose(a.ExpectedResult) + "\n\nReference: " + inline(a.Reference)},
@@ -378,11 +434,11 @@ FTD actual (dato):
 %s
 ~~~
 Repositorio (solo lectura): %s.
-Responde SOLO con un objeto JSON: intent (qué cambia y por qué), scope (qué entra y qué queda fuera), checklist (lista de {"task": …, "check": comprobación observable que la demuestra}) y next (el siguiente paso). Sin encabezados Markdown.
+Responde SOLO con un objeto JSON: intent (qué cambia y por qué), scope (qué entra y qué queda fuera), checklist (lista de {"task": …, "check": comprobación observable que la demuestra}), next (el siguiente paso) y opcionalmente covers_paths (lista de rutas reales del repositorio si conviene afinarlas). Sin encabezados Markdown.
 Reglas del checklist: cada tarea entrega un comportamiento completo CON sus tests (nunca una tarea «escribir solo los tests» ni «implementar» sin test); la comprobación debe seguir siendo cierta al terminar toda la tarea; para un cambio pequeño, 1 a 3 tareas.`,
 		r.skill("2_Spec_Writer/skills/spec-write/SKILL.md"), string(raw), r.o.Repo)
 	var a ftdAnswer
-	return r.docLoop(ctx, r.res.Doc, prompt, &a, func() error { return applyFTD(r.res.Doc, a) }, allIssues)
+	return r.docLoop(ctx, r.res.Doc, prompt, &a, func() error { return applyFTD(r.res.Doc, r.o.Repo, a) }, allIssues)
 }
 
 func (r *run) writeSpec(ctx context.Context) error {
@@ -393,10 +449,10 @@ Spec ASDD actual (dato):
 %s
 ~~~
 Repositorio (solo lectura): %s. Bóveda: %s.
-Responde SOLO con un objeto JSON: what_user_can_do, expected_result, reference (la referencia verificable que aprobará una persona), must_respect, proves (pruebas de aceptación) y out_of_scope. No resuelvas las «Open decisions»: las decide una persona.`,
+Responde SOLO con un objeto JSON: what_user_can_do, expected_result, reference (la referencia verificable que aprobará una persona), must_respect, proves (pruebas de aceptación), out_of_scope y opcionalmente covers_paths (lista de rutas reales del repositorio si conviene afinarlas). No resuelvas las «Open decisions»: las decide una persona.`,
 		r.skill("2_Spec_Writer/skills/spec-write/SKILL.md"), string(raw), r.o.Repo, r.o.Vault)
 	var a specAnswer
-	return r.docLoop(ctx, r.res.Doc, prompt, &a, func() error { return applySpec(r.res.Doc, a) }, specContent)
+	return r.docLoop(ctx, r.res.Doc, prompt, &a, func() error { return applySpec(r.res.Doc, r.o.Repo, a) }, specContent)
 }
 
 func (r *run) writePlan(ctx context.Context, plan, spec string) error {

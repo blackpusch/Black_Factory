@@ -259,6 +259,19 @@ func parseSections(body string) map[string]section {
 	inComment := false
 	for _, l := range strings.Split(body, "\n") {
 		t := strings.TrimSpace(l)
+		// Los comentarios HTML (también multilínea) fuera de fences se descartan
+		// antes que nada: un «## » o un fence dentro de un comentario no cuentan
+		// (mismas reglas que ListTasks).
+		if open == "" {
+			if inComment {
+				inComment = !strings.Contains(t, "-->")
+				continue
+			}
+			if strings.HasPrefix(t, "<!--") {
+				inComment = !strings.Contains(t, "-->")
+				continue
+			}
+		}
 		m := reFence.FindString(t)
 		isFenced := open != ""
 		if open == "" && fenceOpener(t) != "" {
@@ -268,24 +281,15 @@ func parseSections(body string) map[string]section {
 		}
 		if !isFenced && strings.HasPrefix(t, "## ") {
 			cur = t
-			out[cur] = section{}
+			// Un encabezado repetido acumula: reiniciar ocultaría al gate las
+			// tareas de la primera copia (ListTasks las ve todas).
+			if _, ok := out[cur]; !ok {
+				out[cur] = section{}
+			}
 			continue
 		}
 		if cur == "" {
 			continue
-		}
-		// Los comentarios HTML (también multilínea) se descartan fuera de fences.
-		if !isFenced {
-			if inComment {
-				if strings.Contains(t, "-->") {
-					inComment = false
-				}
-				continue
-			}
-			if strings.HasPrefix(t, "<!--") {
-				inComment = !strings.Contains(t, "-->")
-				continue
-			}
 		}
 		sec := out[cur]
 		sec.lines = append(sec.lines, l)
@@ -371,7 +375,7 @@ type Task struct {
 	Check string `json:"check"`
 }
 
-var reTaskParts = regexp.MustCompile(`^\s*[-*]\s+\[([ xX])\]\s+(.+?)\s+(?:—|--)\s+(.+?)\s*$`)
+var reTaskParts = regexp.MustCompile(`^\s*[-*]\s+\[([ xX])\]\s+(\S.*?)\s+(?:—|--)\s+(\S.*?)\s*$`)
 
 // ListTasks devuelve las tareas bien formadas de la sección `heading` (p. ej.
 // «## Checklist» o «## Tasks»), ignorando bloques fenced y comentarios.
@@ -387,9 +391,21 @@ func ListTasks(content, heading string) []Task {
 		}
 	}
 	var out []Task
-	in, open := false, ""
+	in, open, inComment := false, "", false
 	for i := start; i < len(lines); i++ {
 		t := strings.TrimSpace(lines[i])
+		// Comentarios HTML fuera de fences: mismas reglas que parseSections, para
+		// que el Builder no vea tareas que el gate no cuenta.
+		if open == "" {
+			if inComment {
+				inComment = !strings.Contains(t, "-->")
+				continue
+			}
+			if strings.HasPrefix(t, "<!--") {
+				inComment = !strings.Contains(t, "-->")
+				continue
+			}
+		}
 		if open == "" {
 			if m := fenceOpener(t); m != "" {
 				open = m

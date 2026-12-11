@@ -39,9 +39,11 @@ type G4RuleDef struct {
 
 var (
 	reWinUserPath  = regexp.MustCompile(`(?i)\b[A-Z]:[\\/]+Users[\\/]+[^\s\\/"'<>|]+`)
-	reUnixUserPath = regexp.MustCompile(`(?:^|[\s"'(=:])(?:/home|/Users)/[A-Za-z0-9._-]+(?:/|$|\s|["')])`)
+	reUnixUserPath = regexp.MustCompile(`(?:^|[\s"'(=:\x{FEFF}])(?:/home|/Users)/[A-Za-z0-9._-]+(?:/|$|\s|["')])`)
+	// El BOM (U+FEFF) cuenta como delimitador previo: ScanG4All lo quita antes de
+	// escanear, pero los redactores reciben el texto crudo y sin esto no redactaban.
 	// reUnixUserSubgroup captura en grupo 1 el delimitador previo, en grupo 2 el nucleo (?:/home|/Users)/<user> y en grupo 3 el delimitador posterior.
-	reUnixUserSubgroup = regexp.MustCompile(`(^|[\s"'(=:])((?:/home|/Users)/[A-Za-z0-9._-]+)(/|$|\s|[:"')\]])`)
+	reUnixUserSubgroup = regexp.MustCompile(`(^|[\s"'(=:\x{FEFF}])((?:/home|/Users)/[A-Za-z0-9._-]+)(/|$|\s|[:"')\]])`)
 	reEmailAddress     = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
 )
 

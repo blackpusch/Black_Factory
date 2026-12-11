@@ -3,6 +3,7 @@ package approver
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -459,5 +460,141 @@ func TestReworkRunsInsideTheRing(t *testing.T) {
 	panel(t, b.TaskDir, b.Vault, map[string]string{"quality": "[✅ LGTM]"})
 	if d, err := Decide(b.TaskDir, 0, now); err != nil || d.Verdict != VerdictApprove || d.Cycle != 2 {
 		t.Fatalf("ciclo 2: %+v %v", d, err)
+	}
+}
+
+func setManifestMaturity(t *testing.T, taskDir, maturity string) {
+	t.Helper()
+	var man builder.Manifest
+	raw, err := os.ReadFile(filepath.Join(taskDir, "build.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &man); err != nil {
+		t.Fatal(err)
+	}
+	man.Maturity = maturity
+	js, _ := json.Marshal(man)
+	if err := os.WriteFile(filepath.Join(taskDir, "build.json"), js, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMaturityBetaAndImmutability(t *testing.T) {
+	t.Parallel()
+	if BlockingFor("P1", "beta") || !BlockingFor("P0", "beta") || !BlockingFor("P1", "prod") || !BlockingFor("P0", "prod") {
+		t.Fatal("BlockingFor no cumple la política beta/prod")
+	}
+
+	b := buildtest.Built(t, buildtest.Options{
+		Files:  map[string]string{"src/a.go": "package a\n"},
+		Covers: []string{"src/"},
+	})
+	setManifestMaturity(t, b.TaskDir, "beta")
+
+	// En beta, un P1 sin P0 aprueba la tarea, registrando el P1 en Notes y ledger.json.
+	panel(t, b.TaskDir, b.Vault, map[string]string{
+		"quality": "- [P1] src/a.go:1 — caso borde menor — falta check nil",
+	})
+	d, err := Decide(b.TaskDir, 0, now)
+	if err != nil || d.Verdict != VerdictApprove || d.Maturity != "beta" {
+		t.Fatalf("beta con P1 debe aprobar: %+v %v", d, err)
+	}
+	if len(d.Blocking) != 0 || len(d.Notes) != 1 || d.Notes[0].Severity != "P1" {
+		t.Fatalf("beta debe mover P1 a Notes: blocking=%+v notes=%+v", d.Blocking, d.Notes)
+	}
+	cfgRaw, _ := os.ReadFile(filepath.Join(b.TaskDir, "cycle", "config.json"))
+	if !strings.Contains(string(cfgRaw), `"maturity": "beta"`) {
+		t.Fatalf("cycle/config.json debe fijar maturity beta: %s", cfgRaw)
+	}
+	ledRaw, _ := os.ReadFile(filepath.Join(b.TaskDir, "cycle", "ledger.json"))
+	if !strings.Contains(string(ledRaw), "F-001") {
+		t.Fatalf("ledger.json debe registrar el P1: %s", ledRaw)
+	}
+
+	// Intentar cambiar maturity a prod en ciclo 2 debe fallar.
+	b.CloseActive(t, func(wt string) { os.WriteFile(filepath.Join(wt, "src", "a.go"), []byte("package a\n// v2\n"), 0o644) })
+	setManifestMaturity(t, b.TaskDir, "prod")
+	panel(t, b.TaskDir, b.Vault, map[string]string{"quality": "[✅ LGTM]"})
+	if _, err := Decide(b.TaskDir, 0, now); err == nil || !strings.Contains(err.Error(), "madurez") {
+		t.Fatalf("cambiar maturity en ciclo 2 debe devolver error: %v", err)
+	}
+}
+
+func TestDeltaGateAntiSpiralCycle2(t *testing.T) {
+	t.Parallel()
+	var aLines, bLines []string
+	for i := 1; i <= 40; i++ {
+		aLines = append(aLines, fmt.Sprintf("// a %d", i))
+	}
+	for i := 1; i <= 100; i++ {
+		bLines = append(bLines, fmt.Sprintf("// b %d", i))
+	}
+	b := buildtest.Built(t, buildtest.Options{
+		Files: map[string]string{
+			"src/a.go": strings.Join(aLines, "\n") + "\n",
+			"src/b.go": strings.Join(bLines, "\n") + "\n",
+		},
+		Covers: []string{"src/"},
+	})
+
+	// Ciclo 1: P1 en src/a.go:15 (F-001) y P1 en src/b.go:80 (F-002).
+	panel(t, b.TaskDir, b.Vault, map[string]string{
+		"quality": "- [P1] src/a.go:15 — bug a — fallo en a\n- [P1] src/b.go:80 — bug b previo — fallo en b",
+	})
+	d1, err := Decide(b.TaskDir, 3, now)
+	if err != nil || d1.Verdict != VerdictRework || d1.Cycle != 1 {
+		t.Fatalf("ciclo 1: %+v %v", d1, err)
+	}
+
+	// Rework: solo toca src/a.go líneas 10..20.
+	if _, err := builder.Rework(b.TaskDir, now); err != nil {
+		t.Fatal(err)
+	}
+	b.CloseActive(t, func(wt string) {
+		aLines[14] = "// a 15 fixed"
+		os.WriteFile(filepath.Join(wt, "src", "a.go"), []byte(strings.Join(aLines, "\n")+"\n"), 0o644)
+	})
+	if _, err := builder.Evidence(b.TaskDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Caso A: P1 NUEVO en src/b.go:80 (fuera de delta y distinto al F-002 previo) -> se degrada a Notes y APRUEBA.
+	panel(t, b.TaskDir, b.Vault, map[string]string{
+		"quality": "- [P1] src/b.go:80 — hallazgo completamente distinto — otro escenario",
+	})
+	d2a, err := Evaluate(b.TaskDir, 0)
+	if err != nil || d2a.Verdict != VerdictApprove || len(d2a.Blocking) != 0 || len(d2a.Notes) != 1 {
+		t.Fatalf("P1 nuevo fuera de delta debe degradarse y aprobar: %+v %v", d2a, err)
+	}
+	if !strings.Contains(d2a.Notes[0].Summary, "[fuera-de-delta-ciclo-2]") {
+		t.Fatalf("nota degradada debe llevar etiqueta [fuera-de-delta-ciclo-2]: %+v", d2a.Notes[0])
+	}
+
+	// Caso B: P0 NUEVO en src/b.go:80 -> NUNCA se degrada, bloquea.
+	panel(t, b.TaskDir, b.Vault, map[string]string{
+		"quality": "- [P0] src/b.go:80 — fallo crítico nuevo — crash en producción",
+	})
+	d2b, err := Evaluate(b.TaskDir, 0)
+	if err != nil || d2b.Verdict != VerdictRework || len(d2b.Blocking) != 1 {
+		t.Fatalf("P0 nuevo fuera de delta debe seguir bloqueando: %+v %v", d2b, err)
+	}
+
+	// Caso C: P1 NUEVO en src/a.go:30 (dentro de ±15 de la línea 15 modificada) -> bloquea.
+	panel(t, b.TaskDir, b.Vault, map[string]string{
+		"quality": "- [P1] src/a.go:30 — regresión cercana — fallo en línea 30",
+	})
+	d2c, err := Evaluate(b.TaskDir, 0)
+	if err != nil || d2c.Verdict != VerdictRework || len(d2c.Blocking) != 1 {
+		t.Fatalf("P1 nuevo dentro de ±15 líneas del rework debe bloquear: %+v %v", d2c, err)
+	}
+
+	// Caso D: P1 en src/b.go:80 que ya estaba en el ledger del ciclo 1 (citando F-002) -> bloquea.
+	panel(t, b.TaskDir, b.Vault, map[string]string{
+		"quality": "- [P1] src/b.go:80 — F-002: sigue presente — fallo en b",
+	})
+	d2d, err := Evaluate(b.TaskDir, 0)
+	if err != nil || d2d.Verdict != VerdictRework || len(d2d.Blocking) != 1 || d2d.Blocking[0].ID != "F-002" {
+		t.Fatalf("P1 previo del ledger (F-002) debe seguir bloqueando: %+v %v", d2d, err)
 	}
 }

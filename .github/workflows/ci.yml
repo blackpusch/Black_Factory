@@ -3,9 +3,18 @@ name: ci
 on:
   push:
   pull_request:
+  # Bucle de mantenimiento: vulnerabilidades publicadas después del último push
+  # y fuzzing largo, aunque nadie toque el repo. 09:17 UTC = 06:17 en Chile.
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
   test:
@@ -65,3 +74,133 @@ jobs:
           for m in pkg/bfcore GengiSWAP/engine 0_Brain/engine 1_Intake/engine 2_Spec_Writer/engine 3_Builder/engine 4_Revisores/engine 5_Cycle_Approver/engine 6_Filtro_de_Riesgo/engine Orchestrator/engine; do
             (cd "$m" && "$(go env GOPATH)/bin/govulncheck" ./...)
           done
+
+  race:
+    # El detector de carreras necesita cgo; solo Ubuntu (gcc ya instalado).
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 0_Brain/engine/go.mod
+      - name: git identity (tests que crean repos)
+        run: |
+          git config --global user.email ci@example.invalid
+          git config --global user.name ci
+          git config --global init.defaultBranch main
+      - name: go test -race de los diez módulos
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=()
+          for m in pkg/bfcore GengiSWAP/engine 0_Brain/engine 1_Intake/engine 2_Spec_Writer/engine 3_Builder/engine 4_Revisores/engine 5_Cycle_Approver/engine 6_Filtro_de_Riesgo/engine Orchestrator/engine; do
+            echo "::group::$m"
+            (cd "$m" && go test -race -count=1 ./...) || { failed+=("$m"); echo "::error::$m: carrera o test falla"; }
+            echo "::endgroup::"
+          done
+          [ ${#failed[@]} -eq 0 ] || { echo "Módulos con fallos: ${failed[*]}"; exit 1; }
+
+
+  lint:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 0_Brain/engine/go.mod
+      - name: staticcheck de los diez módulos
+        shell: bash
+        run: |
+          set -uo pipefail
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          failed=()
+          for m in pkg/bfcore GengiSWAP/engine 0_Brain/engine 1_Intake/engine 2_Spec_Writer/engine 3_Builder/engine 4_Revisores/engine 5_Cycle_Approver/engine 6_Filtro_de_Riesgo/engine Orchestrator/engine; do
+            echo "::group::$m"
+            (cd "$m" && "$(go env GOPATH)/bin/staticcheck" ./...) || { failed+=("$m"); echo "::error::$m: staticcheck"; }
+            echo "::endgroup::"
+          done
+          [ ${#failed[@]} -eq 0 ] || { echo "Módulos con hallazgos: ${failed[*]}"; exit 1; }
+
+  fuzz-targets:
+    # Descubre todos los Fuzz* del repo: un fuzzer nuevo entra solo al CI.
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        shell: bash
+        run: |
+          set -euo pipefail
+          json=$(grep -rlE --include='*_test.go' '^func Fuzz' . | sort | while read -r f; do
+              dir=$(dirname "${f#./}")
+              grep -oE '^func Fuzz[A-Za-z0-9_]+' "$f" | sed "s#^func #$dir #"
+            done | jq -Rnc '[inputs | split(" ") | {dir: .[0], target: .[1]}]')
+          echo "$json" | jq .
+          echo "matrix=$json" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    # Fuzzing de parsers y guardas (G4, FTD, gate). 5 min por objetivo en cada
+    # push y 15 min en la corrida diaria, todos en paralelo. Un fallo deja la
+    # entrada en testdata/fuzz/: súbela al repo como test de regresión.
+    needs: fuzz-targets
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.fuzz-targets.outputs.matrix) }}
+    name: fuzz (${{ matrix.target }})
+    env:
+      CGO_ENABLED: "0"
+      FUZZTIME: ${{ github.event_name == 'schedule' && '15m' || '5m' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 0_Brain/engine/go.mod
+      - id: cache
+        run: echo "dir=$(go env GOCACHE)/fuzz" >> "$GITHUB_OUTPUT"
+      # El corpus generado se conserva entre corridas: cada una parte de lo ya explorado.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.cache.outputs.dir }}
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-${{ matrix.target }}-
+      - name: go test -fuzz ${{ matrix.target }} (${{ env.FUZZTIME }})
+        working-directory: ${{ matrix.dir }}
+        run: go test -run '^$' -fuzz '^${{ matrix.target }}$' -fuzztime "$FUZZTIME" .
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crasher-${{ matrix.target }}
+          path: ${{ matrix.dir }}/testdata/fuzz/
+
+  reporte:
+    # Si la corrida diaria falla, abre un issue (o comenta el abierto) para no
+    # depender de mirar Actions. Los push ya muestran el rojo en el commit.
+    needs: [test, vulncheck, race, lint, fuzz]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          gh label create mantenimiento --color B60205 --description "Fallo del CI programado" 2>/dev/null || true
+          fallos=$(gh run view "${{ github.run_id }}" --json jobs --jq '[.jobs[] | select(.conclusion=="failure") | "- " + .name] | join("\n")')
+          body=$(printf 'La corrida diaria del CI falló (%s).\n\nJobs con fallo:\n%s\n\nDetalle: %s' "$(date -u +%F)" "$fallos" "$RUN_URL")
+          abierto=$(gh issue list --label mantenimiento --state open --json number --jq '.[0].number // empty')
+          if [ -n "$abierto" ]; then
+            gh issue comment "$abierto" --body "$body"
+          else
+            gh issue create --title "CI diario en rojo" --label mantenimiento --body "$body"
+          fi

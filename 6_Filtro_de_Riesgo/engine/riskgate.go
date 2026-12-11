@@ -22,6 +22,7 @@ import (
 	brain "blackfactory/brain"
 	builder "blackfactory/builder"
 	reviewers "blackfactory/reviewers"
+	ring "gengiswap/ring"
 )
 
 // Rutas.
@@ -153,7 +154,7 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 		widened = coversWidened(man.CoversPaths, covers)
 		covers = man.CoversPaths
 	}
-	r.Reasons, r.OutOfScope = rules(p, covers, cerr)
+	r.Reasons, r.OutOfScope = rulesWithSidecars(p, covers, cerr, man.Sidecars)
 	if len(widened) > 0 {
 		r.Reasons = appendUnique(r.Reasons, "covers_paths ampliado tras build task: "+strings.Join(widened, ", "))
 	}
@@ -161,14 +162,7 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 	if cerr == nil && len(man.CoversPaths) > 0 && len(current) > 0 {
 		var outNow []string
 		for _, f := range p.ChangedFiles {
-			in := false
-			for _, c := range current {
-				if brain.MatchCoverPath(c, f) {
-					in = true
-					break
-				}
-			}
-			if !in && !containsStr(r.OutOfScope, f) {
+			if !inCoverWithSidecars(f, current, man.Sidecars) && !containsStr(r.OutOfScope, f) {
 				outNow = append(outNow, f)
 			}
 		}
@@ -193,6 +187,10 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 // rules aplica las reglas deterministas: devuelve los motivos de HITL y los
 // archivos fuera del alcance del documento.
 func rules(p reviewers.PacketInfo, covers []string, coversErr error) (reasons, outOfScope []string) {
+	return rulesWithSidecars(p, covers, coversErr, nil)
+}
+
+func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error, sidecars []string) (reasons, outOfScope []string) {
 	add := func(s string) { reasons = appendUnique(reasons, s) }
 	if p.Tier >= 2 {
 		add("nivel de riesgo 2: " + strings.Join(p.TierReasons, "; "))
@@ -231,14 +229,7 @@ func rules(p reviewers.PacketInfo, covers []string, coversErr error) (reasons, o
 			add("el documento no declara un alcance acotado (covers_paths)")
 		} else {
 			for _, f := range p.ChangedFiles {
-				in := false
-				for _, c := range covers {
-					if brain.MatchCoverPath(c, f) {
-						in = true
-						break
-					}
-				}
-				if !in {
+				if !inCoverWithSidecars(f, covers, sidecars) {
 					outOfScope = append(outOfScope, f)
 				}
 			}
@@ -250,9 +241,40 @@ func rules(p reviewers.PacketInfo, covers []string, coversErr error) (reasons, o
 	return reasons, outOfScope
 }
 
+func inCoverWithSidecars(f string, covers, sidecars []string) bool {
+	for _, c := range covers {
+		if brain.MatchCoverPath(c, f) {
+			return true
+		}
+	}
+	if reviewers.IsHarnessPath(f) || reDB.MatchString(f) {
+		return false
+	}
+	for _, raw := range sidecars {
+		suf := ring.NormalizeSidecarSuffix(raw)
+		if suf == "" || !strings.HasSuffix(f, suf) {
+			continue
+		}
+		base := strings.TrimSuffix(f, suf)
+		if base == "" || strings.HasSuffix(base, "/") {
+			continue
+		}
+		for _, c := range covers {
+			if brain.MatchCoverPath(c, base) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func samePacket(a, b reviewers.PacketInfo) bool {
 	key := func(p reviewers.PacketInfo) string {
-		js, _ := json.Marshal([]any{p.Base, p.Head, p.DirtyHash, p.Tier, p.TierReasons, p.UI, p.Required,
+		mat := p.Maturity
+		if mat == "" {
+			mat = "prod"
+		}
+		js, _ := json.Marshal([]any{p.Base, p.Head, p.DirtyHash, mat, p.Tier, p.TierReasons, p.UI, p.Required,
 			p.ChangedFiles, p.RiskZones, p.G4Warnings, p.Signals, p.SignalsCapped, p.DiffBytes, p.DiffTruncated})
 		return string(js)
 	}

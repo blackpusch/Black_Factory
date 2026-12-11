@@ -84,10 +84,14 @@ func (s *stringListFlag) Set(val string) error {
 }
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, LocalService{}))
+	os.Exit(runWithInput(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, LocalService{}))
 }
 
 func run(args []string, out, errOut io.Writer, svc BrainService) int {
+	return runWithInput(args, os.Stdin, out, errOut, svc)
+}
+
+func runWithInput(args []string, in io.Reader, out, errOut io.Writer, svc BrainService) int {
 	if svc == nil {
 		svc = LocalService{}
 	}
@@ -120,8 +124,7 @@ func run(args []string, out, errOut io.Writer, svc BrainService) int {
 	case "sign":
 		return cmdSign(rest, out, errOut, svc)
 	case "mcp":
-		fmt.Fprintln(errOut, "error: subcomando 'mcp' reservado para Fase 2 sobre BrainService")
-		return 2
+		return cmdMCP(rest, in, out, errOut, svc)
 	default:
 		printUsage(errOut)
 		fmt.Fprintf(errOut, "error: subcomando desconocido %q\n", sub)
@@ -693,4 +696,5 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  propose     Crea un BrainPatch en _proposals/ sin mutar la boveda")
 	fmt.Fprintln(w, "  apply       Valida y aplica un BrainPatch de forma atomica (--autor-sig para documentos gobernados)")
 	fmt.Fprintln(w, "  sign        Firma una propuesta con clave privada Ed25519 del [AUTOR]")
+	fmt.Fprintln(w, "  mcp         Inicia el servidor MCP (JSON-RPC 2.0 sobre stdio) exponiendo BrainService")
 }

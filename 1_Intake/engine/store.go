@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	bfcore "blackfactory/pkg/bfcore"
 )
 
 // Template es el esqueleto de un WorkItem nuevo. Debe coincidir con
@@ -15,7 +17,8 @@ const Template = `---
 id: "{{ID}}"
 title: "{{TITLE}}"
 type: work_item
-project: black-factory
+project: "{{PROJECT}}"
+maturity: "{{MATURITY}}"
 status: draft
 source: {{SOURCE}}
 created_at: "{{CREATED_AT}}"
@@ -55,7 +58,11 @@ type NewOptions struct {
 	Title   string
 	Request string
 	Source  string // cli | file
-	Now     time.Time
+	// Project es la identidad del proyecto destino: decide qué zonas de riesgo de
+	// 0_Brain aplican. Vacío = desconocido (aplican todas: conservador).
+	Project  string
+	Maturity string // opcional: beta | prod
+	Now      time.Time
 }
 
 // New crea un WorkItem en borrador con el siguiente ID libre del día y devuelve su ruta.
@@ -65,6 +72,12 @@ func New(o NewOptions) (string, error) {
 	}
 	if strings.TrimSpace(o.Request) == "" {
 		return "", fmt.Errorf("la petición está vacía")
+	}
+	maturity := strings.TrimSpace(o.Maturity)
+	if maturity != "" {
+		if err := bfcore.ValidateMaturity(maturity); err != nil {
+			return "", err
+		}
 	}
 	if err := os.MkdirAll(o.Dir, 0o755); err != nil {
 		return "", err
@@ -92,6 +105,8 @@ func New(o NewOptions) (string, error) {
 		"{{ID}}", id,
 		"{{TITLE}}", escapeQuoted(strings.TrimSpace(o.Title)),
 		"{{SOURCE}}", o.Source,
+		"{{PROJECT}}", escapeQuoted(strings.TrimSpace(o.Project)),
+		"{{MATURITY}}", escapeQuoted(maturity),
 		"{{TITLE_H1}}", strings.Join(strings.Fields(o.Title), " "),
 		"{{CREATED_AT}}", o.Now.Format(time.RFC3339),
 		"{{REQUEST}}", fenceLiteral(strings.TrimSpace(o.Request)),
