@@ -268,7 +268,11 @@ func parseSections(body string) map[string]section {
 		}
 		if !isFenced && strings.HasPrefix(t, "## ") {
 			cur = t
-			out[cur] = section{}
+			// Un encabezado repetido acumula: reiniciar ocultaría al gate las
+			// tareas de la primera copia (ListTasks las ve todas).
+			if _, ok := out[cur]; !ok {
+				out[cur] = section{}
+			}
 			continue
 		}
 		if cur == "" {

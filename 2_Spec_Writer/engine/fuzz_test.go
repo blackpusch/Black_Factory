@@ -64,3 +64,12 @@ func FuzzListTasksMatchesGate(f *testing.F) {
 		}
 	})
 }
+
+// Un encabezado repetido no debe esconder tareas abiertas al gate.
+func TestGateDuplicateHeadingKeepsOpenTasks(t *testing.T) {
+	body := "## Checklist\n- [ ] pendiente — prueba\n## Checklist\n- [x] hecha — prueba\n"
+	open, done, _ := parseSections(body)["## Checklist"].tasks()
+	if open != 1 || done != 1 {
+		t.Fatalf("open=%d done=%d, quiero 1 y 1", open, done)
+	}
+}
