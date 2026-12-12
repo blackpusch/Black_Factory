@@ -99,6 +99,7 @@ type Result struct {
 type run struct {
 	o            Options
 	res          Result
+	autoSyncs    int
 	mu           sync.Mutex // eventos desde revisores en paralelo y familias del chef
 	chefFamilies map[string]bool
 }
@@ -876,8 +877,48 @@ func (r *run) integrate(ctx context.Context) (Result, error) {
 		return r.res, fmt.Errorf("gate integrate: %w", err)
 	default:
 		r.res.Stage, r.res.Message = StageNeedsAction, "gate integrate requiere acción: "+strings.Join(in.Actions, "; ")
+		merged, err := r.autoSync(ctx, in)
+		if err != nil {
+			return r.res, err
+		}
+		if merged {
+			r.res.Stage, r.res.Message = StageBuilding, ""
+			if err := r.save(); err != nil {
+				return r.res, err
+			}
+			return r.afterPlan(ctx)
+		}
 	}
 	return r.res, r.save()
+}
+
+func (r *run) autoSync(ctx context.Context, in riskgate.Integration) (bool, error) {
+	if r.autoSyncs > 0 || in.Conflict != "" || len(in.Overlap) == 0 || !in.ChecksPassed {
+		return false, nil
+	}
+	man, err := readManifest(r.res.TaskDir)
+	if err != nil {
+		return false, err
+	}
+	r.autoSyncs++
+	start := time.Now()
+	out, err := exec.CommandContext(ctx, "git", "-C", man.Worktree, "merge", "--no-ff", "--no-edit", "--", r.o.Target).CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		r.res.Message += fmt.Sprintf("; sincronizacion automatica con %s fallo: %s", r.o.Target, detail)
+		// Hay que limpiar la fusión incluso si se canceló el contexto.
+		if abortOut, abortErr := exec.Command("git", "-C", man.Worktree, "merge", "--abort").CombinedOutput(); abortErr != nil {
+			r.res.Message += fmt.Sprintf("; git merge --abort: %v: %s", abortErr, strings.TrimSpace(string(abortOut)))
+		}
+		r.event("6_Filtro_de_Riesgo", "auto-sync", "failed", time.Since(start), map[string]any{"overlap": in.Overlap})
+		return false, nil
+	}
+	r.logf("sincronizacion automatica: %s fusionado en la rama de la tarea; se repiten verificacion, revision y gate", r.o.Target)
+	r.event("6_Filtro_de_Riesgo", "auto-sync", "merged", time.Since(start), map[string]any{"overlap": in.Overlap})
+	return true, nil
 }
 
 // ---------------------------------------------------------------- registro y reanudación

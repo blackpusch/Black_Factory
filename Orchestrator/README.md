@@ -107,6 +107,14 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 - **Integración**: solo por la vía rápida. Sin `--target`, la ejecución
   termina en `ready`; con `--target` hace falta al menos un `--test` (si no,
   termina en `needs-action`, código 3).
+  Si la fusión de prueba termina sin conflicto, hay solapamiento con archivos
+  revisados y pasan las comprobaciones, `bf` intenta la sincronización
+  automática una sola vez por ejecución. Fusiona la rama destino en el worktree
+  de la tarea y, si tiene éxito, repite `build reverify`, la revisión y el gate.
+  Si la fusión de prueba detecta un conflicto o vuelve a haber solapamiento
+  tras la sincronización, la tarea queda en `needs-action`. Si falla el merge
+  automático, `bf` lo aborta y deja la tarea en `needs-action` con la salida
+  de Git y las acciones originales del gate.
 
 ## Identidad del proyecto (`--project`)
 

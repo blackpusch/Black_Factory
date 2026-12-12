@@ -617,6 +617,225 @@ func TestResumeReviewsAgainWhenCodeChangedAfterApproval(t *testing.T) {
 	}
 }
 
+// La tarea añade «dos» al final del archivo. Una vez aprobada, main añade
+// una línea al principio: se solapan los archivos, pero la fusión es limpia.
+func runWithReviewedOverlap(t *testing.T, prefix string, advanceAgain bool, wantStage string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	repo, vault, work := setup(t)
+	agents, rounds := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Target = ""
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageReady || res.Cycles != 1 {
+		t.Fatalf("aprobación inicial: %+v %v\n%s", res, err, log.String())
+	}
+	advance := func(content string) error {
+		if err := os.WriteFile(filepath.Join(repo, "src", "a.txt"), []byte(content), 0o644); err != nil {
+			return err
+		}
+		_, err := gitLines(repo, "commit", "-qam", "actualizar el archivo revisado")
+		return err
+	}
+	if err := advance(prefix + "\nuno\n"); err != nil {
+		t.Fatal(err)
+	}
+	targetCommit := git(t, repo, "rev-parse", "main")
+	if advanceAgain {
+		quality := agents["reviewer:quality"].(MockAgent)
+		review := quality.Fn
+		quality.Fn = func(req AgentRequest) (string, error) {
+			if atomic.LoadInt32(rounds) == 1 {
+				if err := advance("otro avance\n" + prefix + "\nuno\n"); err != nil {
+					return "", err
+				}
+			}
+			return review(req)
+		}
+		agents["reviewer:quality"] = quality
+	}
+	o.Target = "main"
+	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	res, err = Resume(context.Background(), o, rec)
+	if err != nil || res.Stage != wantStage || res.Cycles != 2 || *rounds != 2 {
+		t.Fatalf("esperaba %s en dos rondas: %+v, rondas=%d, err=%v\n%s", wantStage, res, *rounds, err, log.String())
+	}
+	man, err := readManifest(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := git(t, man.Worktree, "rev-parse", "HEAD^2"); got != targetCommit {
+		t.Fatalf("la tarea debe haber fusionado el primer avance de main: %s", got)
+	}
+	raw, err := os.ReadFile(o.Telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var merges, reverifies int
+	for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+		var ev struct {
+			Stage, Actor, Outcome string
+			Overlap               []string
+		}
+		if err := json.Unmarshal(line, &ev); err != nil {
+			t.Fatal(err)
+		}
+		switch ev.Actor {
+		case "auto-sync":
+			if ev.Stage != "6_Filtro_de_Riesgo" || ev.Outcome != "merged" || strings.Join(ev.Overlap, ",") != "src/a.txt" {
+				t.Fatalf("evento de sincronización inesperado: %s", line)
+			}
+			merges++
+		case "reverify":
+			if ev.Outcome == "passed=true" {
+				reverifies++
+			}
+		}
+	}
+	if merges != 1 || reverifies != 2 {
+		t.Fatalf("sincronizaciones=%d, reverificaciones superadas=%d", merges, reverifies)
+	}
+	return git(t, repo, "show", "main:src/a.txt")
+}
+
+func TestAutoSyncIntegratesAfterReview(t *testing.T) {
+	t.Parallel()
+	if got := runWithReviewedOverlap(t, "cero", false, StageIntegrated); got != "cero\nuno\ndos" {
+		t.Fatalf("main debe contener los dos cambios: %q", got)
+	}
+}
+
+func TestAutoSyncStopsOnFailedProjectCheck(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	repo, vault, work := setup(t)
+	agents, rounds := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Target = ""
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageReady {
+		t.Fatalf("aprobación inicial: %+v %v\n%s", res, err, log.String())
+	}
+	man, err := readManifest(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewed := git(t, man.Worktree, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(repo, "src", "a.txt"), []byte("cero\nuno\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "commit", "-qam", "avance sin conflicto")
+	o.Target = "main"
+	// La prueba pasa sobre main, pero falla sobre la fusión con la tarea.
+	o.Tests = []string{"! grep -qx dos src/a.txt"}
+	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	res, err = Resume(context.Background(), o, rec)
+	if err != nil || res.Stage != StageNeedsAction || !strings.Contains(res.Message, "fusiona main en la rama de la tarea") ||
+		!strings.Contains(res.Message, "falla sobre el resultado de la fusión") {
+		t.Fatalf("esperaba needs-action por solapamiento y comprobación fallida: %+v %v\n%s", res, err, log.String())
+	}
+	if git(t, man.Worktree, "rev-parse", "HEAD") != reviewed || *rounds != 1 {
+		t.Fatalf("debe conservarse el commit revisado sin otra ronda: %s", log.String())
+	}
+}
+
+func TestAutoSyncStopsOnSecondOverlap(t *testing.T) {
+	t.Parallel()
+	if got := runWithReviewedOverlap(t, "cero", true, StageNeedsAction); got != "otro avance\ncero\nuno" {
+		t.Fatalf("main debe conservar su segundo avance: %q", got)
+	}
+}
+
+func TestAutoSyncStopsForHITL(t *testing.T) {
+	t.Parallel()
+	// Este encabezado sin clave aparece en el contexto del diff tras el merge
+	// y activa la regla G4 del filtro en la segunda revisión.
+	header := "-----BEGIN RSA " + "PRIVATE KEY-----"
+	if got := runWithReviewedOverlap(t, header, false, StageHITL); got != header+"\nuno" {
+		t.Fatalf("la tarea requiere aprobación humana antes de integrar: %q", got)
+	}
+}
+
+func TestAutoSyncConflict(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Target = ""
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageReady {
+		t.Fatalf("aprobación inicial: %+v %v\n%s", res, err, log.String())
+	}
+	man, err := readManifest(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := git(t, man.Worktree, "rev-parse", "HEAD")
+	// El gate prueba una fusión limpia. Durante sus comprobaciones, main
+	// recibe otro commit que choca con «dos» al final del archivo.
+	file := filepath.Join(repo, "src", "a.txt")
+	if err := os.WriteFile(file, []byte("cero\nuno\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "commit", "-qam", "solapamiento sin conflicto")
+	if err := os.WriteFile(file, []byte("cero\nuno\notro\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "config", "test.destino", repo)
+	t.Setenv("LC_ALL", "C")
+	o.Tests = []string{`git -C "$(git config test.destino)" commit -qam concurrente`}
+	o.Target = "main"
+	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	res, err = Resume(context.Background(), o, rec)
+	if err != nil || res.Stage != StageNeedsAction {
+		t.Fatalf("esperaba needs-action: %+v %v\n%s", res, err, log.String())
+	}
+	reason := "sincronizacion automatica con main fallo: Auto-merging src/a.txt"
+	if !strings.Contains(res.Message, reason) || !strings.Contains(res.Message, "CONFLICT") ||
+		!strings.Contains(res.Message, "fusiona main en la rama de la tarea") {
+		t.Fatalf("faltan la salida del merge o las acciones del gate: %s", res.Message)
+	}
+	mergeHead := git(t, man.Worktree, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD")
+	if _, err := os.Stat(mergeHead); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("MERGE_HEAD debe desaparecer al abortar: %v", err)
+	}
+	if git(t, man.Worktree, "rev-parse", "HEAD") != head || git(t, man.Worktree, "status", "--porcelain") != "" {
+		t.Fatal("la tarea debe conservar el commit revisado y su worktree limpio")
+	}
+	raw, err := os.ReadFile(o.Telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failures int
+	for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+		var ev struct {
+			Stage, Actor, Outcome string
+			Overlap               []string
+		}
+		if err := json.Unmarshal(line, &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Actor == "auto-sync" {
+			if ev.Stage != "6_Filtro_de_Riesgo" || ev.Outcome != "failed" || strings.Join(ev.Overlap, ",") != "src/a.txt" {
+				t.Fatalf("evento de sincronización inesperado: %s", line)
+			}
+			failures++
+		}
+	}
+	if failures != 1 {
+		t.Fatalf("esperaba un evento de sincronización fallida, se registraron %d", failures)
+	}
+}
+
 func TestProjectFromRepo(t *testing.T) {
 	t.Parallel()
 	for repo, want := range map[string]string{
