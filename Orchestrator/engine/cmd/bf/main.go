@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -48,6 +49,37 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	os.Exit(run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+// checkAgents reúne, en orden estable, los agentes que bf check revisa contra
+// el catálogo de su cuenta: los primarios (en el orden de RequiredRoles), todas
+// las cadenas de respaldo (por rol, en orden alfabético) y la retro (si la hay),
+// sin repetir agentes con el mismo Name().
+func checkAgents(agents map[string]orchestrator.Agent, chains map[string][]orchestrator.Agent, retroAgent orchestrator.Agent) []orchestrator.Agent {
+	var list []orchestrator.Agent
+	seen := map[string]bool{}
+	add := func(a orchestrator.Agent) {
+		if a == nil || seen[a.Name()] {
+			return
+		}
+		seen[a.Name()] = true
+		list = append(list, a)
+	}
+	for _, r := range orchestrator.RequiredRoles {
+		add(agents[r])
+	}
+	roles := make([]string, 0, len(chains))
+	for r := range chains {
+		roles = append(roles, r)
+	}
+	sort.Strings(roles)
+	for _, r := range roles {
+		for _, fb := range chains[r] {
+			add(fb)
+		}
+	}
+	add(retroAgent)
+	return list
 }
 
 func usage(w io.Writer) {
@@ -289,10 +321,13 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 				b.Binary, b.Built.Format("2006-01-02 15:04"), b.Source, b.Edited.Format("2006-01-02 15:04"))
 		}
 		provs := orchestrator.ProvidersWithChains(fallbackChains, agents)
+		var retroAgent orchestrator.Agent
 		if ra, err := orchestrator.BuildRoleAgent(cfg, "retro", "intake"); err == nil {
+			retroAgent = ra
 			provs = orchestrator.ProvidersWithChains(fallbackChains, map[string]orchestrator.Agent{"retro": ra}, agents)
 		}
 		findings := append(orchestrator.AuditEnv(os.Environ()), orchestrator.AuditUserConfig("", provs)...)
+		findings = append(findings, orchestrator.CheckModelCatalogs(checkAgents(agents, fallbackChains, retroAgent), orchestrator.ListAgyModels)...)
 		warn, risk := orchestrator.PrintAudit(out, findings)
 		if *strict && warn+risk+len(stale) > 0 {
 			fmt.Fprintf(errOut, "--strict: %d aviso(s) y %d riesgo(s) en la configuración de usuario, %d binario(s) desactualizado(s)\n", warn, risk, len(stale))

@@ -120,10 +120,18 @@ func (a CLIAgent) Family() string {
 
 // Name identifica al agente en los registros.
 func (a CLIAgent) Name() string {
-	if a.Model != "" {
-		return a.Provider + ":" + a.Model
+	name := a.Provider
+	// La cuenta (un envoltorio del binario con otro HOME, por ejemplo) se
+	// distingue por la base del binario cuando no coincide con el proveedor.
+	if a.Binary != "" {
+		if base := filepath.Base(a.Binary); base != "" && base != a.Provider {
+			name += "[" + base + "]"
+		}
 	}
-	return a.Provider
+	if a.Model != "" {
+		return name + ":" + a.Model
+	}
+	return name
 }
 
 // command construye la invocación no interactiva de cada CLI. El prompt va

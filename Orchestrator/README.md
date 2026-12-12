@@ -45,6 +45,26 @@ paquete con ID, ciclos, filtro de riesgo).
   del sistema operativo (`agyMaxPrompt`), `CLIAgent.Run` lo vuelca a un archivo
   temporal `.bf-prompt-*.tmp` dentro del directorio de trabajo y lo limpia al
   terminar la invocación.
+- **Cuentas distinguibles**: el nombre de un agente (el que aparece en los
+  registros `[bf]`, en el actor de la telemetría y en la salida de `bf check`)
+  es `<provider>:<model>` (o `<provider>`). Si `binary` no está vacío y su base
+  (`filepath.Base`) es distinta del proveedor, por ejemplo un ejecutable
+  envoltorio de una segunda cuenta con otro `HOME`, el nombre incluye la cuenta:
+  `<provider>[<base>]:<model>` (o `<provider>[<base>]` sin modelo). Ejemplo:
+  `"provider":"agy","binary":"/x/agy-cuenta2","model":"gemini-4-hydrogen-high"`
+  se muestra como `agy[agy-cuenta2]:gemini-4-hydrogen-high`. Un binario cuya base
+  es el proveedor (`/usr/bin/agy`) no cambia el nombre.
+- **Catálogo de modelos de cada cuenta agy**: `bf check` ejecuta
+  `<binary> models` (no gasta tokens; tiempo límite de 30 s) una sola vez por
+  binario distinto y comprueba que el modelo de cada agente `agy` con `model`
+  está en el catálogo de su cuenta. Revisa los primarios, todas las cadenas de
+  respaldo y la retro, sin repetir agentes con el mismo nombre. Un modelo que la
+  cuenta no ofrece da un `[riesgo] <provider>[<base>]:<model> · catalogo` con la
+  lista de modelos ofrecidos; si el catálogo no se puede leer, da un `[aviso]`
+  con el error. Estos hallazgos se suman a los de la auditoría del entorno y de
+  la configuración de usuario, así que `bf check --strict` sale con error ante un
+  modelo fuera de catálogo. No se comprueban los catálogos de claude ni codex, y
+  `bf run` no cambia.
 - `effort` (codex, agy) fija el nivel de razonamiento.
 
 ## Consumo, cuota y timeouts

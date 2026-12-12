@@ -1514,6 +1514,26 @@ printf '{"status":"OK","response":"leidos:%s","model":"gemini-3.8-flash-high","u
 	}
 }
 
+func TestCLIAgentNameIncludesAccount(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		desc  string
+		agent CLIAgent
+		want  string
+	}{
+		{"sin binario", CLIAgent{Provider: "agy", Model: "gemini-4-hydrogen-high"}, "agy:gemini-4-hydrogen-high"},
+		{"binario igual al proveedor", CLIAgent{Provider: "agy", Binary: "agy", Model: "gemini-4-hydrogen-high"}, "agy:gemini-4-hydrogen-high"},
+		{"ruta cuya base es el proveedor", CLIAgent{Provider: "agy", Binary: "/usr/bin/agy", Model: "gemini-4-hydrogen-high"}, "agy:gemini-4-hydrogen-high"},
+		{"binario envoltorio", CLIAgent{Provider: "agy", Binary: "/x/agy-cuenta2", Model: "gemini-4-hydrogen-high"}, "agy[agy-cuenta2]:gemini-4-hydrogen-high"},
+		{"envoltorio sin modelo", CLIAgent{Provider: "agy", Binary: "/x/agy-cuenta2"}, "agy[agy-cuenta2]"},
+	}
+	for _, c := range cases {
+		if got := c.agent.Name(); got != c.want {
+			t.Errorf("%s: Name() = %q, se esperaba %q", c.desc, got, c.want)
+		}
+	}
+}
+
 func TestParseOutputHardeningObjectErrorsAndNoise(t *testing.T) {
 	t.Parallel()
 	// 1) agy con ruido previo en stdout y "error" como objeto JSON con cuota 429.

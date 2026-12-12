@@ -79,7 +79,12 @@ func TestCLICheckAndFallbackViability(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("bf check válido falló (%d): %s", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "respaldo: claude:claude-opus-5-5 (anthropic)") || !strings.Contains(out.String(), "OK: los revisores no comparten familia") {
+	// El binario stub no se llama como el proveedor: Name() incluye la cuenta.
+	stubBase := "stub-cli"
+	if runtime.GOOS == "windows" {
+		stubBase += ".cmd"
+	}
+	if !strings.Contains(out.String(), "respaldo: claude["+stubBase+"]:claude-opus-5-5 (anthropic)") || !strings.Contains(out.String(), "OK: los revisores no comparten familia") {
 		t.Fatalf("salida de bf check incompleta:\n%s", out.String())
 	}
 
@@ -90,6 +95,91 @@ func TestCLICheckAndFallbackViability(t *testing.T) {
 	code = run(context.Background(), []string{"check", "--config", badCfg, "--telemetry", filepath.Join(t.TempDir(), "events.jsonl")}, strings.NewReader(""), &out, &errOut)
 	if code != exitError || !strings.Contains(errOut.String(), "reviewer:security") {
 		t.Fatalf("bf check debía rechazar fallback inviable del chef: code=%d err=%q", code, errOut.String())
+	}
+}
+
+// writeCatalogConfig escribe un models.json cuyos primarios son claude/codex
+// (con un binario stub) y cuyo respaldo de reviewer:quality es agy con un
+// envoltorio falso «agy-cuenta2» que lista solo listedModel; el respaldo pide
+// configuredModel.
+func writeCatalogConfig(t *testing.T, dir, listedModel, configuredModel string) string {
+	t.Helper()
+	stub := filepath.Join(dir, "stub-cli")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agy := filepath.Join(dir, "agy-cuenta2")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = models ]; then\n" +
+		"  echo 'Fetching available models...'\n" +
+		"  echo ''\n" +
+		"  printf '" + listedModel + "\\tGemini Hydrogen High\\n'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(agy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := `{
+  "roles": {
+    "intake":            {"provider":"claude","model":"claude-sonnet-5-5","binary":"` + stub + `","timeout_minutes":15},
+    "spec":              {"provider":"claude","model":"claude-opus-5-5","binary":"` + stub + `","timeout_minutes":15},
+    "prep":              {"provider":"claude","model":"claude-opus-5-5","binary":"` + stub + `","timeout_minutes":15},
+    "chef":              {"provider":"codex","model":"gpt-6.2-astra","binary":"` + stub + `","timeout_minutes":25},
+    "reviewer:security": {"provider":"claude","model":"claude-opus-5-5","binary":"` + stub + `","timeout_minutes":15},
+    "reviewer:quality":  {"provider":"claude","model":"claude-opus-5-5","binary":"` + stub + `","timeout_minutes":15,
+                          "fallbacks":[{"provider":"agy","model":"` + configuredModel + `","binary":"` + agy + `","timeout_minutes":15}]},
+    "reviewer:ux":       {"provider":"claude","model":"claude-opus-5-5","binary":"` + stub + `","timeout_minutes":15},
+    "reviewer:ui":       {"provider":"claude","model":"claude-opus-5-5","binary":"` + stub + `","timeout_minutes":15}
+  },
+  "enforce_distinct_reviewer_family": true
+}`
+	cfgPath := filepath.Join(dir, "models.json")
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return cfgPath
+}
+
+func TestCLICheckModelCatalogOfFallbackAccount(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("el envoltorio falso de agy es un script de sh")
+	}
+	const want = "agy[agy-cuenta2]:gemini-4-neon-high"
+	cfg := writeCatalogConfig(t, t.TempDir(), "gemini-4-hydrogen-high", "gemini-4-neon-high")
+
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{"check", "--config", cfg, "--telemetry", filepath.Join(t.TempDir(), "events.jsonl")}, strings.NewReader(""), &out, &errOut)
+	if code != exitOK {
+		t.Fatalf("bf check sin --strict debía salir con exitOK (%d), obtuvo %d: %s", exitOK, code, errOut.String())
+	}
+	riskLine := ""
+	for _, l := range strings.Split(out.String(), "\n") {
+		if strings.Contains(l, "["+orchestrator.AuditRisk+"] "+want+" · catalogo:") {
+			riskLine = l
+		}
+	}
+	if riskLine == "" || !strings.Contains(riskLine, "gemini-4-hydrogen-high") {
+		t.Fatalf("bf check no muestra el riesgo de catálogo de %s con lo que ofrece la cuenta:\n%s", want, out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	code = run(context.Background(), []string{"check", "--strict", "--config", cfg, "--telemetry", filepath.Join(t.TempDir(), "events.jsonl")}, strings.NewReader(""), &out, &errOut)
+	if code != exitError || !strings.Contains(out.String(), want) || !strings.Contains(errOut.String(), "--strict") {
+		t.Fatalf("bf check --strict debía salir con exitError por el modelo fuera de catálogo: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	// Con el modelo que la cuenta sí ofrece, no hay hallazgo de catálogo.
+	okCfg := writeCatalogConfig(t, t.TempDir(), "gemini-4-hydrogen-high", "gemini-4-hydrogen-high")
+	out.Reset()
+	errOut.Reset()
+	if code := run(context.Background(), []string{"check", "--config", okCfg, "--telemetry", filepath.Join(t.TempDir(), "events.jsonl")}, strings.NewReader(""), &out, &errOut); code != exitOK {
+		t.Fatalf("bf check con modelo en catálogo falló (%d): %s", code, errOut.String())
+	}
+	if strings.Contains(out.String(), "catalogo") {
+		t.Fatalf("bf check no debía dar hallazgos de catálogo con un modelo ofrecido:\n%s", out.String())
 	}
 }
 
