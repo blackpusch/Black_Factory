@@ -58,6 +58,7 @@ type PacketInfo struct {
 	Worktree      string                 `json:"worktree"`
 	Branch        string                 `json:"branch"`
 	Base          string                 `json:"base"`
+	EffectiveBase string                 `json:"effective_base,omitempty"` // segundo padre del último merge de la rama destino; solo si difiere de Base
 	Head          string                 `json:"head"`
 	DirtyHash     string                 `json:"dirty_hash"` // huella de lo no commiteado (incluido el contenido de archivos nuevos)
 	Maturity      string                 `json:"maturity,omitempty"`
@@ -111,11 +112,109 @@ func readManifest(taskDir string) (builder.Manifest, error) {
 }
 
 type snap struct {
-	base, head, diff, dirty string
-	files                   []string
+	base, effBase, head, diff, dirty string
+	files                            []string
 }
 
-// snapshot toma la foto del worktree respecto al commit base fijado al crear la tarea.
+// ErrMergeInRange indica que entre el HEAD del ciclo anterior y el actual hay
+// un commit de merge (por ejemplo, se fusionó la rama destino): el diff
+// incremental incluiría código ajeno y no sirve para acotar la ronda.
+var ErrMergeInRange = errors.New("hay un merge entre el HEAD del ciclo anterior y el actual: el diff incremental no es fiable")
+
+// effectiveBase devuelve la base del diff: el segundo padre del merge más
+// reciente de la cadena de primer padre en base..head, si desciende de base y
+// es código de la rama destino (ver targetTips); si no, base.
+//
+// El segundo padre lo elige quien construye en el worktree: un merge de una
+// rama propia (no de la rama destino) ocultaría su código a la revisión, a G4,
+// a las zonas de riesgo y a la compuerta de 6_Filtro_de_Riesgo. Ante cualquier
+// duda se usa base (más código revisado, nunca menos).
+func effectiveBase(man builder.Manifest, base, head string) (string, error) {
+	worktree := man.Worktree
+	merge, err := git(worktree, "rev-list", "--first-parent", "--merges", "-n", "1", base+".."+head)
+	if err != nil {
+		return "", err
+	}
+	if merge = strings.TrimSpace(merge); merge == "" {
+		return base, nil
+	}
+	parent, err := git(worktree, "rev-parse", "--verify", "-q", merge+"^2")
+	if err != nil || strings.TrimSpace(parent) == "" {
+		return base, nil
+	}
+	parent = strings.TrimSpace(parent)
+	if parent == base {
+		return base, nil
+	}
+	if _, err := git(worktree, "merge-base", "--is-ancestor", base, parent); err != nil {
+		return base, nil
+	}
+	for _, tip := range targetTips(man) {
+		// La rama destino debe contener P y no contener el propio merge: si ya
+		// lo contiene (p. ej. tras integrar la tarea), no avala nada.
+		if _, err := git(man.Repo, "merge-base", "--is-ancestor", merge, tip); err == nil {
+			continue
+		}
+		if _, err := git(man.Repo, "merge-base", "--is-ancestor", parent, tip); err == nil {
+			return parent, nil
+		}
+	}
+	return base, nil
+}
+
+// targetTips devuelve las puntas que representan la rama destino: la rama
+// activa del checkout principal (man.Repo) y su upstream, si lo tiene. Nunca
+// la rama de la tarea ni el propio worktree; sin repositorio principal
+// identificable devuelve nil (y la base efectiva no se aplica).
+func targetTips(man builder.Manifest) []string {
+	if strings.TrimSpace(man.Repo) == "" {
+		return nil
+	}
+	repoTop, err := git(man.Repo, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return nil
+	}
+	if wtTop, err := git(man.Worktree, "rev-parse", "--show-toplevel"); err != nil || sameDir(repoTop, wtTop) {
+		return nil
+	}
+	ref, err := git(man.Repo, "symbolic-ref", "-q", "HEAD")
+	if err != nil || !strings.HasPrefix(ref, "refs/heads/") {
+		return nil // HEAD separado: no hay rama destino que avale el merge
+	}
+	taskRefs := map[string]bool{}
+	if b := strings.TrimSpace(man.Branch); b != "" {
+		taskRefs["refs/heads/"+strings.TrimPrefix(b, "refs/heads/")] = true
+	}
+	if wtRef, err := git(man.Worktree, "symbolic-ref", "-q", "HEAD"); err == nil {
+		taskRefs[strings.TrimSpace(wtRef)] = true
+	}
+	if taskRefs[ref] {
+		return nil
+	}
+	var tips []string
+	if tip, err := git(man.Repo, "rev-parse", "--verify", "-q", ref+"^{commit}"); err == nil {
+		tips = append(tips, strings.TrimSpace(tip))
+	}
+	if up, err := git(man.Repo, "rev-parse", "--symbolic-full-name", ref+"@{upstream}"); err == nil && strings.HasPrefix(up, "refs/remotes/") {
+		if tip, err := git(man.Repo, "rev-parse", "--verify", "-q", up+"^{commit}"); err == nil {
+			tips = append(tips, strings.TrimSpace(tip))
+		}
+	}
+	return tips
+}
+
+func sameDir(a, b string) bool {
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return filepath.Clean(ra) == filepath.Clean(rb)
+}
+
+// snapshot toma la foto del worktree respecto a la base efectiva: el commit
+// base fijado al crear la tarea o, si después se fusionó la rama destino, la
+// punta de la rama destino que entró en ese merge.
 func snapshot(man builder.Manifest) (snap, error) {
 	var s snap
 	var err error
@@ -126,8 +225,11 @@ func snapshot(man builder.Manifest) (snap, error) {
 	if _, err := git(man.Worktree, "merge-base", "--is-ancestor", s.base, s.head); err != nil {
 		return s, fmt.Errorf("base_commit %s no es antecesor del HEAD del worktree", short(s.base))
 	}
+	if s.effBase, err = effectiveBase(man, s.base, s.head); err != nil {
+		return s, err
+	}
 	// -z: rutas sin comillas ni escapes; --no-renames: un renombrado cuenta origen y destino.
-	names, err := git(man.Worktree, "diff", "--name-only", "-z", "--no-renames", s.base)
+	names, err := git(man.Worktree, "diff", "--name-only", "-z", "--no-renames", s.effBase)
 	if err != nil {
 		return s, err
 	}
@@ -150,7 +252,7 @@ func snapshot(man builder.Manifest) (snap, error) {
 		}
 	}
 	sort.Strings(s.files)
-	if s.diff, err = git(man.Worktree, "diff", "--no-renames", s.base); err != nil {
+	if s.diff, err = git(man.Worktree, "diff", "--no-renames", s.effBase); err != nil {
 		return s, err
 	}
 	// Contenido de los archivos nuevos: entra en el diff (y en G4) y en la huella.
@@ -360,9 +462,13 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 		}
 	}
 	absVault, _ := filepath.Abs(vault)
+	effBase := ""
+	if s.effBase != s.base {
+		effBase = s.effBase
+	}
 	info := PacketInfo{
 		TaskDir: taskDir, Doc: man.Doc, Project: project, Vault: absVault, Worktree: man.Worktree, Branch: man.Branch,
-		Base: s.base, Head: s.head, DirtyHash: s.dirty,
+		Base: s.base, EffectiveBase: effBase, Head: s.head, DirtyHash: s.dirty,
 		Maturity: maturity, PrevCycleHead: prevHead, ReworkRanges: reworkRanges,
 		Tier: tier, TierReasons: reasons, UI: ui, Required: required, ChangedFiles: s.files, RiskZones: zones, G4Warnings: g4, Signals: signals, SignalsCapped: capped,
 		DiffBytes: len(s.diff), DiffTruncated: len(s.diff) > MaxDiffBytes, CreatedAt: now.Format(time.RFC3339),
@@ -374,6 +480,9 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Paquete de revisión\n\n")
 	fmt.Fprintf(&b, "- Documento aprobado: %s\n- Worktree: %s (rama %s)\n- Base: %s · HEAD: %s\n", p.Doc, p.Worktree, p.Branch, short(p.Base), short(p.Head))
+	if p.EffectiveBase != "" {
+		fmt.Fprintf(&b, "- Base efectiva: %s (rama destino fusionada)\n", short(p.EffectiveBase))
+	}
 	if p.Project != "" {
 		fmt.Fprintf(&b, "- Proyecto: `%s` (sus zonas de riesgo y las globales)\n", p.Project)
 	}
@@ -427,8 +536,12 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 	b.WriteString("\n## Evidencia de gengis\n\n")
 	b.WriteString(evidenceSummary(taskDir))
 	if p.DiffTruncated {
+		diffBase := p.Base
+		if p.EffectiveBase != "" {
+			diffBase = p.EffectiveBase
+		}
 		fmt.Fprintf(&b, "\n## Diff (base..worktree)\n\n**El diff ocupa %d bytes y supera el límite de %d: no se incluye.** Revisa cada archivo de la lista directamente en el worktree (`git -C %s diff %s -- <archivo>`). Un LGTM exige haber revisado todos.\n",
-			p.DiffBytes, MaxDiffBytes, p.Worktree, short(p.Base))
+			p.DiffBytes, MaxDiffBytes, p.Worktree, short(diffBase))
 		return b.String()
 	}
 	fence := "~~~"
@@ -561,10 +674,18 @@ func lastHistoryEntry(taskDir string) (int, string) {
 
 // DiffRanges calcula el diff incremental -U0 --no-renames entre prevHead y HEAD
 // en worktree, devolviendo los rangos de líneas modificadas por archivo y el
-// diff incremental completo.
+// diff incremental completo. Si en prevHead..HEAD hay algún commit de merge
+// devuelve ErrMergeInRange: ese diff traería código ajeno a la tarea.
 func DiffRanges(worktree, prevHead string) (map[string][]LineRange, string, error) {
 	if strings.TrimSpace(worktree) == "" || strings.TrimSpace(prevHead) == "" {
 		return nil, "", nil
+	}
+	merges, err := git(worktree, "rev-list", "--merges", prevHead+"..HEAD")
+	if err != nil {
+		return nil, "", err
+	}
+	if strings.TrimSpace(merges) != "" {
+		return nil, "", ErrMergeInRange
 	}
 	u0, err := git(worktree, "diff", "-U0", "--no-renames", prevHead+"..HEAD")
 	if err != nil {
@@ -624,9 +745,16 @@ func reworkScopeSection(p PacketInfo, taskDir string) string {
 	}
 	nextCycle := lastCycle + 1
 	var b strings.Builder
+	_, incDiff, incErr := DiffRanges(p.Worktree, prevHead)
+	mergeInCycle := errors.Is(incErr, ErrMergeInRange)
 	fmt.Fprintf(&b, "\n## Alcance de esta ronda (Verificación de Rework — Ciclo %d)\n\n", nextCycle)
-	fmt.Fprintf(&b, "Ronda de verificación respecto al ciclo %d (`%s..%s`). Audita **únicamente** la resolución de los hallazgos abiertos/reabiertos del registro previo y posibles regresiones introducidas por este diff incremental. No abras nuevos `P1` sobre código no tocado que ya superó la ronda anterior.\n\n",
-		lastCycle, short(prevHead), short(p.Head))
+	if mergeInCycle {
+		fmt.Fprintf(&b, "Ronda completa: la rama destino se fusionó después del ciclo %d. No hay diff incremental fiable (`%s..%s` contiene un merge): revisa el diff completo contra la base efectiva y verifica además la resolución de los hallazgos abiertos/reabiertos del registro previo.\n\n",
+			lastCycle, short(prevHead), short(p.Head))
+	} else {
+		fmt.Fprintf(&b, "Ronda de verificación respecto al ciclo %d (`%s..%s`). Audita **únicamente** la resolución de los hallazgos abiertos/reabiertos del registro previo y posibles regresiones introducidas por este diff incremental. No abras nuevos `P1` sobre código no tocado que ya superó la ronda anterior.\n\n",
+			lastCycle, short(prevHead), short(p.Head))
+	}
 
 	var led struct {
 		Items []struct {
@@ -669,6 +797,10 @@ func reworkScopeSection(p PacketInfo, taskDir string) string {
 		}
 	}
 
+	if mergeInCycle {
+		return b.String()
+	}
+
 	if len(p.ReworkRanges) > 0 {
 		b.WriteString("### Rangos modificados en el rework\n\n")
 		files := make([]string, 0, len(p.ReworkRanges))
@@ -690,7 +822,7 @@ func reworkScopeSection(p PacketInfo, taskDir string) string {
 		b.WriteString("\n")
 	}
 
-	if _, incDiff, err := DiffRanges(p.Worktree, prevHead); err == nil && strings.TrimSpace(incDiff) != "" {
+	if incErr == nil && strings.TrimSpace(incDiff) != "" {
 		if len(incDiff) > MaxDiffBytes {
 			fmt.Fprintf(&b, "### Diff incremental (%s..%s)\n\nEl diff incremental ocupa %d bytes (supera %d): revísalo en el worktree con `git -C %s diff %s..%s`.\n",
 				short(prevHead), short(p.Head), len(incDiff), MaxDiffBytes, p.Worktree, short(prevHead), short(p.Head))

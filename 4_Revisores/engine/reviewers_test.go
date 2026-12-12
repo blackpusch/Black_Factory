@@ -2,6 +2,7 @@ package reviewers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -697,6 +698,235 @@ func TestPacketMaturityAndReworkDelta(t *testing.T) {
 	} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("packet.md no contiene %q:\n%s", want, md)
+		}
+	}
+}
+
+func revParse(t *testing.T, dir, rev string) string {
+	t.Helper()
+	out, err := exec.Command("git", "-C", dir, "rev-parse", rev).Output()
+	if err != nil {
+		t.Fatalf("git rev-parse %s: %v", rev, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// advanceTargetAndMerge hace avanzar la rama destino (el checkout del repo
+// principal) con y.go y la fusiona en la rama de la tarea. Devuelve la punta
+// de la rama destino que entra en el merge.
+func advanceTargetAndMerge(t *testing.T, task, wt string) string {
+	t.Helper()
+	man, err := readManifest(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(man.Repo, "y.go"), []byte("package y // YCONTENT otra tarea\n"), 0o644)
+	runGit(t, man.Repo, "add", "-A")
+	runGit(t, man.Repo, "commit", "-qm", "otra tarea integrada: Y")
+	target := revParse(t, man.Repo, "HEAD")
+	runGit(t, wt, "merge", "-q", "--no-ff", "--no-edit", target)
+	return target
+}
+
+func TestPacketEffectiveBaseAfterMergingTarget(t *testing.T) {
+	t.Parallel()
+	task, wt := fixture(t, map[string]string{"x.go": "package x // XCONTENT\n"})
+	vault := emptyVault(t)
+	man, _ := readManifest(task)
+
+	// Sin merges: la base sigue siendo BaseCommit y no hay línea de base efectiva.
+	p0, err := Packet(task, vault, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md0, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	if p0.Base != man.BaseCommit || p0.EffectiveBase != "" || strings.Contains(string(md0), "Base efectiva") {
+		t.Fatalf("sin merges la base debe ser BaseCommit sin base efectiva: base=%q eff=%q", p0.Base, p0.EffectiveBase)
+	}
+
+	target := advanceTargetAndMerge(t, task, wt)
+	p, err := Packet(task, vault, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.ChangedFiles) != 1 || p.ChangedFiles[0] != "x.go" {
+		t.Fatalf("tras fusionar la rama destino solo deben listarse los archivos de la tarea: %v", p.ChangedFiles)
+	}
+	if p.Base != man.BaseCommit || p.EffectiveBase != target {
+		t.Fatalf("base=%q eff=%q; esperado base=%q eff=%q", p.Base, p.EffectiveBase, man.BaseCommit, target)
+	}
+	mdRaw, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	md := string(mdRaw)
+	if strings.Contains(md, "YCONTENT") || strings.Contains(md, "b/y.go") {
+		t.Fatalf("el diff no debe traer el código de la rama destino:\n%s", md)
+	}
+	if !strings.Contains(md, "XCONTENT") {
+		t.Fatalf("el diff debe traer el código de la tarea:\n%s", md)
+	}
+	if want := "Base efectiva: " + short(target) + " (rama destino fusionada)"; !strings.Contains(md, want) {
+		t.Fatalf("packet.md no contiene %q:\n%s", want, md)
+	}
+	// El paquete sigue vigente para submit (misma foto).
+	if err := current(task, p); err != nil {
+		t.Fatalf("el paquete recién generado debe estar vigente: %v", err)
+	}
+}
+
+// TestPacketEffectiveBaseIgnoresMergeOfOwnBranch: un merge cuyo segundo padre
+// desciende de BaseCommit pero no es de la rama destino (una rama creada desde
+// el worktree) no cambia la base: su código se revisa, pasa por G4 y sube el
+// nivel de riesgo.
+func TestPacketEffectiveBaseIgnoresMergeOfOwnBranch(t *testing.T) {
+	t.Parallel()
+	task, wt := fixture(t, map[string]string{"x.go": "package x // XCONTENT\n"})
+	man, _ := readManifest(task)
+
+	runGit(t, wt, "checkout", "-q", "-b", "bf/x-side", man.BaseCommit)
+	os.MkdirAll(filepath.Join(wt, "src", "auth"), 0o755)
+	os.WriteFile(filepath.Join(wt, "src", "auth", "evil.go"), []byte("package auth // EVILCONTENT\nvar dsn = \"postgres://admin:hunter2@db:5432/app\"\n"), 0o644)
+	runGit(t, wt, "add", "-A")
+	runGit(t, wt, "commit", "-qm", "rama propia")
+	side := revParse(t, wt, "HEAD")
+	runGit(t, wt, "checkout", "-q", "bf/x")
+	runGit(t, wt, "merge", "-q", "--no-ff", "--no-edit", side)
+
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.EffectiveBase != "" || p.Base != man.BaseCommit {
+		t.Fatalf("un merge de una rama que no es la destino no debe dar base efectiva: base=%q eff=%q", p.Base, p.EffectiveBase)
+	}
+	if strings.Join(p.ChangedFiles, ",") != "src/auth/evil.go,x.go" {
+		t.Fatalf("el código de la rama fusionada debe listarse: %v", p.ChangedFiles)
+	}
+	if p.Tier != 2 || len(p.G4Warnings) == 0 {
+		t.Fatalf("el código de la rama fusionada debe pasar por G4 y el nivel de riesgo: tier=%d g4=%v", p.Tier, p.G4Warnings)
+	}
+	mdRaw, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	md := string(mdRaw)
+	if !strings.Contains(md, "EVILCONTENT") || strings.Contains(md, "Base efectiva") {
+		t.Fatalf("el diff debe traer el código de la rama fusionada y no mostrar base efectiva:\n%s", md)
+	}
+}
+
+// TestPacketEffectiveBaseRequiresTargetBranch: la base efectiva solo se aplica
+// si la rama destino del checkout principal contiene el segundo padre y no
+// contiene el merge; con una rama destino que ya trae el merge, o con el
+// checkout principal en HEAD separado, la base vuelve a ser BaseCommit.
+func TestPacketEffectiveBaseRequiresTargetBranch(t *testing.T) {
+	t.Parallel()
+	t.Run("destino ya contiene el merge", func(t *testing.T) {
+		t.Parallel()
+		task, wt := fixture(t, map[string]string{"x.go": "package x // XCONTENT\n"})
+		man, _ := readManifest(task)
+		advanceTargetAndMerge(t, task, wt)
+		runGit(t, man.Repo, "merge", "-q", "--ff-only", "bf/x")
+		p, err := Packet(task, emptyVault(t), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.EffectiveBase != "" || strings.Join(p.ChangedFiles, ",") != "x.go,y.go" {
+			t.Fatalf("eff=%q files=%v; esperado sin base efectiva y base..worktree completo", p.EffectiveBase, p.ChangedFiles)
+		}
+	})
+	t.Run("checkout principal en HEAD separado", func(t *testing.T) {
+		t.Parallel()
+		task, wt := fixture(t, map[string]string{"x.go": "package x // XCONTENT\n"})
+		man, _ := readManifest(task)
+		advanceTargetAndMerge(t, task, wt)
+		runGit(t, man.Repo, "checkout", "-q", "--detach")
+		p, err := Packet(task, emptyVault(t), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.EffectiveBase != "" || strings.Join(p.ChangedFiles, ",") != "x.go,y.go" {
+			t.Fatalf("eff=%q files=%v; esperado sin base efectiva", p.EffectiveBase, p.ChangedFiles)
+		}
+	})
+	t.Run("sin repositorio principal", func(t *testing.T) {
+		t.Parallel()
+		task, wt := fixture(t, map[string]string{"x.go": "package x // XCONTENT\n"})
+		man, _ := readManifest(task)
+		advanceTargetAndMerge(t, task, wt)
+		man.Repo = ""
+		js, _ := json.Marshal(man)
+		os.WriteFile(filepath.Join(task, "build.json"), js, 0o644)
+		p, err := Packet(task, emptyVault(t), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.EffectiveBase != "" {
+			t.Fatalf("sin man.Repo no hay rama destino que avale el merge: eff=%q", p.EffectiveBase)
+		}
+	})
+}
+
+func TestDiffRangesErrMergeInRange(t *testing.T) {
+	t.Parallel()
+	task, wt := fixture(t, map[string]string{"a.go": "line 1\nline 2\nline 3\n"})
+	prevHead := revParse(t, wt, "HEAD")
+
+	// Sin merge: rangos como hoy.
+	os.WriteFile(filepath.Join(wt, "a.go"), []byte("line 1\nline 2 fixed\nline 3\n"), 0o644)
+	runGit(t, wt, "add", "-A")
+	runGit(t, wt, "commit", "-qm", "rework")
+	ranges, inc, err := DiffRanges(wt, prevHead)
+	if err != nil {
+		t.Fatalf("sin merge no debe haber error: %v", err)
+	}
+	if got := ranges["a.go"]; len(got) != 1 || got[0] != (LineRange{Start: 2, End: 2}) {
+		t.Fatalf("rangos sin merge: %+v", ranges)
+	}
+	if !strings.Contains(inc, "line 2 fixed") {
+		t.Fatalf("diff incremental sin merge:\n%s", inc)
+	}
+
+	// Con merge en prevHead..HEAD: ErrMergeInRange, sin rangos ni diff.
+	advanceTargetAndMerge(t, task, wt)
+	ranges, inc, err = DiffRanges(wt, prevHead)
+	if !errors.Is(err, ErrMergeInRange) {
+		t.Fatalf("con merge en el rango se esperaba ErrMergeInRange, got %v", err)
+	}
+	if ranges != nil || inc != "" {
+		t.Fatalf("con merge no debe devolver rangos ni diff: %+v %q", ranges, inc)
+	}
+}
+
+func TestPacketFullRoundAfterMergeInCycle(t *testing.T) {
+	t.Parallel()
+	task, wt := fixture(t, map[string]string{"a.go": "package a // ACONTENT\n"})
+	head1 := revParse(t, wt, "HEAD")
+	os.MkdirAll(filepath.Join(task, "cycle"), 0o755)
+	os.WriteFile(filepath.Join(task, "cycle", "history.json"), []byte(fmt.Sprintf(`[{"cycle":1,"head":%q,"verdict":"REWORK","max_cycles":3}]`, head1)), 0o644)
+	os.WriteFile(filepath.Join(task, "cycle", "ledger.json"), []byte(`{"next":2,"items":[{"id":"F-001","observations":[{"cycle":1,"severity":"P1","file":"a.go","line":1,"summary":"bug"}]}]}`), 0o644)
+
+	advanceTargetAndMerge(t, task, wt)
+	os.WriteFile(filepath.Join(wt, "a.go"), []byte("package a // ACONTENT fixed\n"), 0o644)
+	runGit(t, wt, "add", "-A")
+	runGit(t, wt, "commit", "-qm", "rework c01")
+
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.PrevCycleHead != head1 || len(p.ReworkRanges) != 0 {
+		t.Fatalf("con merge en el ciclo no debe haber rangos: prev=%q ranges=%+v", p.PrevCycleHead, p.ReworkRanges)
+	}
+	mdRaw, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	md := string(mdRaw)
+	for _, want := range []string{
+		"Ronda completa: la rama destino se fusionó después del ciclo 1",
+		"F-001 [P1] a.go:1 (abierto)",
+		"Base efectiva: ",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("packet.md no contiene %q:\n%s", want, md)
+		}
+	}
+	for _, unwanted := range []string{"### Diff incremental", "### Rangos modificados en el rework", "YCONTENT"} {
+		if strings.Contains(md, unwanted) {
+			t.Fatalf("packet.md no debe contener %q:\n%s", unwanted, md)
 		}
 	}
 }

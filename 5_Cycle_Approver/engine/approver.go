@@ -653,7 +653,13 @@ func applyDeltaGate(d *Decision, prevLedger Ledger, h []Entry, p reviewers.Packe
 			}
 		}
 		if prevHead != "" && strings.TrimSpace(p.Worktree) != "" {
-			if r, _, err := reviewers.DiffRanges(p.Worktree, prevHead); err == nil {
+			r, _, err := reviewers.DiffRanges(p.Worktree, prevHead)
+			if errors.Is(err, reviewers.ErrMergeInRange) {
+				// La rama destino se fusionó en el ciclo: la ronda es completa
+				// y ningún hallazgo se degrada por estar fuera de delta.
+				return
+			}
+			if err == nil {
 				reworkRanges = r
 			}
 		}
