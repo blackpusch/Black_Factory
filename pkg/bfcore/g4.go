@@ -35,6 +35,41 @@ type G4RuleDef struct {
 	Tier    G4Tier
 	Re      *regexp.Regexp
 	Message string
+
+	// Ignore, si no es nil, descarta coincidencias concretas de Re: la regla solo
+	// marca una linea si alguna coincidencia no queda descartada.
+	Ignore func(match string) bool
+}
+
+// matches indica si la regla marca la linea, descartando coincidencia a coincidencia
+// las que Ignore excluye.
+func (r G4RuleDef) matches(line string) bool {
+	if r.Ignore == nil {
+		return r.Re.MatchString(line)
+	}
+	for _, m := range r.Re.FindAllString(line, -1) {
+		if !r.Ignore(m) {
+			return true
+		}
+	}
+	return false
+}
+
+// isExampleEmail indica si el correo usa un dominio reservado de ejemplo (RFC 2606/6761):
+// example.com, example.org, example.net (y sus subdominios) o un dominio bajo .invalid o .test.
+// El TLD .example no se excluye.
+func isExampleEmail(email string) bool {
+	at := strings.LastIndex(email, "@")
+	if at < 0 {
+		return false
+	}
+	domain := strings.ToLower(email[at+1:])
+	for _, d := range []string{"example.com", "example.org", "example.net"} {
+		if domain == d || strings.HasSuffix(domain, "."+d) {
+			return true
+		}
+	}
+	return strings.HasSuffix(domain, ".invalid") || strings.HasSuffix(domain, ".test")
 }
 
 var (
@@ -113,6 +148,7 @@ var g4Rules = []G4RuleDef{
 		Tier:    Tier2Environmental,
 		Re:      reEmailAddress,
 		Message: "correo electronico sensible detectado (G4)",
+		Ignore:  isExampleEmail,
 	},
 }
 
@@ -150,7 +186,7 @@ func ScanTier1(field, text string, strictG4 bool) []G4Finding {
 			if rule.Name == "literal_private_key" && matchedPEM {
 				continue
 			}
-			if rule.Re.MatchString(line) {
+			if rule.matches(line) {
 				if rule.Name == "pem_private_key" {
 					matchedPEM = true
 				}

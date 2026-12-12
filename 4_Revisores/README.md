@@ -49,6 +49,42 @@ formato conocido. Se guardan como máximo 3 señales por tipo y archivo (200 en
 total); si se recorta, el paquete lo dice. Los patrones son deliberadamente
 amplios: un falso positivo cuesta una revisión de seguridad, no un fallo.
 
+La señal «ejecución de comandos o código» cubre, además de `eval(`,
+`child_process`, `subprocess.`, `os.system(` y similares, cualquier mención de
+`exec.Command`, `exec.CommandContext` o `exec.LookPath`, sea una llamada
+(`exec.CommandContext(ctx, …)`) o una referencia sin llamada
+(`var f = exec.CommandContext`). También cubre la línea de import de `os/exec`
+(con o sin alias), `syscall.Exec`, `syscall.ForkExec` y `os.StartProcess`. Así,
+un envoltorio nuevo que lanza procesos se detecta donde se define. Las llamadas
+a envoltorios que ya existen en el repositorio no se detectan.
+
+**Pruebas (`IsTestPath`, `InTest`).** `IsTestPath(ruta)` dice si un archivo es
+una prueba: termina en `_test.go`, `_test.py`, `.test.<ext>` o `.spec.<ext>`
+(`js`, `jsx`, `ts`, `tsx`, `mjs`, `cjs`), su nombre empieza por `test_` y
+termina en `.py`, o alguna de sus carpetas se llama `testdata`, `fixtures`,
+`fixture`, `tests`, `test` o `__tests__`. Nada más cuenta como prueba. Cada
+señal lleva `in_test` (`InTest`). Cuando es verdadero, su motivo y su línea en
+`packet.md` terminan en ` [prueba]`. Es solo una anotación: no cambia el nivel,
+los revisores obligatorios ni los límites.
+
+### Avisos G4 por archivo (`G4Hits`)
+
+G4 se aplica línea a línea al diff (`ScanG4Diff`, sobre las reglas de
+`bfcore.ScanG4All`). Las líneas añadidas y las de contexto se sitúan con la
+ruta y la línea nuevas, y las eliminadas con la ruta y la línea de la versión
+anterior. El contexto también se escanea: un secreto que llega al fusionar la
+rama destino solo aparece como contexto y debe seguir llevando a HITL. Las
+cabeceras del diff (`diff --git`, `---`, `+++`, `index`, `@@`…) no se escanean.
+La documentación sí se escanea: G4 se aplica a todo.
+
+`packet.json` guarda cada aviso en `g4_hits` (`G4Hits`: `file`, `line`,
+`message`, `in_test`). `g4_warnings` (`G4Warnings`) se conserva por
+compatibilidad y se construye a partir de `G4Hits` con el formato
+`<archivo>:<linea>: <mensaje>`, más ` [prueba]` si el aviso está en una prueba.
+El motivo G4 del nivel sigue contando avisos. `packet.md` muestra ` [prueba]`
+junto a cada señal y a cada aviso G4 en pruebas. 6_Filtro_de_Riesgo compara
+`G4Hits` al comprobar que `packet.json` corresponde al estado real.
+
 Si el diff toca la interfaz (html, css, jsx, tsx, vue, svelte, plantillas o
 `components/`), se añaden `ux` y `ui`.
 

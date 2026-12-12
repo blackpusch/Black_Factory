@@ -20,7 +20,6 @@ import (
 	"strings"
 	"time"
 
-	brain "blackfactory/brain"
 	builder "blackfactory/builder"
 	intake "blackfactory/intake"
 	bfcore "blackfactory/pkg/bfcore"
@@ -71,6 +70,7 @@ type PacketInfo struct {
 	ChangedFiles  []string               `json:"changed_files"`
 	RiskZones     []string               `json:"risk_zones"`
 	G4Warnings    []string               `json:"g4_warnings,omitempty"`
+	G4Hits        []G4Hit                `json:"g4_hits,omitempty"`
 	Signals       []Signal               `json:"signals,omitempty"` // operaciones sensibles en líneas añadidas
 	SignalsCapped bool                   `json:"signals_capped,omitempty"`
 	DiffBytes     int                    `json:"diff_bytes"`
@@ -441,9 +441,12 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 	}
 	project := DocProject(man.Doc)
 	zones := intake.MatchRiskZones(rz, project, s.files)
+	// G4 por archivo y línea; G4Warnings se conserva (compatibilidad) y se
+	// construye desde G4Hits.
+	g4Hits := ScanG4Diff(s.diff)
 	var g4 []string
-	for _, v := range brain.ScanG4("diff", s.diff) {
-		g4 = append(g4, fmt.Sprintf("línea %d del diff: %s", v.Line, v.Message))
+	for _, h := range g4Hits {
+		g4 = append(g4, h.String())
 	}
 	signals, capped := ScanSignals(s.diff)
 	tier, reasons, ui, required := classify(s.files, zones, g4, signals)
@@ -470,7 +473,7 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 		TaskDir: taskDir, Doc: man.Doc, Project: project, Vault: absVault, Worktree: man.Worktree, Branch: man.Branch,
 		Base: s.base, EffectiveBase: effBase, Head: s.head, DirtyHash: s.dirty,
 		Maturity: maturity, PrevCycleHead: prevHead, ReworkRanges: reworkRanges,
-		Tier: tier, TierReasons: reasons, UI: ui, Required: required, ChangedFiles: s.files, RiskZones: zones, G4Warnings: g4, Signals: signals, SignalsCapped: capped,
+		Tier: tier, TierReasons: reasons, UI: ui, Required: required, ChangedFiles: s.files, RiskZones: zones, G4Warnings: g4, G4Hits: g4Hits, Signals: signals, SignalsCapped: capped,
 		DiffBytes: len(s.diff), DiffTruncated: len(s.diff) > MaxDiffBytes, CreatedAt: now.Format(time.RFC3339),
 	}
 	return info, s.diff, nil
@@ -508,7 +511,11 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 			if sg.Removed {
 				kind += ", ELIMINADA: línea de la versión anterior"
 			}
-			fmt.Fprintf(&b, "- %s:%d (%s): `%s`\n", sg.File, sg.Line, kind, strings.ReplaceAll(sg.Text, "`", "'"))
+			suffix := ""
+			if sg.InTest {
+				suffix = " [prueba]"
+			}
+			fmt.Fprintf(&b, "- %s:%d (%s): `%s`%s\n", sg.File, sg.Line, kind, strings.ReplaceAll(sg.Text, "`", "'"), suffix)
 		}
 		if p.SignalsCapped {
 			fmt.Fprintf(&b, "- … hay más señales sin listar (máximo %d por tipo y archivo, %d en total): revisa el diff completo\n", MaxSignalsPerKindFile, MaxSignals)
@@ -516,6 +523,8 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 	}
 	if len(p.G4Warnings) > 0 {
 		b.WriteString("\n## Avisos G4\n\n")
+		// G4Warnings se construye desde G4Hits ("<archivo>:<linea>: <mensaje>",
+		// más " [prueba]" si el aviso está en una prueba).
 		for _, w := range p.G4Warnings {
 			fmt.Fprintf(&b, "- %s\n", w)
 		}

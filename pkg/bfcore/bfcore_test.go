@@ -59,7 +59,7 @@ func TestG4AllRulesAndTier1Classification(t *testing.T) {
 	}
 
 	// Tier 2 vectors should NOT trigger ScanTier1 when strictG4 == false, but MUST trigger when strictG4 == true
-	tier2Line := `En C:\` + `Users\jdoe\app.go o /home/` + `alice/main.go por jdoe` + `@example.com`
+	tier2Line := `En C:\` + `Users\jdoe\app.go o /home/` + `alice/main.go por jdoe` + `@corp.org`
 	if hits := ScanTier1("description", tier2Line, false); len(hits) != 0 {
 		t.Fatalf("ScanTier1(strictG4=false) no debia disparar sobre reglas Tier 2: %+v", hits)
 	}

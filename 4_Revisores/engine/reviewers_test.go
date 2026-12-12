@@ -930,3 +930,92 @@ func TestPacketFullRoundAfterMergeInCycle(t *testing.T) {
 		}
 	}
 }
+
+// G4Hits sitúa cada aviso en su archivo y línea; G4Warnings se construye desde
+// G4Hits como "<archivo>:<linea>: <mensaje>[ prueba]" y packet.md marca con
+// " [prueba]" las señales y los avisos G4 que están en pruebas.
+func TestPacketG4HitsAndTestAnnotations(t *testing.T) {
+	t.Parallel()
+	secret := `var dsn = "postgres://admin:` + `hunter2@db:5432/app"` + "\n"
+	task, _ := fixture(t, map[string]string{
+		"src/conf.go":      "package src\n" + secret,
+		"src/conf_test.go": "package src\n" + secret,
+		"src/run_test.go":  "package src\n\nvar _ = exec.Command(\"ls\")\n",
+	})
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Tier != 2 || len(p.G4Hits) == 0 || len(p.G4Warnings) != len(p.G4Hits) {
+		t.Fatalf("G4Hits y G4Warnings deben ir a la par: tier=%d hits=%+v warnings=%v", p.Tier, p.G4Hits, p.G4Warnings)
+	}
+	var inCode, inTest bool
+	for i, h := range p.G4Hits {
+		if h.Line != 2 {
+			t.Fatalf("el secreto está en la línea 2 de su archivo: %+v", h)
+		}
+		want := fmt.Sprintf("%s:%d: %s", h.File, h.Line, h.Message)
+		switch h.File {
+		case "src/conf.go":
+			inCode = true
+			if h.InTest {
+				t.Fatalf("src/conf.go no es una prueba: %+v", h)
+			}
+		case "src/conf_test.go":
+			inTest = true
+			if !h.InTest {
+				t.Fatalf("src/conf_test.go es una prueba: %+v", h)
+			}
+			want += " [prueba]"
+		default:
+			t.Fatalf("aviso G4 en un archivo inesperado: %+v", h)
+		}
+		if p.G4Warnings[i] != want {
+			t.Fatalf("formato de G4Warnings: %q, esperado %q", p.G4Warnings[i], want)
+		}
+	}
+	if !inCode || !inTest {
+		t.Fatalf("faltan avisos G4 en el código o en la prueba: %+v", p.G4Hits)
+	}
+	if !containsReason(p.TierReasons, fmt.Sprintf("posibles datos sensibles en el diff (G4): %d", len(p.G4Warnings))) {
+		t.Fatalf("el motivo G4 sigue contando avisos: %v", p.TierReasons)
+	}
+	mdRaw, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	md := string(mdRaw)
+	for _, w := range p.G4Warnings {
+		if !strings.Contains(md, "- "+w+"\n") {
+			t.Fatalf("packet.md debe listar el aviso G4 %q:\n%s", w, md)
+		}
+	}
+	var sigInTest bool
+	for _, sg := range p.Signals {
+		if sg.File == "src/run_test.go" && sg.Kind == "ejecución de comandos o código" {
+			sigInTest = sg.InTest
+		}
+	}
+	if !sigInTest {
+		t.Fatalf("la señal de src/run_test.go debe llevar InTest: %+v", p.Signals)
+	}
+	if !strings.Contains(md, "- src/run_test.go:3 (ejecución de comandos o código): `var _ = exec.Command(\"ls\")` [prueba]\n") {
+		t.Fatalf("packet.md debe marcar con [prueba] la señal en pruebas:\n%s", md)
+	}
+	raw, err := os.ReadFile(filepath.Join(task, "review", "packet.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var js struct {
+		G4Hits []G4Hit `json:"g4_hits"`
+	}
+	if err := json.Unmarshal(raw, &js); err != nil || len(js.G4Hits) != len(p.G4Hits) {
+		t.Fatalf("packet.json debe incluir g4_hits: %v %s", err, raw)
+	}
+}
+
+func containsReason(reasons []string, want string) bool {
+	for _, r := range reasons {
+		if r == want {
+			return true
+		}
+	}
+	return false
+}

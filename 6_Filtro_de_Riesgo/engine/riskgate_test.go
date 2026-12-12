@@ -421,3 +421,44 @@ func TestBlackfactoryJSONForcesHITL(t *testing.T) {
 		t.Fatalf("modificar .blackfactory.json debe forzar Tier 2 y HITL: %+v", r)
 	}
 }
+
+// Dos paquetes que solo difieren en G4Hits no son el mismo: alterar los avisos
+// G4 por archivo en packet.json debe notarse.
+func TestSamePacketIncludesG4Hits(t *testing.T) {
+	t.Parallel()
+	base := reviewers.PacketInfo{}
+	base.Base = "abc"
+	base.Head = "def"
+	base.DirtyHash = "h"
+	base.Tier = 2
+	base.TierReasons = []string{"posibles datos sensibles en el diff (G4): 1"}
+	base.ChangedFiles = []string{"src/a.go"}
+	base.G4Warnings = []string{"src/a.go:3: aviso"}
+	base.G4Hits = []reviewers.G4Hit{{File: "src/a.go", Line: 3, Message: "aviso"}}
+	same := base
+	same.G4Hits = append([]reviewers.G4Hit(nil), base.G4Hits...)
+	if !samePacket(base, same) {
+		t.Fatal("dos paquetes idénticos deben ser iguales para samePacket")
+	}
+	variants := []struct {
+		name   string
+		mutate func(p *reviewers.PacketInfo)
+	}{
+		{"in_test", func(p *reviewers.PacketInfo) { p.G4Hits[0].InTest = true }},
+		{"line", func(p *reviewers.PacketInfo) { p.G4Hits[0].Line = 4 }},
+		{"file", func(p *reviewers.PacketInfo) { p.G4Hits[0].File = "src/b.go" }},
+		{"message", func(p *reviewers.PacketInfo) { p.G4Hits[0].Message = "otro" }},
+		{"nil", func(p *reviewers.PacketInfo) { p.G4Hits = nil }},
+		{"extra", func(p *reviewers.PacketInfo) {
+			p.G4Hits = append(p.G4Hits, reviewers.G4Hit{File: "src/c.go", Line: 1, Message: "aviso"})
+		}},
+	}
+	for _, v := range variants {
+		other := base
+		other.G4Hits = append([]reviewers.G4Hit(nil), base.G4Hits...)
+		v.mutate(&other)
+		if samePacket(base, other) {
+			t.Errorf("%s: dos paquetes que solo difieren en G4Hits no deben ser iguales para samePacket", v.name)
+		}
+	}
+}
