@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	builder "blackfactory/builder"
@@ -480,6 +482,30 @@ type prepAnswer struct {
 	Chunks map[string]prepChunk `json:"chunks"`
 }
 
+func withProjectTests(a prepAnswer, tests []string) prepAnswer {
+	a.Chunks = maps.Clone(a.Chunks)
+	for id, chunk := range a.Chunks {
+		if !strings.HasSuffix(id, "_integracion") {
+			continue
+		}
+		chunk.Verify = slices.Clone(chunk.Verify)
+		seen := make(map[string]bool, len(chunk.Verify))
+		for _, cmd := range chunk.Verify {
+			seen[strings.TrimSpace(cmd)] = true
+		}
+		for _, test := range tests {
+			cmd := strings.TrimSpace(test)
+			if cmd == "" || strings.Contains(cmd, "`") || seen[cmd] {
+				continue
+			}
+			chunk.Verify = append(chunk.Verify, cmd)
+			seen[cmd] = true
+		}
+		a.Chunks[id] = chunk
+	}
+	return a
+}
+
 func joinCmds(cmds []string) (string, error) {
 	var q []string
 	for _, c := range cmds {
@@ -562,6 +588,11 @@ Reglas: cada verificación debe seguir saliendo con 0 al terminar TODA la tarea 
 	for _, f := range files {
 		originals[f], _ = os.ReadFile(f)
 	}
+	for _, t := range r.o.Tests {
+		if strings.Contains(t, "`") {
+			r.logf("aviso: la prueba del proyecto %q tiene acentos graves y no entra en el chunk de integracion; se sigue ejecutando en gate integrate", t)
+		}
+	}
 	feedback := ""
 	for attempt := 0; ; attempt++ {
 		for f, raw := range originals { // cada intento parte de la plantilla
@@ -574,7 +605,7 @@ Reglas: cada verificación debe seguir saliendo con 0 al terminar TODA la tarea 
 		var a prepAnswer
 		if err := extractJSON(out, &a); err != nil {
 			feedback = "\n\nTu respuesta no era el JSON pedido (" + err.Error() + ")."
-		} else if err := applyPrep(taskDir, a); err != nil {
+		} else if err := applyPrep(taskDir, withProjectTests(a, r.o.Tests)); err != nil {
 			feedback = "\n\nNo se pudo aplicar tu respuesta: " + err.Error()
 		} else if issues := builder.Ready(taskDir); len(issues) == 0 {
 			r.event("3_Builder", "prep", "ready", 0, nil)

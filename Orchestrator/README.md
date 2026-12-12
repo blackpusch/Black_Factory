@@ -69,6 +69,17 @@ paquete con ID, ciclos, filtro de riesgo).
   un chunk ya no se cumple sobre el HEAD final, se detiene antes de gastar
   revisores.
 
+El chunk de integración (el que `3_Builder` crea con un ID terminado en
+`_integracion`) incluye en su verificación las pruebas del proyecto que llegan
+por `--test`. Tras la respuesta del Preparador, `bf` las añade de forma
+determinista (sin depender del modelo) y sin duplicar las que ya estén. Así una
+regresión en otro paquete aparece dentro del anillo como feedback de QA y el
+Chef la corrige en un reintento, en vez de descubrirse al final. Coste: esas
+pruebas se ejecutan tres veces, en el QA de ese chunk, en `build reverify` y en
+`gate integrate`. Una prueba que contiene un acento grave no se puede incrustar
+en el chunk: se omite con un aviso en el registro y sigue ejecutándose en
+`gate integrate`. Sin `--test`, los chunks no cambian.
+
 ## Uso
 
 ```bash

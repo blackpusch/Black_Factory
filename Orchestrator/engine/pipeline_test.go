@@ -186,6 +186,60 @@ func TestRunEndToEndWithRework(t *testing.T) {
 	}
 }
 
+func TestRunProjectTestsInIntegrationChunk(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	const simple = "test -s src/a.txt"
+	const loop = `for line in uno dos; do grep -qx "$line" src/a.txt || exit 1; done`
+	const skipped = "test -n `pwd`"
+	const taskChunk = "# Chunk 01: Añadir la línea dos\n\n" +
+		"- *Descripción:* Añadir la línea dos\n" +
+		"- *Criterio de aceptación:* el archivo contiene dos\n" +
+		"- *Verificación:* `grep -q dos src/a.txt`\n" +
+		"- *Comprobación roja:* `grep -q dos src/a.txt`\n" +
+		"- *Prueba de que puede fallar:* sin la línea, grep sale con 1\n"
+	const integrationChunk = "# Chunk 02: Integración: suite completa y revisión del alcance\n\n" +
+		"- *Descripción:* Integración: suite completa y revisión del alcance\n" +
+		"- *Criterio de aceptación:* Suite completa en verde y solo archivos de «Puede modificar» cambiados respecto a la rama base\n" +
+		"- *Verificación:* `test -f src/a.txt`%s\n" +
+		"- *Prueba de que puede fallar:* sin el archivo, test sale con 1\n"
+	for _, tc := range []struct {
+		name, extra string
+		tests       []string
+	}{
+		{name: "sin --test"},
+		{name: "con --test", tests: []string{simple, loop, skipped}, extra: " ; `" + simple + "` ; `" + loop + "`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, vault, work := setup(t)
+			agents, _ := mockFactory(t, "FTD", false)
+			var log bytes.Buffer
+			o := opts(repo, vault, work, agents, &log)
+			o.Target = ""
+			o.Tests = tc.tests
+			res, err := Run(context.Background(), o)
+			if err != nil || res.Stage != StageReady {
+				t.Fatalf("%+v %v\n%s", res, err, log.String())
+			}
+			for id, want := range map[string]string{"01_anadir-la-linea-dos": taskChunk, "02_integracion": fmt.Sprintf(integrationChunk, tc.extra)} {
+				got, err := os.ReadFile(filepath.Join(res.TaskDir, "chunks", id+".md"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != want {
+					t.Errorf("%s.md:\n%s\nesperado:\n%s", id, got, want)
+				}
+			}
+			warning := fmt.Sprintf("aviso: la prueba del proyecto %q tiene acentos graves y no entra en el chunk de integracion; se sigue ejecutando en gate integrate", skipped)
+			if strings.Contains(log.String(), warning) != (len(tc.tests) > 0) {
+				t.Errorf("aviso inesperado o ausente:\n%s", log.String())
+			}
+		})
+	}
+}
+
 func TestRunStopsOnConsulta(t *testing.T) {
 	t.Parallel()
 	repo, vault, work := setup(t)
@@ -509,6 +563,10 @@ func TestFamilyFollowsModel(t *testing.T) {
 	}
 }
 
+// Los acentos graves reservan esta prueba para gate integrate. Pasa en la base
+// y falla al añadir «dos», una vez que el panel ya ha aprobado el cambio.
+const failingGateTest = "test \"`cat src/a.txt`\" = uno"
+
 // bf resume desde una parada en la integración no repite los revisores si la
 // aprobación del ciclo sigue valiendo para el código actual.
 func TestResumeFromIntegrationSkipsReviewersWhileApprovalHolds(t *testing.T) {
@@ -536,7 +594,7 @@ func TestResumeFromIntegrationSkipsReviewersWhileApprovalHolds(t *testing.T) {
 	}
 	var log bytes.Buffer
 	o := opts(repo, vault, work, agents, &log)
-	o.Tests = []string{"false"} // la prueba del proyecto falla: parada en la integración
+	o.Tests = []string{failingGateTest}
 	res, err := Run(context.Background(), o)
 	if err != nil || res.Stage != StageNeedsAction {
 		t.Fatalf("%+v %v\n%s", res, err, log.String())
@@ -586,7 +644,7 @@ func TestResumeReviewsAgainWhenCodeChangedAfterApproval(t *testing.T) {
 	}
 	var log bytes.Buffer
 	o := opts(repo, vault, work, agents, &log)
-	o.Tests = []string{"false"}
+	o.Tests = []string{failingGateTest}
 	res, err := Run(context.Background(), o)
 	if err != nil || res.Stage != StageNeedsAction {
 		t.Fatalf("%+v %v\n%s", res, err, log.String())
