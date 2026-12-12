@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"sort"
 	"strings"
 )
 
@@ -28,7 +29,19 @@ type ProjectConfig struct {
 	Formatters      []FormatterRule `json:"formatters,omitempty"`
 	Sidecars        []string        `json:"sidecars,omitempty"`
 	IgnoreGenerated []string        `json:"ignore_generated,omitempty"`
+
+	// Levels asigna patrones de covers_paths (semantica de MatchCoverPath) a los
+	// niveles de riesgo "A", "C" y "D". El nivel "B" es el resto y no se declara.
+	Levels map[string][]string `json:"levels,omitempty"`
 }
+
+// Niveles de riesgo por ruta declarables en ProjectConfig.Levels.
+const (
+	LevelA = "A"
+	LevelB = "B"
+	LevelC = "C"
+	LevelD = "D"
+)
 
 var forbiddenShellInterpreters = map[string]bool{
 	"sh":         true,
@@ -166,7 +179,85 @@ func normalizeAndValidateProjectConfig(cfg ProjectConfig) (ProjectConfig, error)
 		}
 	}
 
+	if len(cfg.Levels) > 0 {
+		levels, err := normalizeAndValidateLevels(cfg.Levels)
+		if err != nil {
+			return ProjectConfig{}, err
+		}
+		out.Levels = levels
+	}
+
 	return out, nil
+}
+
+// normalizeAndValidateLevels acepta solo las claves "A", "C" y "D", rechaza patrones
+// vacios (o que no designan ninguna ruta) y, solo en "A", patrones que abarcan todo el repo.
+func normalizeAndValidateLevels(in map[string][]string) (map[string][]string, error) {
+	out := make(map[string][]string, len(in))
+	for _, key := range sortedLevelKeys(in) {
+		switch key {
+		case LevelA, LevelC, LevelD:
+		default:
+			return nil, fmt.Errorf("levels: clave %q no permitida (solo %q, %q o %q; %q es el resto y no se declara)", key, LevelA, LevelC, LevelD, LevelB)
+		}
+		pats := in[key]
+		norm := make([]string, 0, len(pats))
+		for i, raw := range pats {
+			p := strings.TrimSpace(raw)
+			if err := validateConfigPattern(p); err != nil {
+				return nil, fmt.Errorf("levels.%s[%d]: %w", key, i, err)
+			}
+			if NormalizeCoverPath(p) == "" {
+				return nil, fmt.Errorf("levels.%s[%d]: patron %q no designa ninguna ruta", key, i, raw)
+			}
+			if key == LevelA && coversWholeRepo(p) {
+				return nil, fmt.Errorf("levels.%s[%d]: el patron %q abarca todo el repo y no se admite en el nivel %s", key, i, raw, LevelA)
+			}
+			norm = append(norm, p)
+		}
+		if len(norm) > 0 {
+			out[key] = norm
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func sortedLevelKeys(m map[string][]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// coversWholeRepo indica si un patron de covers_paths abarca todo el repo
+// (todos sus segmentos son comodines: «*», «**», «**/*», «*/**»...).
+func coversWholeRepo(pat string) bool {
+	n := NormalizeCoverPath(pat)
+	if n == "" {
+		return false
+	}
+	for _, seg := range strings.Split(n, "/") {
+		if strings.Trim(seg, "*") != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneLevels(in map[string][]string) map[string][]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(in))
+	for k, v := range in {
+		out[k] = append([]string(nil), v...)
+	}
+	return out
 }
 
 func validateConfigPattern(pat string) error {
@@ -216,10 +307,12 @@ func LoadProjectConfigFromGit(repo, ref string) (ProjectConfig, error) {
 }
 
 // MergeProjectConfig aplica precedencia de overrides CLI sobre base (.blackfactory.json).
-// Si ninguno define Maturity, fija MaturityProd ("prod"). Valida la configuracion resultante.
+// Si ninguno define Maturity, fija MaturityProd ("prod"). Levels se toma siempre de base
+// (el archivo) y nunca de overrides. Valida la configuracion resultante.
 func MergeProjectConfig(base, overrides ProjectConfig) (ProjectConfig, error) {
 	merged := ProjectConfig{
 		Maturity: strings.TrimSpace(base.Maturity),
+		Levels:   cloneLevels(base.Levels),
 	}
 	if ov := strings.TrimSpace(overrides.Maturity); ov != "" {
 		merged.Maturity = ov

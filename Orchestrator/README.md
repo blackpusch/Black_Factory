@@ -117,6 +117,11 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   con `maturity` (`"beta"` | `"prod"`, por defecto `"prod"`), `formatters`
   (`[{"extensions": [".go"], "command": ["gofmt", "-w"]}]`, sin intérpretes de
   shell), `sidecars` (`[".uid", ".import"]`) e `ignore_generated` (`[".godot/**"]`).
+- `levels` asigna niveles A, C y D por ruta. Las rutas sin patrón son B. El gate
+  usa los niveles del commit base y detiene la tarea si la configuración es
+  ilegible o inválida. A amplía la vía rápida a 40 archivos y 200 KiB, B conserva
+  los límites de 20 archivos y 100 KiB, C exige revisión humana y D detiene la
+  tarea con un error que indica los archivos reservados al commit manual del autor.
 - **Inmutabilidad:** `bf` y `3_Builder` leen `.blackfactory.json` desde Git (`HEAD`
   en triaje y `BaseCommit` al construir la tarea), nunca desde el worktree
   mutable del `chef`, y lo congelan en `build.json`.
@@ -171,6 +176,9 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 - Un único `events.jsonl` para toda la factoría, ignorado por git: un evento
   por etapa y por invocación de agente (proyecto, rol, agente, resultado,
   duración, tokens), la base para medir intervenciones, ciclos y lead time.
+- El evento `gate` registra la ruta, el nivel máximo de los archivos cambiados (`level`),
+  los motivos de revisión humana (`reasons`) y las notas informativas del filtro
+  (`soft_notes`) tanto en vía rápida como en HITL.
 - Vive fuera de los workdirs, que se borran al terminar con un repositorio. No
   es conocimiento, así que tampoco va a la bóveda.
 - El `events.jsonl` de un workdir de versiones anteriores se migra solo en la

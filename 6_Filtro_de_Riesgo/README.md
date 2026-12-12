@@ -7,30 +7,51 @@ integración:
 | Ruta | Cuándo | Integración |
 | :--- | :--- | :--- |
 | `FAST_TRACK` | Ninguna regla exige revisión humana | Directa (merge de la rama) |
-| `HITL` | Al menos una regla determinista, o la evaluación asistida del agente | PR + `gate approve` de una persona |
+| `HITL` | Algún motivo bloqueante o una petición de revisión del agente | PR + `gate approve` de una persona |
 
 **Estado:** v1 operativa (reglas deterministas, evaluación asistida, aprobación humana y estado).
 
-## Reglas deterministas (cualquiera exige `HITL`)
+## Nivel por ruta y límites de la vía rápida
 
-- Nivel de riesgo 2 del paquete de `4_Revisores` (autenticación, sesiones,
+El gate usa el nivel máximo de los archivos cambiados. Los patrones de
+`levels` en `.blackfactory.json` se leen del commit base. Si el archivo falta,
+el nivel es B. Si la configuración es ilegible o inválida, la evaluación se detiene.
+
+| Nivel | Regla |
+| :---: | :--- |
+| A | Admite hasta 40 archivos (`MaxFastFilesA`) y 200 KiB de diff (`MaxFastDiffBytesA`) si ninguna otra regla exige HITL. |
+| B | Admite hasta 20 archivos y 100 KiB de diff con las mismas reglas. |
+| C | Exige HITL incluso sin señales. El motivo enumera los archivos de nivel C. |
+| D | Solo el autor puede cambiar esos archivos con un commit manual. La evaluación devuelve error antes de escribir `gate.json` y la tarea no se puede aprobar ni integrar. |
+
+## Motivos de revisión humana
+
+- Motivos duros del nivel de riesgo 2 del paquete de `4_Revisores` (autenticación, sesiones,
   cripto, migraciones, dependencias, CI/infraestructura, instrucciones del
   arnés de agentes…), por ruta o por **operaciones sensibles en las líneas
   añadidas** (la misma clasificación, recalculada).
 - Zonas de riesgo de `0_Brain` (`wiki/risk_zones.md`) tocadas por el diff.
-- Posibles datos sensibles en el diff (G4).
+- Un aviso G4 fuera de pruebas o en un archivo de nivel C.
 - Base de datos o esquemas (G3): `.sql`, `.sqlite`, `.db`, `.ddl`, carpetas
   `migrations/`, `schema/`, `seeds/`, `db/`, `database/`, `prisma/`, `alembic/`.
 - `covers_paths` ampliado después de `build task` (se compara con el que
   guardó `build.json`), o archivos fuera del alcance actual si se redujo.
 - Archivos fuera de `covers_paths` del documento aprobado, o un documento sin
   alcance acotado (vacío, o un patrón de solo comodines: `*`, `**`, `**/*`…).
-- Cambio extenso: más de 20 archivos cambiados.
-- Diff de más de 100 KB (o no incluido en el paquete).
+- Cambio que supera el límite de archivos o de bytes de su nivel, o diff truncado.
 
-El carril del triaje (FTD o ASDD) **no** decide la ruta: un ASDD ya tiene la
-spec aprobada por una persona, y un FTD grande (por ejemplo, el mismo cambio en
-cuarenta pantallas) va a `HITL` por su diff, no por cómo se planificó.
+Los mismos límites se aplican a FTD y ASDD. Por ejemplo, un FTD que cambia
+30 archivos de nivel B requiere HITL por tamaño.
+
+### Notas del filtro (no bloquean)
+
+`gate check` y `gate.md` muestran aquí los motivos blandos del paquete, que
+también se guardan en `gate.json` como `soft_notes`. En archivos A o B, son
+blandas las señales añadidas en pruebas y las de idempotencia o deduplicación
+añadidas en cualquier archivo. El recuento G4 aparece como nota cuando todos
+sus avisos están en pruebas A o B. Una señal eliminada exige HITL incluso en
+pruebas. Si hay motivos duros y blandos, la ruta es HITL y las notas siguen
+visibles. El panel de revisores sigue evaluando todos los motivos.
 
 ## Evaluación asistida
 

@@ -34,8 +34,10 @@ const (
 // Límites de la vía rápida: el tamaño del cambio lo mide el diff final, no
 // el carril del triaje (FTD o ASDD).
 const (
-	MaxFastDiffBytes = 100 * 1024
-	MaxFastFiles     = 20
+	MaxFastDiffBytes  = 100 * 1024
+	MaxFastFiles      = 20
+	MaxFastDiffBytesA = 200 * 1024
+	MaxFastFilesA     = 40
 )
 
 // reDB detecta archivos de base de datos o esquemas (G3).
@@ -45,8 +47,10 @@ var reDB = regexp.MustCompile(`(?i)(\.(sql|sqlite3?|db|mdb|accdb|ddl)$|(^|/)(mig
 type Result struct {
 	Route      string   `json:"route"`
 	Reasons    []string `json:"reasons"` // motivos de HITL (vacío en vía rápida)
+	SoftNotes  []string `json:"soft_notes,omitempty"`
 	Forced     []string `json:"forced,omitempty"`
 	Tier       int      `json:"tier"`
+	Level      string   `json:"level"` // nivel máximo por ruta del paquete verificado
 	DocType    string   `json:"doc_type"`
 	Doc        string   `json:"doc"`
 	Branch     string   `json:"branch"`
@@ -139,11 +143,14 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 		return Result{}, fmt.Errorf("review/packet.json no coincide con el estado real (cambió el código, la bóveda o el archivo): repite review packet, el panel y cycle decide")
 	}
 	p = c
+	if p.Level == reviewers.LevelD {
+		return Result{}, fmt.Errorf("nivel D: %s solo cambia con un commit manual del autor; esta tarea no puede integrarse", strings.Join(p.LevelFiles[reviewers.LevelD], ", "))
+	}
 	var man builder.Manifest
 	if err := readJSON(filepath.Join(taskDir, "build.json"), &man); err != nil {
 		return Result{}, fmt.Errorf("build.json ilegible: %w", err)
 	}
-	r := Result{Tier: p.Tier, DocType: man.DocType, Doc: man.Doc, Branch: man.Branch,
+	r := Result{Tier: p.Tier, Level: p.Level, SoftNotes: p.SoftReasons, DocType: man.DocType, Doc: man.Doc, Branch: man.Branch,
 		Base: d.Base, Head: d.Head, Dirty: d.Dirty, Cycle: d.Cycle, Notes: len(d.Notes)}
 
 	covers, cerr := docCovers(man.Doc)
@@ -192,14 +199,28 @@ func rules(p reviewers.PacketInfo, covers []string, coversErr error) (reasons, o
 
 func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error, sidecars []string) (reasons, outOfScope []string) {
 	add := func(s string) { reasons = appendUnique(reasons, s) }
+	if p.Level == reviewers.LevelC {
+		add("nivel C (HITL fijo): " + strings.Join(p.LevelFiles[reviewers.LevelC], ", "))
+	}
 	if p.Tier >= 2 {
-		add("nivel de riesgo 2: " + strings.Join(p.TierReasons, "; "))
+		var hard []string
+		for _, reason := range p.TierReasons {
+			if !containsStr(p.SoftReasons, reason) {
+				hard = append(hard, reason)
+			}
+		}
+		if len(hard) > 0 {
+			add("nivel de riesgo 2: " + strings.Join(hard, "; "))
+		}
 	}
 	if len(p.RiskZones) > 0 {
 		add("zonas de riesgo de 0_Brain: " + strings.Join(p.RiskZones, ", "))
 	}
-	if len(p.G4Warnings) > 0 {
-		add("posibles datos sensibles en el diff (G4)")
+	for _, hit := range p.G4Hits {
+		if !hit.InTest || containsStr(p.LevelFiles[reviewers.LevelC], hit.File) {
+			add("posibles datos sensibles en el diff (G4)")
+			break
+		}
 	}
 	var db []string
 	for _, f := range p.ChangedFiles {
@@ -210,11 +231,15 @@ func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error,
 	if len(db) > 0 {
 		add("base de datos o esquema (G3): " + strings.Join(db, ", "))
 	}
-	if n := len(p.ChangedFiles); n > MaxFastFiles {
-		add(fmt.Sprintf("cambio extenso (%d archivos; máximo de la vía rápida %d)", n, MaxFastFiles))
+	maxFiles, maxBytes := MaxFastFiles, MaxFastDiffBytes
+	if p.Level == reviewers.LevelA {
+		maxFiles, maxBytes = MaxFastFilesA, MaxFastDiffBytesA
 	}
-	if p.DiffTruncated || p.DiffBytes > MaxFastDiffBytes {
-		add(fmt.Sprintf("diff grande (%d bytes; máximo de la vía rápida %d)", p.DiffBytes, MaxFastDiffBytes))
+	if n := len(p.ChangedFiles); n > maxFiles {
+		add(fmt.Sprintf("cambio extenso (%d archivos; máximo de la vía rápida %d)", n, maxFiles))
+	}
+	if p.DiffTruncated || p.DiffBytes > maxBytes {
+		add(fmt.Sprintf("diff grande (%d bytes; máximo de la vía rápida %d)", p.DiffBytes, maxBytes))
 	}
 	if coversErr != nil {
 		add("alcance no comprobable: " + coversErr.Error())
@@ -275,6 +300,7 @@ func samePacket(a, b reviewers.PacketInfo) bool {
 			mat = "prod"
 		}
 		js, _ := json.Marshal([]any{p.Base, p.Head, p.DirtyHash, mat, p.Tier, p.TierReasons, p.UI, p.Required,
+			p.Level, p.LevelFiles, p.SoftReasons,
 			p.ChangedFiles, p.RiskZones, p.G4Warnings, p.G4Hits, p.Signals, p.SignalsCapped, p.DiffBytes, p.DiffTruncated})
 		return string(js)
 	}
@@ -353,6 +379,13 @@ func render(r Result) string {
 	fmt.Fprintf(&b, "# Filtro de riesgo: %s\n\n", r.Route)
 	fmt.Fprintf(&b, "- Documento: `%s` (%s)\n- Rama: `%s`\n- Commit: `%s` (base `%s`)\n- Nivel de riesgo: %d · ciclo %d · notas P2/P3: %d\n\n",
 		r.Doc, r.DocType, r.Branch, r.Head, r.Base, r.Tier, r.Cycle, r.Notes)
+	if len(r.SoftNotes) > 0 {
+		b.WriteString("## Notas del filtro (no bloquean)\n\n")
+		for _, note := range r.SoftNotes {
+			fmt.Fprintf(&b, "- %s\n", note)
+		}
+		b.WriteByte('\n')
+	}
 	if r.Route == RouteFast {
 		b.WriteString("Ninguna regla exige revisión humana. La rama puede integrarse por la vía rápida.\n")
 		return b.String()

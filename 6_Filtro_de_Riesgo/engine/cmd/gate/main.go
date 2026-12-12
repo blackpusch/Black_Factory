@@ -114,6 +114,12 @@ func printResult(w io.Writer, task string, r riskgate.Result) {
 	for _, m := range r.Reasons {
 		fmt.Fprintf(w, "  - %s\n", m)
 	}
+	if len(r.SoftNotes) > 0 {
+		fmt.Fprintln(w, "Notas del filtro (no bloquean)")
+		for _, note := range r.SoftNotes {
+			fmt.Fprintf(w, "  - %s\n", note)
+		}
+	}
 }
 
 func cmdCheck(args []string, e env) int {

@@ -53,8 +53,11 @@ La señal «ejecución de comandos o código» cubre, además de `eval(`,
 `child_process`, `subprocess.`, `os.system(` y similares, cualquier mención de
 `exec.Command`, `exec.CommandContext` o `exec.LookPath`, sea una llamada
 (`exec.CommandContext(ctx, …)`) o una referencia sin llamada
-(`var f = exec.CommandContext`). También cubre la línea de import de `os/exec`
-(con o sin alias), `syscall.Exec`, `syscall.ForkExec` y `os.StartProcess`. Así,
+(`var f = exec.CommandContext`). También cubre el literal `"os/exec"` con
+comillas en cualquier posición de la línea (`import "os/exec"`, con o sin alias,
+`import ("os/exec")` o `"os/exec" /* nota */`; `"os/execx"` no cuenta), la
+instanciación directa `&exec.Cmd{…}`, `syscall.Exec`, `syscall.ForkExec` y
+`os.StartProcess`. Así,
 un envoltorio nuevo que lanza procesos se detecta donde se define. Las llamadas
 a envoltorios que ya existen en el repositorio no se detectan.
 
@@ -65,7 +68,8 @@ termina en `.py`, o alguna de sus carpetas se llama `testdata`, `fixtures`,
 `fixture`, `tests`, `test` o `__tests__`. Nada más cuenta como prueba. Cada
 señal lleva `in_test` (`InTest`). Cuando es verdadero, su motivo y su línea en
 `packet.md` terminan en ` [prueba]`. Es solo una anotación: no cambia el nivel,
-los revisores obligatorios ni los límites.
+los revisores obligatorios ni los límites. Sí decide qué motivos son blandos en
+la ruta del gate (ver `SoftReasons`).
 
 ### Avisos G4 por archivo (`G4Hits`)
 
@@ -87,6 +91,53 @@ junto a cada señal y a cada aviso G4 en pruebas. 6_Filtro_de_Riesgo compara
 
 Si el diff toca la interfaz (html, css, jsx, tsx, vue, svelte, plantillas o
 `components/`), se añaden `ux` y `ui`.
+
+### Niveles por ruta A-D (`levels`, `Level`, `LevelFiles`)
+
+`.blackfactory.json` puede declarar niveles de riesgo por ruta en `levels`:
+
+```json
+{ "levels": { "A": ["docs/**", "scripts/"], "C": ["src/billing/**"], "D": ["deploy/prod/**"] } }
+```
+
+Solo existen las claves `A`, `C` y `D`; `B` es el resto y no se declara. Los
+patrones siguen la semántica de `covers_paths` (`bfcore.MatchCoverPath`). El
+nivel de un archivo es el más severo de los patrones que lo cubren
+(D > C > B > A); sin coincidencia, B (`ResolveLevel` en `engine/levels.go`).
+`packet.json` guarda `level` (`Level`, el máximo de los archivos cambiados; `B`
+si no hay archivos) y `level_files` (`LevelFiles`, los archivos de cada nivel
+A, C y D).
+
+**Fallo cerrado.** `compute` lee los niveles con
+`bfcore.LoadProjectConfigFromGit(Worktree, Base)`: siempre desde el commit base
+de la tarea, nunca desde el árbol de la tarea. Una tarea no puede rebajar su
+propio nivel: un `.blackfactory.json` modificado en el worktree (con o sin
+commit) no cambia el nivel, y la tarea sigue yendo a nivel 2 por la regla del
+arnés. Sus niveles nuevos solo rigen cuando están en la base. Si el archivo de
+la base no se puede leer o no es válido (JSON roto, clave distinta de A/C/D,
+patrón vacío, patrón de todo el repo en A), `review packet` falla y la tarea
+no avanza. Si no existe, todo es B.
+
+**Nivel C.** `security` es revisor obligatorio aunque el nivel de riesgo sea
+menor: `compute` lo añade a `Required` después de `classify`, que no cambia.
+El gate (6_Filtro_de_Riesgo) lleva siempre el nivel C a HITL y nunca integra el
+nivel D.
+
+### Motivos blandos (`SoftReasons`)
+
+`classify`, `Tier`, `TierReasons` y `Required` no cambian: el panel conserva
+todo su rigor. `compute` calcula además `soft_reasons` (`SoftReasons`), el
+subconjunto de `TierReasons` que **no bloquea la ruta del gate** (el gate los
+muestra como notas):
+
+- Un motivo de señal (uno por tipo, archivo y eliminación, como hoy) es blando
+  si y solo si no es una señal eliminada (`Removed`), el archivo es de nivel A
+  o B, y el archivo es una prueba (`IsTestPath`) o el tipo es «idempotencia o
+  deduplicación».
+- El motivo de recuento G4 es blando si y solo si todos los `G4Hits` tienen
+  `InTest` y están en archivos de nivel A o B.
+- Cualquier otro motivo (rutas sensibles, arnés, dependencias, zonas, otras
+  señales, señales eliminadas) es duro.
 
 ## Garantías del motor
 

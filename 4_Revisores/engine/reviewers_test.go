@@ -1011,6 +1011,160 @@ func TestPacketG4HitsAndTestAnnotations(t *testing.T) {
 	}
 }
 
+// fixtureWithBase es como fixture, pero baseFiles entran en el commit base
+// (el de build.json) y files en el commit de la tarea en el worktree.
+func fixtureWithBase(t *testing.T, baseFiles, files map[string]string) (taskDir, wt string) {
+	t.Helper()
+	base := t.TempDir()
+	repo := filepath.Join(base, "app")
+	os.MkdirAll(repo, 0o755)
+	os.WriteFile(filepath.Join(repo, "README.md"), []byte("app\n"), 0o644)
+	for p, c := range baseFiles {
+		os.MkdirAll(filepath.Dir(filepath.Join(repo, p)), 0o755)
+		os.WriteFile(filepath.Join(repo, p), []byte(c), 0o644)
+	}
+	runGit(t, repo, "init", "-q")
+	runGit(t, repo, "config", "user.email", "t@t")
+	runGit(t, repo, "config", "user.name", "t")
+	runGit(t, repo, "config", "commit.gpgsign", "false")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-qm", "init")
+	wt = filepath.Join(base, "wt")
+	runGit(t, repo, "worktree", "add", "-q", "-b", "bf/x", wt)
+	for p, c := range files {
+		os.MkdirAll(filepath.Dir(filepath.Join(wt, p)), 0o755)
+		os.WriteFile(filepath.Join(wt, p), []byte(c), 0o644)
+	}
+	if len(files) > 0 {
+		runGit(t, wt, "add", "-A")
+		runGit(t, wt, "commit", "-qm", "gengis: x/01 intento 1")
+	}
+	taskDir = filepath.Join(base, "task")
+	os.MkdirAll(taskDir, 0o755)
+	js, _ := json.Marshal(builder.Manifest{Doc: "/vault/projects/p/ftd/x.md", DocType: "ftd", Repo: repo, Worktree: wt, Branch: "bf/x", BaseCommit: revParse(t, repo, "HEAD")})
+	os.WriteFile(filepath.Join(taskDir, "build.json"), js, 0o644)
+	return taskDir, wt
+}
+
+// Fallo cerrado: un .blackfactory.json ilegible o inválido en el commit base
+// detiene compute (y Packet no escribe nada).
+func TestPacketMalformedBaseConfigFailsClosed(t *testing.T) {
+	t.Parallel()
+	for name, cfg := range map[string]string{
+		"json roto":       `{"levels":`,
+		"clave no valida": `{"levels":{"X":["src/**"]}}`,
+		"A con todo":      `{"levels":{"A":["**"]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			task, _ := fixtureWithBase(t, map[string]string{".blackfactory.json": cfg + "\n"}, map[string]string{"src/a.go": "package src\n"})
+			if _, err := Compute(task, emptyVault(t), now); err == nil || !strings.Contains(err.Error(), "niveles de riesgo") {
+				t.Fatalf("un .blackfactory.json malformado en la base debe hacer fallar compute: %v", err)
+			}
+			if _, err := Packet(task, emptyVault(t), now); err == nil {
+				t.Fatal("Packet también debe fallar")
+			}
+			if _, err := os.Stat(filepath.Join(task, "review", "packet.json")); err == nil {
+				t.Fatal("con la configuración inválida no se escribe packet.json")
+			}
+		})
+	}
+	// Un .blackfactory.json malformado solo en el worktree no afecta: se lee la base.
+	task, wt := fixtureWithBase(t, nil, map[string]string{"src/a.go": "package src\n"})
+	os.WriteFile(filepath.Join(wt, ".blackfactory.json"), []byte(`{"levels":`), 0o644)
+	p, err := Compute(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatalf("sin .blackfactory.json en la base todo es B: %v", err)
+	}
+	if p.Level != "B" || p.LevelFiles != nil {
+		t.Fatalf("sin archivo en la base el nivel es B: %q %v", p.Level, p.LevelFiles)
+	}
+}
+
+// Nivel C: security es obligatorio aunque classify dé tier 1 (classify no cambia).
+func TestPacketLevelCRequiresSecurity(t *testing.T) {
+	t.Parallel()
+	task, _ := fixtureWithBase(t,
+		map[string]string{".blackfactory.json": `{"levels":{"C":["core/**"]}}` + "\n"},
+		map[string]string{"core/engine.go": "package core\n", "web/components/Boton.tsx": "export {}\n"})
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Tier != 1 || strings.Join(p.TierReasons, ",") != "código ordinario" {
+		t.Fatalf("classify no cambia: tier %d %v", p.Tier, p.TierReasons)
+	}
+	if p.Level != "C" || strings.Join(p.LevelFiles["C"], ",") != "core/engine.go" {
+		t.Fatalf("nivel C: %q %v", p.Level, p.LevelFiles)
+	}
+	if strings.Join(p.Required, ",") != "security,quality,ux,ui" {
+		t.Fatalf("nivel C añade security a Required: %v", p.Required)
+	}
+	// El mismo cambio sin niveles en la base: sin security.
+	task2, _ := fixtureWithBase(t, nil, map[string]string{"core/engine.go": "package core\n", "web/components/Boton.tsx": "export {}\n"})
+	p2, err := Compute(task2, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p2.Level != "B" || strings.Join(p2.Required, ",") != "quality,ux,ui" {
+		t.Fatalf("en nivel B Required no cambia: %q %v", p2.Level, p2.Required)
+	}
+	raw, _ := os.ReadFile(filepath.Join(task, "review", "packet.json"))
+	var js struct {
+		Level      string              `json:"level"`
+		LevelFiles map[string][]string `json:"level_files"`
+	}
+	if err := json.Unmarshal(raw, &js); err != nil || js.Level != "C" || len(js.LevelFiles["C"]) != 1 {
+		t.Fatalf("packet.json debe incluir level y level_files: %v %s", err, raw)
+	}
+}
+
+// SoftReasons: dedup en x_test.go de nivel B es blando; una señal Removed no.
+// Tier, TierReasons y Required no cambian.
+func TestPacketSoftReasons(t *testing.T) {
+	t.Parallel()
+	task, _ := fixtureWithBase(t,
+		map[string]string{"lib/y_test.go": "package lib\n\nfunc dedupe() {}\n"},
+		map[string]string{
+			"x_test.go":     "package x\n\nfunc dedupe(k string) bool { return true }\n",
+			"lib/y_test.go": "package lib\n",
+		})
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var added, removed string
+	for _, r := range p.TierReasons {
+		switch {
+		case strings.Contains(r, "añadido (idempotencia o deduplicación): x_test.go:3"):
+			added = r
+		case strings.Contains(r, "ELIMINADA del código (idempotencia o deduplicación): lib/y_test.go:3"):
+			removed = r
+		}
+	}
+	if added == "" || removed == "" {
+		t.Fatalf("faltan los motivos de señal en TierReasons: %v", p.TierReasons)
+	}
+	if p.Tier != 2 || strings.Join(p.Required, ",") != "security,quality" {
+		t.Fatalf("el panel conserva su rigor: tier %d %v", p.Tier, p.Required)
+	}
+	if !containsReason(p.SoftReasons, added) {
+		t.Fatalf("dedup en x_test.go de nivel B debe ser blando: %v", p.SoftReasons)
+	}
+	if containsReason(p.SoftReasons, removed) {
+		t.Fatalf("una señal Removed nunca es blanda: %v", p.SoftReasons)
+	}
+	if p.Level != "B" || p.LevelFiles != nil {
+		t.Fatalf("sin .blackfactory.json todo es B: %q %v", p.Level, p.LevelFiles)
+	}
+	raw, _ := os.ReadFile(filepath.Join(task, "review", "packet.json"))
+	var js struct {
+		SoftReasons []string `json:"soft_reasons"`
+	}
+	if err := json.Unmarshal(raw, &js); err != nil || !containsReason(js.SoftReasons, added) {
+		t.Fatalf("packet.json debe incluir soft_reasons: %v %s", err, raw)
+	}
+}
+
 func containsReason(reasons []string, want string) bool {
 	for _, r := range reasons {
 		if r == want {

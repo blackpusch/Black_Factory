@@ -76,6 +76,15 @@ type PacketInfo struct {
 	DiffBytes     int                    `json:"diff_bytes"`
 	DiffTruncated bool                   `json:"diff_truncated"`
 	CreatedAt     string                 `json:"created_at"`
+
+	// Level es el nivel de riesgo por ruta más severo de los archivos cambiados
+	// (D > C > B > A; "B" si no hay archivos), leído de .blackfactory.json en
+	// el commit base. LevelFiles lista los archivos de nivel A, C y D.
+	Level      string              `json:"level"`
+	LevelFiles map[string][]string `json:"level_files,omitempty"`
+	// SoftReasons es el subconjunto de TierReasons que no bloquea la ruta del
+	// gate (ver softReasons). Tier, TierReasons y Required no cambian por él.
+	SoftReasons []string `json:"soft_reasons,omitempty"`
 }
 
 func git(dir string, args ...string) (string, error) {
@@ -450,6 +459,19 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 	}
 	signals, capped := ScanSignals(s.diff)
 	tier, reasons, ui, required := classify(s.files, zones, g4, signals)
+	// Niveles por ruta: siempre desde el commit base (nunca del árbol de la
+	// tarea, que no puede rebajar su propio nivel). Fallo cerrado: un archivo
+	// ilegible o inválido en la base detiene el paquete.
+	cfg, err := bfcore.LoadProjectConfigFromGit(man.Worktree, s.base)
+	if err != nil {
+		return PacketInfo{}, "", fmt.Errorf("niveles de riesgo: .blackfactory.json de la base %s: %w", short(s.base), err)
+	}
+	level, levelFiles := resolveLevels(cfg.Levels, s.files)
+	soft := softReasons(cfg.Levels, reasons, g4Hits, signals)
+	if levelRank[level] >= levelRank[LevelC] {
+		// Nivel C (o D): seguridad es obligatoria aunque el tier sea menor.
+		required = requireSecurity(required)
+	}
 	maturity := strings.TrimSpace(man.Maturity)
 	if maturity == "" {
 		maturity = bfcore.MaturityProd
@@ -475,6 +497,7 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 		Maturity: maturity, PrevCycleHead: prevHead, ReworkRanges: reworkRanges,
 		Tier: tier, TierReasons: reasons, UI: ui, Required: required, ChangedFiles: s.files, RiskZones: zones, G4Warnings: g4, G4Hits: g4Hits, Signals: signals, SignalsCapped: capped,
 		DiffBytes: len(s.diff), DiffTruncated: len(s.diff) > MaxDiffBytes, CreatedAt: now.Format(time.RFC3339),
+		Level: level, LevelFiles: levelFiles, SoftReasons: soft,
 	}
 	return info, s.diff, nil
 }
@@ -490,6 +513,15 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 		fmt.Fprintf(&b, "- Proyecto: `%s` (sus zonas de riesgo y las globales)\n", p.Project)
 	}
 	fmt.Fprintf(&b, "- Nivel de riesgo: **%d** (%s)\n- Revisores obligatorios: %s\n", p.Tier, strings.Join(p.TierReasons, "; "), list(p.Required))
+	if len(p.LevelFiles) > 0 {
+		var parts []string
+		for _, lvl := range []string{LevelD, LevelC, LevelA} {
+			if fs := p.LevelFiles[lvl]; len(fs) > 0 {
+				parts = append(parts, lvl+": "+strings.Join(fs, ", "))
+			}
+		}
+		fmt.Fprintf(&b, "- Nivel por ruta (.blackfactory.json de la base): **%s** (%s)\n", p.Level, strings.Join(parts, "; "))
+	}
 	if p.Maturity == bfcore.MaturityBeta {
 		fmt.Fprintf(&b, "- Madurez de la entrega: `%s` (política: solo `P0` bloquea; los `P1` se registran como notas no bloqueantes)\n", p.Maturity)
 	} else {

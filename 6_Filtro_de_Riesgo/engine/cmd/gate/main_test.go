@@ -2,14 +2,57 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"blackfactory/approver"
+	"blackfactory/builder/buildtest"
+	"blackfactory/reviewers"
 )
 
 func testEnv(tty bool, in string) (env, *bytes.Buffer, *bytes.Buffer) {
 	var out, errOut bytes.Buffer
 	return env{in: strings.NewReader(in), out: &out, errOut: &errOut, now: func() time.Time { return time.Unix(0, 0) }, isTTY: tty}, &out, &errOut
+}
+
+func TestCheckSoftNotesAndApprove(t *testing.T) {
+	t.Parallel()
+	b := buildtest.Built(t, buildtest.Options{
+		Files:  map[string]string{"src/x.go": "package x\n", "src/x_test.go": "package x\nvar run = exec.Command\n"},
+		Covers: []string{"src/"},
+	})
+	p, err := reviewers.Packet(b.TaskDir, b.Vault, buildtest.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(t.TempDir(), "lgtm.md")
+	if err := os.WriteFile(report, []byte("[✅ LGTM]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range p.Required {
+		if _, err := reviewers.Submit(b.TaskDir, p.ID, role, report, buildtest.Now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := approver.Decide(b.TaskDir, 0, buildtest.Now); err != nil {
+		t.Fatal(err)
+	}
+	e, out, errOut := testEnv(true, "aprobar\n")
+	if code := run([]string{"check", b.TaskDir}, e); code != exitOK {
+		t.Fatalf("gate check: %d, %s%s", code, out, errOut)
+	}
+	if len(p.SoftReasons) != 1 || !strings.Contains(out.String(), "Notas del filtro (no bloquean)\n  - "+p.SoftReasons[0]) {
+		t.Fatalf("faltan las notas del paquete %v: %s", p.SoftReasons, out)
+	}
+	if code := run([]string{"check", b.TaskDir, "--hitl", "revisión solicitada"}, e); code != exitPending {
+		t.Fatalf("gate check --hitl: %d, %s", code, errOut)
+	}
+	if code := run([]string{"approve", b.TaskDir, "--by", "Ana"}, e); code != exitOK {
+		t.Fatalf("gate approve: %d, %s", code, errOut)
+	}
 }
 
 func TestUsageAndGuards(t *testing.T) {

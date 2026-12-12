@@ -43,9 +43,11 @@ var signalRules = []struct {
 	{"criptografía", regexp.MustCompile(`(?i)(createcipheriv|createdecipheriv|crypto\.create(hash|hmac)|crypto/(aes|rsa|cipher|hmac)|hashlib\.(md5|sha1)|\bdes\b.*cipher|\bmath/rand\b|secrets\.token|getrandomvalues)`)},
 	// Además de las llamadas clásicas, cuenta la referencia a exec.Command,
 	// exec.CommandContext o exec.LookPath sin llamada (var f = exec.CommandContext),
-	// el import de "os/exec" (con o sin alias) y syscall.Exec/ForkExec y
-	// os.StartProcess.
-	{"ejecución de comandos o código", regexp.MustCompile(`(?i)(\beval\s*\(|exec\.command\s*\(|\bexec\.(command|commandcontext|lookpath)\b|^\s*(import\s+)?([a-z_.][a-z0-9_]*\s+)?"os/exec"\s*;?\s*(//.*)?$|\bsyscall\.exec\b|\bsyscall\.forkexec\b|\bos\.startprocess\b|child_process|\bsubprocess\.|os\.system\s*\(|runtime\.getruntime\(\)\.exec|shell\s*=\s*true|\bpickle\.loads?\s*\(|yaml\.load\s*\()`)},
+	// el literal "os/exec" con comillas en cualquier posición de la línea
+	// (import "os/exec", import ("os/exec"), "os/exec" /* nota */, con o sin
+	// alias; "os/execx" no cuenta), la instanciación directa &exec.Cmd{...},
+	// y syscall.Exec/ForkExec y os.StartProcess.
+	{"ejecución de comandos o código", regexp.MustCompile(`(?i)(\beval\s*\(|exec\.command\s*\(|\bexec\.(command|commandcontext|lookpath|cmd)\b|"os/exec"|\bsyscall\.exec\b|\bsyscall\.forkexec\b|\bos\.startprocess\b|child_process|\bsubprocess\.|os\.system\s*\(|runtime\.getruntime\(\)\.exec|shell\s*=\s*true|\bpickle\.loads?\s*\(|yaml\.load\s*\()`)},
 	{"control de acceso", regexp.MustCompile(`(?i)(\bis_?admin\b|\bis_?superuser\b|permission_classes|@preauthorize|\bauthorize\s*\(|has_?permission|chmod\s+0?777)`)},
 	{"CORS o protección CSRF", regexp.MustCompile(`(?i)(access-control-allow-(origin|credentials)|\bcors\s*\(|csrf_exempt|csrf\s*[:=]\s*false|x-frame-options|content-security-policy)`)},
 	// Idempotencia y deduplicación: un fallo aquí duplica o pierde operaciones

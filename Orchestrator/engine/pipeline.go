@@ -854,7 +854,9 @@ func (r *run) gate(ctx context.Context) (Result, error) {
 	if err != nil {
 		return r.res, fmt.Errorf("gate check: %w", err)
 	}
-	r.event("6_Filtro_de_Riesgo", "gate", g.Route, 0, map[string]any{"reasons": g.Reasons})
+	r.event("6_Filtro_de_Riesgo", "gate", g.Route, 0, map[string]any{
+		"reasons": g.Reasons, "soft_notes": g.SoftNotes, "level": g.Level,
+	})
 	if g.Route == riskgate.RouteHITL {
 		r.res.Stage = StageHITL
 		r.res.Message = "revisión humana obligatoria: " + strings.Join(g.Reasons, "; ") + ". Una persona ejecuta 6_Filtro_de_Riesgo/gate approve " + r.res.TaskDir + " --by \"…\" en su terminal y después bf resume " + r.recordPath()
