@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -195,6 +197,91 @@ func TestCLIRequestFileAndResumeFromRecord(t *testing.T) {
 	code = run(context.Background(), []string{"resume", "--config", cfgPath, "--telemetry", filepath.Join(dir, "events.jsonl"), "--allow-user-config", rec}, strings.NewReader(""), &out, &errOut)
 	if strings.Contains(errOut.String(), "falta --repo") || strings.Contains(errOut.String(), "config-de-la-corrida.json") {
 		t.Fatalf("resume con --config explícito: code=%d err=%q", code, errOut.String())
+	}
+}
+
+// bf stats --post-integrate con un --target-repo (con barra final) que ya sale
+// del registro de workdirs no analiza el repo dos veces: cada Work-Item aparece
+// una sola vez, en JSON y en la tabla. Telemetría en un directorio temporal.
+func TestStatsPostIntegrateDedupsTargetRepo(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfgPath := writeStubModelsConfig(t, dir, false)
+	tel := filepath.Join(dir, "telemetry", "events.jsonl")
+	if err := os.MkdirAll(filepath.Dir(tel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := filepath.Join(dir, "game")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo, "-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_DATE=2026-11-01T10:00:00Z", "GIT_COMMITTER_DATE=2026-11-01T10:00:00Z",
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q", "-b", "main")
+	tasks := []string{"WI-1", "WI-2"}
+	for i, wi := range tasks {
+		if err := os.WriteFile(filepath.Join(repo, wi+".go"), []byte("package x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "-A")
+		git("commit", "-q", "-m", "Tarea "+string(rune('A'+i)), "--trailer", "Work-Item: "+wi)
+	}
+
+	// Workdir por convención (<repo>.blackfactory) registrado en la telemetría temporal.
+	wd := repo + ".blackfactory"
+	if err := os.MkdirAll(wd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orchestrator.RegisterWorkdir(tel, wd)
+	if got := orchestrator.ReposFromWorkdirs(orchestrator.RegisteredWorkdirs(tel)); len(got) != 1 {
+		t.Fatalf("el registro temporal debía dar el repo destino: %v", got)
+	}
+
+	args := []string{"stats", "--post-integrate", "--config", cfgPath, "--telemetry", tel, "--target-repo", repo + string(filepath.Separator)}
+	var out, errOut bytes.Buffer
+	if code := run(context.Background(), append(args, "--json"), strings.NewReader(""), &out, &errOut); code != exitOK {
+		t.Fatalf("bf stats --post-integrate --json falló (%d): %s", code, errOut.String())
+	}
+	var rep orchestrator.DefectReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("salida --json inválida: %v\n%s", err, out.String())
+	}
+	if len(rep.Errors) != 0 {
+		t.Fatalf("errores: %v", rep.Errors)
+	}
+	if len(rep.Tasks) != len(tasks) {
+		t.Fatalf("len(tasks)=%d, esperaba %d (repo analizado más de una vez): %+v", len(rep.Tasks), len(tasks), rep.Tasks)
+	}
+	count := map[string]int{}
+	for _, tk := range rep.Tasks {
+		count[tk.WorkItem]++
+	}
+	for _, wi := range tasks {
+		if count[wi] != 1 {
+			t.Fatalf("%s aparece %d veces en --json: %+v", wi, count[wi], rep.Tasks)
+		}
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run(context.Background(), args, strings.NewReader(""), &out, &errOut); code != exitOK {
+		t.Fatalf("bf stats --post-integrate falló (%d): %s", code, errOut.String())
+	}
+	for _, wi := range tasks {
+		if n := strings.Count(out.String(), wi+" "); n != 1 {
+			t.Fatalf("%s aparece %d veces en la tabla:\n%s", wi, n, out.String())
+		}
+	}
+	if !strings.Contains(out.String(), "TOTAL: 2 tarea(s)") {
+		t.Fatalf("TOTAL debía ser 2:\n%s", out.String())
 	}
 }
 

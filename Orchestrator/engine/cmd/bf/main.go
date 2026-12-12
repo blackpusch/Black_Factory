@@ -207,10 +207,13 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		if *workdir != "" {
 			dirs = append(dirs, *workdir)
 		}
+		// Un --target-repo (o --repo) que ya sale del registro, aunque con otra
+		// forma de la ruta, no se analiza dos veces.
 		repos := append(orchestrator.ReposFromWorkdirs(dirs), extraRepos...)
 		if *repo != "" {
 			repos = append(repos, *repo)
 		}
+		repos = orchestrator.DedupRepos(repos)
 		rep := orchestrator.PostIntegrationDefects(repos, *windowDays, time.Now())
 		if *jsonOut {
 			js, _ := json.MarshalIndent(rep, "", "  ")
