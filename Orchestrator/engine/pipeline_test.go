@@ -171,8 +171,27 @@ func TestRunEndToEndWithRework(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(work, "runs", filepath.Base(strings.TrimSuffix(res.WorkItem, ".md"))+".json")); err != nil {
 		t.Fatal("debe quedar el registro de la ejecución")
 	}
-	// Una sola línea task_closed, la última, con el resumen de toda la tarea.
 	lines := strings.Split(strings.TrimSpace(string(ev)), "\n")
+	foundGate := false
+	for _, line := range lines {
+		var event map[string]any
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event["stage"] != "6_Filtro_de_Riesgo" || event["actor"] != "gate" {
+			continue
+		}
+		foundGate = true
+		for _, key := range []string{"level", "soft_notes"} {
+			if _, ok := event[key]; !ok {
+				t.Errorf("falta %q en el evento del gate: %s", key, line)
+			}
+		}
+	}
+	if !foundGate {
+		t.Fatal("falta el evento del gate en events.jsonl")
+	}
+	// Una sola línea task_closed, la última, con el resumen de toda la tarea.
 	if n := strings.Count(string(ev), `"event":"task_closed"`); n != 1 || !strings.Contains(lines[len(lines)-1], `"event":"task_closed"`) {
 		t.Fatalf("esperaba un único task_closed al final (hay %d):\n%s", n, ev)
 	}
@@ -183,6 +202,37 @@ func TestRunEndToEndWithRework(t *testing.T) {
 	if tc.FinalStage != StageIntegrated || tc.WorkItemID != strings.TrimSuffix(filepath.Base(res.WorkItem), ".md") || tc.TargetRepo != "demo" ||
 		tc.GateRoute != GateRouteFast || tc.ReviewCycles != 2 || !tc.HadRework || tc.QAAttempts < 1 {
 		t.Fatalf("task_closed incoherente: %+v", tc)
+	}
+}
+
+func TestRunAbortsOnRepeatedFailure(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	calls := 0
+	agents["chef"] = MockAgent{ID: "chef", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		calls++
+		return "entrega", os.WriteFile(filepath.Join(req.WorkDir, "src", "a.txt"), []byte("uno\ntres\n"), 0o644)
+	}}
+	var log bytes.Buffer
+	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	st, err := loadState(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := st.Chunks[0].Attempts
+	if calls != 2 || len(attempts) != 2 || res.Stage != StageAborted {
+		t.Fatalf("llamadas al chef = %d, intentos = %d, etapa = %s", calls, len(attempts), res.Stage)
+	}
+	verdict := attempts[1].Verdict
+	if verdict == nil || !strings.Contains(verdict.Comment, "mismo fallo") || !strings.Contains(res.Message, verdict.Comment) {
+		t.Fatalf("veredicto = %+v, mensaje final = %q", verdict, res.Message)
 	}
 }
 

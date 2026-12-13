@@ -407,6 +407,9 @@ func Approve(taskDir, by string, shown Result, now time.Time) (Approval, error) 
 	if strings.TrimSpace(by) == "" {
 		return Approval{}, errors.New("falta quién aprueba")
 	}
+	if exampleSignature(by) {
+		return Approval{}, fmt.Errorf("firma de ejemplo %q: usa tu nombre real", strings.TrimSpace(by))
+	}
 	r, err := current(taskDir)
 	if err != nil {
 		return Approval{}, err
@@ -419,6 +422,20 @@ func Approve(taskDir, by string, shown Result, now time.Time) (Approval, error) 
 	}
 	a := Approval{By: strings.TrimSpace(by), ApprovedAt: now.Format(time.RFC3339), Head: r.Head, Dirty: r.Dirty, Cycle: r.Cycle, Reasons: reasonsHash(r)}
 	return a, writeJSON(filepath.Join(taskDir, "gate", "approval.json"), a)
+}
+
+// exampleSignature dice si by es una firma de ejemplo copiada del comando
+// («<tu nombre>», «...», «persona»…) en lugar de un nombre real.
+func exampleSignature(by string) bool {
+	s := strings.TrimSpace(by)
+	if strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">") {
+		return true
+	}
+	switch strings.ToLower(s) {
+	case "…", "...", "nombre", "tu nombre", "persona":
+		return true
+	}
+	return false
 }
 
 // current lee gate.json y comprueba que recalcular da la misma ruta, motivos

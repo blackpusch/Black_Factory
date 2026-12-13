@@ -426,6 +426,29 @@ func shown(t *testing.T, task string) Result {
 	return st.Result
 }
 
+func TestApproveRejectsExampleSignatures(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
+	seen, err := Check(task, []string{"requiere revisión humana"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, by := range []string{"<nombre>", " <tu nombre> ", "<revisor>", "...", "…", "NOMBRE", "Tu Nombre", "Persona"} {
+		want := fmt.Sprintf("firma de ejemplo %q: usa tu nombre real", strings.TrimSpace(by))
+		if _, err := Approve(task, by, seen, now); err == nil || err.Error() != want {
+			t.Errorf("Approve(%q): error %v, se esperaba %q", by, err, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(task, "gate", "approval.json")); !os.IsNotExist(err) {
+		t.Fatalf("las firmas de ejemplo deben dejar la tarea sin aprobación: %v", err)
+	}
+	for _, by := range []string{"Ana", "Black"} {
+		if a, err := Approve(task, by, seen, now); err != nil || a.By != by {
+			t.Errorf("Approve(%q): firma %q, error %v", by, a.By, err)
+		}
+	}
+}
+
 func TestApproveBindsToShownState(t *testing.T) {
 	t.Parallel()
 	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})

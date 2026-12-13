@@ -132,8 +132,13 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 
 - **Decisiones del Autor en GengiSWAP** (aprobar el plan, GO_NEXT/RETRY/ABORT):
   por defecto las toma una persona en la terminal. Con `--auto-decide` las
-  toma una política determinista: QA PASS sin violaciones de alcance → GO_NEXT;
-  si no, reintento con feedback; agotados, ABORT.
+  toma una política determinista. QA PASS sin violaciones de alcance da `GO_NEXT`.
+  Si dos intentos consecutivos de un chunk repiten el **mismo fallo**, la tarea
+  termina en `ABORT` y el mensaje final indica el motivo. La política compara
+  las rutas fuera de alcance, los comandos fallidos, sus códigos de salida y
+  sus líneas de fallo, ignorando las duraciones finales. Si la huella cambia
+  o está vacía, se reintenta con el feedback de QA mientras queden intentos.
+  Al agotar los intentos, la tarea termina en `ABORT`.
 - **Paradas para una persona** (código de salida 3): spec ASDD pendiente de
   `spec approve`, ruta HITL pendiente de `gate approve`, escalada de
   5_Cycle_Approver, construcción incompleta o petición que hay que aclarar.

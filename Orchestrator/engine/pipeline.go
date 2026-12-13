@@ -606,6 +606,14 @@ func (r *run) ringLoop(ctx context.Context) error {
 			return nil
 		case st.Status == "ABORTED":
 			r.res.Stage, r.res.Message = StageAborted, "GengiSWAP abortó la tarea"
+			if st.Index >= 0 && st.Index < len(st.Chunks) {
+				attempts := st.Chunks[st.Index].Attempts
+				if n := len(attempts); n > 0 {
+					if v := attempts[n-1].Verdict; v != nil && strings.HasPrefix(v.Comment, repeatedFailurePrefix) {
+						r.res.Message += ": " + v.Comment
+					}
+				}
+			}
 			return errStop
 		case st.Index >= len(st.Chunks):
 			return nil
@@ -669,12 +677,14 @@ func (r *run) decide(c ring.Chunk, att ring.Attempt, maxRetries int) (string, er
 		}
 		return "", errors.New("decisión del Autor no válida tras 3 intentos")
 	}
-	// Política determinista (opt-in): QA PASS y sin violaciones de alcance →
-	// GO_NEXT; si no, reintento con feedback mientras queden; si no, ABORT.
+	// Política determinista (opt-in).
 	switch {
 	case att.QAPassed && len(att.ScopeViolations) == 0:
 		return "GO_NEXT\nbf: QA PASS sin violaciones de alcance (política)\n", nil
 	case att.N < maxRetries:
+		if note := repeatedFailureNote(c, att); note != "" {
+			return "ABORT\n" + note + "\n", nil
+		}
 		return "RETRY_CHUNK\nn\nbf: QA FAIL (" + oneLineNotes(att.QANotes) + "); reintento por política\n", nil
 	default:
 		return "ABORT\nbf: reintentos agotados (política)\n", nil

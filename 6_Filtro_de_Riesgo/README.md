@@ -139,10 +139,15 @@ go build -o ../gate ./cmd/gate      # Windows: go build -o ..\gate.exe .\cmd\gat
 
 cd ../..
 6_Filtro_de_Riesgo/gate check GengiSWAP/gengis_task/<slug> [--hitl "motivo"]
-6_Filtro_de_Riesgo/gate approve GengiSWAP/gengis_task/<slug> --by "<persona>"   # una persona, en su terminal
+6_Filtro_de_Riesgo/gate approve GengiSWAP/gengis_task/<slug> --by "<tu nombre>"   # sustituye <tu nombre> por tu nombre real
 6_Filtro_de_Riesgo/gate status GengiSWAP/gengis_task/<slug>
 6_Filtro_de_Riesgo/gate integrate GengiSWAP/gengis_task/<slug> --target main --test "go test ./..." [--apply]
 ```
+
+`gate approve` quita los espacios de los extremos de `--by` y rechaza las
+firmas vacías y las firmas de ejemplo. Esto incluye cualquier texto que
+empiece por `<` y termine por `>`, así como `…`, `...`, `nombre`, `tu nombre`
+y `persona`, sin distinguir mayúsculas de minúsculas.
 
 Códigos de salida: `0` vía rápida o `HITL` aprobado, `5` `HITL` pendiente,
 `1` error (o comprobación que ya no vale), `2` uso incorrecto.
