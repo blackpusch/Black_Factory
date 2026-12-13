@@ -88,9 +88,79 @@ type PlanVerdict struct {
 
 // Scope es la única fuente de lo permitido y prohibido (sección "## Alcance").
 type Scope struct {
-	CanModify []string `json:"can_modify"`
-	ReadOnly  []string `json:"read_only"`
-	Forbidden []string `json:"forbidden"`
+	CanModify       []string `json:"can_modify"`
+	ReadOnly        []string `json:"read_only"`
+	Forbidden       []string `json:"forbidden"`
+	Sidecars        []string `json:"sidecars,omitempty"`
+	IgnoreGenerated []string `json:"ignore_generated,omitempty"`
+}
+
+// NormalizeSidecarSuffix normaliza entradas como "*.uid" o ".uid" al sufijo ".uid".
+// Devuelve "" si la entrada está vacía o no representa un sufijo válido.
+func NormalizeSidecarSuffix(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.Trim(s, "`\"'")
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "*.") {
+		s = s[1:]
+	}
+	if !strings.HasPrefix(s, ".") || len(s) < 2 || strings.ContainsAny(s, `/\*`) {
+		return ""
+	}
+	return s
+}
+
+func isValidRelScopePath(p string) (string, bool) {
+	if strings.TrimSpace(p) == "" {
+		return "", false
+	}
+	n := norm(p)
+	if n == "" || n == "." || n == ".." || strings.HasPrefix(n, "../") || strings.HasPrefix(n, "/") {
+		return "", false
+	}
+	return n, true
+}
+
+// IsIgnoredGenerated indica si p coincide con algún patrón efímero de IgnoreGenerated.
+// Soporta patrones de nombre base ("*.tmp", ".DS_Store"), prefijos de directorio
+// con "/**" (".godot/**") y path.Match sobre la ruta normalizada.
+func (s Scope) IsIgnoredGenerated(p string) bool {
+	n, ok := isValidRelScopePath(p)
+	if !ok {
+		return false
+	}
+	base := path.Base(n)
+	for _, rawPat := range s.IgnoreGenerated {
+		pat := strings.TrimSpace(rawPat)
+		if pat == "" {
+			continue
+		}
+		pat = strings.ReplaceAll(pat, `\`, "/")
+		pat = strings.TrimPrefix(pat, "./")
+		if strings.HasSuffix(pat, "/**") {
+			prefix := norm(strings.TrimSuffix(pat, "/**"))
+			if prefix != "" && prefix != "." && prefix != ".." && !strings.HasPrefix(prefix, "../") && !strings.HasPrefix(prefix, "/") {
+				if n == prefix || strings.HasPrefix(n, prefix+"/") {
+					return true
+				}
+			}
+			continue
+		}
+		if !strings.Contains(pat, "/") {
+			if matched, err := path.Match(pat, base); err == nil && matched {
+				return true
+			}
+		}
+		patNorm := norm(pat)
+		if patNorm != "" && patNorm != "." && patNorm != ".." && !strings.HasPrefix(patNorm, "../") {
+			if matched, err := path.Match(patNorm, n); err == nil && matched {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // norm unifica separadores a "/" en cualquier sistema operativo (git y los
@@ -113,15 +183,46 @@ func under(p string, prefixes []string) bool {
 	return false
 }
 
-// Allows indica si el archivo p puede ser modificado según el alcance.
+// Allows indica si el archivo p puede ser modificado según el alcance,
+// incluyendo sidecars cuyo archivo base esté permitido.
 func (s Scope) Allows(p string) bool {
-	if n := norm(p); n == ".." || strings.HasPrefix(n, "../") {
+	return s.AllowsWithSidecars(p)
+}
+
+// AllowsWithSidecars indica si p puede ser modificado directamente o como
+// sidecar de un archivo base permitido en CanModify (y fuera de Forbidden/ReadOnly).
+func (s Scope) AllowsWithSidecars(p string) bool {
+	if strings.TrimSpace(p) == "" {
 		return false
 	}
-	if under(p, s.Forbidden) || under(p, s.ReadOnly) {
+	n := norm(p)
+	if n == "" || n == "." || n == ".." || strings.HasPrefix(n, "../") {
 		return false
 	}
-	return under(p, s.CanModify)
+	if under(n, s.Forbidden) || under(n, s.ReadOnly) {
+		return false
+	}
+	if under(n, s.CanModify) {
+		return true
+	}
+	for _, raw := range s.Sidecars {
+		suf := NormalizeSidecarSuffix(raw)
+		if suf == "" || !strings.HasSuffix(n, suf) {
+			continue
+		}
+		base := strings.TrimSuffix(n, suf)
+		if base == "" || strings.HasSuffix(base, "/") {
+			continue
+		}
+		baseNorm := norm(base)
+		if baseNorm == "" || baseNorm == "." || baseNorm == ".." || strings.HasPrefix(baseNorm, "../") {
+			continue
+		}
+		if !under(baseNorm, s.Forbidden) && !under(baseNorm, s.ReadOnly) && under(baseNorm, s.CanModify) {
+			return true
+		}
+	}
+	return false
 }
 
 // narrows aplica el alcance de un chunk, que solo puede restringir, nunca ampliar.
@@ -132,10 +233,48 @@ func (s Scope) narrows(p string) bool {
 	return len(s.CanModify) == 0 || under(p, s.CanModify)
 }
 
+// AllowsInChunk evalúa si p está permitido combinando el alcance de la tarea
+// y el acotamiento del chunk, incluyendo sidecars cuyo archivo base cumpla ambos.
+func AllowsInChunk(task, chunk Scope, p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	n := norm(p)
+	if n == "" || n == "." || n == ".." || strings.HasPrefix(n, "../") {
+		return false
+	}
+	if under(n, task.Forbidden) || under(n, task.ReadOnly) || under(n, chunk.Forbidden) || under(n, chunk.ReadOnly) {
+		return false
+	}
+	if under(n, task.CanModify) && chunk.narrows(n) {
+		return true
+	}
+	for _, list := range [][]string{task.Sidecars, chunk.Sidecars} {
+		for _, raw := range list {
+			suf := NormalizeSidecarSuffix(raw)
+			if suf == "" || !strings.HasSuffix(n, suf) {
+				continue
+			}
+			base := strings.TrimSuffix(n, suf)
+			if base == "" || strings.HasSuffix(base, "/") {
+				continue
+			}
+			baseNorm := norm(base)
+			if baseNorm == "" || baseNorm == "." || baseNorm == ".." || strings.HasPrefix(baseNorm, "../") {
+				continue
+			}
+			if task.Allows(baseNorm) && chunk.narrows(baseNorm) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func scopeViolations(task, chunk Scope, changed []string) []string {
 	var out []string
 	for _, f := range changed {
-		if !task.Allows(f) || !chunk.narrows(f) {
+		if !AllowsInChunk(task, chunk, f) {
 			out = append(out, f)
 		}
 	}
@@ -702,6 +841,10 @@ func (e *Engine) qaStep(ctx context.Context, st *State, i int) error {
 	if err != nil {
 		return fmt.Errorf("leyendo cambios: %w", err)
 	}
+	changed, err = cleanUntrackedIgnored(ctx, e.WS, att.BaseRef, st.Scope, c.Scope, changed)
+	if err != nil {
+		return fmt.Errorf("limpiando archivos generados ignorados: %w", err)
+	}
 	att.ChangedFiles = changed
 	att.ScopeViolations = scopeViolations(st.Scope, c.Scope, changed)
 
@@ -756,6 +899,121 @@ func (e *Engine) qaStep(ctx context.Context, st *State, i int) error {
 	}
 	att.PrepPassed, att.PrepNotes = semOK, semNotes
 	return e.applyQAResult(st, c, att)
+}
+
+func isIgnoredInScopes(task, chunk Scope, p string) bool {
+	return task.IsIgnoredGenerated(p) || chunk.IsIgnoredGenerated(p)
+}
+
+// cleanUntrackedIgnored excluye de changed y elimina del worktree los archivos
+// que coincidan con IgnoreGenerated (tarea o chunk) ÚNICAMENTE si no estaban
+// trackeados en baseRef.
+func cleanUntrackedIgnored(ctx context.Context, ws Workspace, baseRef string, task, chunk Scope, changed []string) ([]string, error) {
+	hasCandidate := false
+	for _, f := range changed {
+		if isIgnoredInScopes(task, chunk, f) {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return changed, nil
+	}
+	gw, ok := ws.(GitWorkspace)
+	if !ok || strings.TrimSpace(gw.Dir) == "" {
+		return changed, nil
+	}
+	tracked, err := trackedInBaseRef(ctx, gw, baseRef)
+	if err != nil {
+		return nil, err
+	}
+	kept := make([]string, 0, len(changed))
+	for _, f := range changed {
+		if isIgnoredInScopes(task, chunk, f) && !tracked[norm(f)] {
+			if err := removeUntrackedIgnoredFile(gw.Dir, f); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		kept = append(kept, f)
+	}
+	return kept, nil
+}
+
+func trackedInBaseRef(ctx context.Context, gw GitWorkspace, baseRef string) (map[string]bool, error) {
+	tracked := map[string]bool{}
+	if strings.TrimSpace(baseRef) == "" {
+		return tracked, nil
+	}
+	out, err := gw.git(ctx, "ls-tree", "-r", "--name-only", "-z", baseRef)
+	if err != nil {
+		return nil, fmt.Errorf("listando archivos trackeados en %s: %w", baseRef, err)
+	}
+	for _, entry := range strings.Split(string(out), "\x00") {
+		if entry != "" {
+			tracked[norm(entry)] = true
+		}
+	}
+	return tracked, nil
+}
+
+func removeUntrackedIgnoredFile(worktreeDir, rel string) error {
+	relNorm, ok := isValidRelScopePath(rel)
+	if !ok {
+		return fmt.Errorf("ruta inválida para limpieza de ignorados: %q", rel)
+	}
+	rootAbs, err := filepath.Abs(worktreeDir)
+	if err != nil {
+		return err
+	}
+	cur := rootAbs
+	for _, part := range strings.Split(relNorm, "/") {
+		if part == "" || part == "." || part == ".." {
+			return fmt.Errorf("segmento inválido en ruta ignorada %q", rel)
+		}
+		cur = filepath.Join(cur, part)
+		absCur, err := filepath.Abs(cur)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(absCur, rootAbs+string(filepath.Separator)) {
+			return fmt.Errorf("ruta ignorada escapa del worktree: %q", rel)
+		}
+		info, err := os.Lstat(absCur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("enlace simbólico detectado en ruta ignorada %q", rel)
+		}
+		cur = absCur
+	}
+	info, err := os.Lstat(cur)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return nil
+	}
+	if err := os.Remove(cur); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for dir := filepath.Dir(cur); dir != rootAbs && strings.HasPrefix(dir, rootAbs+string(filepath.Separator)); dir = filepath.Dir(dir) {
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) > 0 {
+			break
+		}
+		if err := os.Remove(dir); err != nil {
+			break
+		}
+	}
+	return nil
 }
 
 func qaResultWord(passed bool) string {

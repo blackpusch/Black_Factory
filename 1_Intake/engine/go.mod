@@ -2,10 +2,12 @@ module blackfactory/intake
 
 go 1.26.0
 
-require blackfactory/brain v0.0.0
+require (
+	blackfactory/brain v0.0.0
+	blackfactory/pkg/bfcore v0.0.0
+)
 
 require (
-	blackfactory/pkg/bfcore v0.0.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect

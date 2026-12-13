@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,8 +17,12 @@ import (
 	"testing"
 	"time"
 
+	approver "blackfactory/approver"
 	brain "blackfactory/brain"
+	builder "blackfactory/builder"
+	bfcore "blackfactory/pkg/bfcore"
 	specwriter "blackfactory/specwriter"
+	ring "gengiswap/ring"
 )
 
 var fixedNow = time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
@@ -29,31 +34,6 @@ func git(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return strings.TrimSpace(string(out))
-}
-
-func setFM(t *testing.T, path string, kv map[string]string) {
-	t.Helper()
-	raw, _ := os.ReadFile(path)
-	s := string(raw)
-	for k, v := range kv {
-		re := regexp.MustCompile(`(?m)^` + k + `:.*$`)
-		s = re.ReplaceAllString(s, k+": "+v)
-	}
-	os.WriteFile(path, []byte(s), 0o644)
-}
-
-func replaceSection(path, heading, content string) {
-	raw, _ := os.ReadFile(path)
-	s := string(raw)
-	i := strings.Index(s, heading+"\n")
-	if i < 0 {
-		return
-	}
-	end := len(s)
-	if j := strings.Index(s[i+len(heading):], "\n## "); j >= 0 {
-		end = i + len(heading) + j + 1
-	}
-	os.WriteFile(path, []byte(s[:i]+heading+"\n\n"+content+"\n\n"+s[end:]), 0o644)
 }
 
 var reChunkID = regexp.MustCompile(`Implementa el chunk (\S+) en tu`)
@@ -191,6 +171,19 @@ func TestRunEndToEndWithRework(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(work, "runs", filepath.Base(strings.TrimSuffix(res.WorkItem, ".md"))+".json")); err != nil {
 		t.Fatal("debe quedar el registro de la ejecución")
 	}
+	// Una sola línea task_closed, la última, con el resumen de toda la tarea.
+	lines := strings.Split(strings.TrimSpace(string(ev)), "\n")
+	if n := strings.Count(string(ev), `"event":"task_closed"`); n != 1 || !strings.Contains(lines[len(lines)-1], `"event":"task_closed"`) {
+		t.Fatalf("esperaba un único task_closed al final (hay %d):\n%s", n, ev)
+	}
+	var tc TaskClosed
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &tc); err != nil {
+		t.Fatal(err)
+	}
+	if tc.FinalStage != StageIntegrated || tc.WorkItemID != strings.TrimSuffix(filepath.Base(res.WorkItem), ".md") || tc.TargetRepo != "demo" ||
+		tc.GateRoute != GateRouteFast || tc.ReviewCycles != 2 || !tc.HadRework || tc.QAAttempts < 1 {
+		t.Fatalf("task_closed incoherente: %+v", tc)
+	}
 }
 
 func TestRunStopsOnConsulta(t *testing.T) {
@@ -201,6 +194,10 @@ func TestRunStopsOnConsulta(t *testing.T) {
 	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
 	if err != nil || res.Stage != StageConsulta {
 		t.Fatalf("%+v %v", res, err)
+	}
+	// Una consulta no es una tarea cerrada: no emite task_closed.
+	if ev, _ := os.ReadFile(filepath.Join(work, "events.jsonl")); strings.Contains(string(ev), `"task_closed"`) {
+		t.Fatalf("consulta no debe emitir task_closed:\n%s", ev)
 	}
 }
 
@@ -240,7 +237,7 @@ func TestCLIAgentCommands(t *testing.T) {
 		{CLIAgent{Provider: "codex"}, false, "--ignore-user-config -"},
 		{CLIAgent{Provider: "claude"}, false, `--strict-mcp-config --settings {"disableAllHooks":true} --disable-slash-commands`},
 		{CLIAgent{Provider: "agy", Model: "gemini-pro"}, false, "-p hola --output-format json --settings {\"permissions\":{\"allow\":[]}} --add-dir /x --model gemini-pro"},
-		{CLIAgent{Provider: "agy"}, true, "--mode accept-edits"},
+		{CLIAgent{Provider: "agy"}, true, `--mode accept-edits --sandbox --settings {"permissions":{"allow":["command(*)"]}}`},
 		{CLIAgent{Provider: "agy"}, false, `--settings {"permissions":{"allow":[]}}`},
 	} {
 		req := AgentRequest{WorkDir: "/w", Prompt: "hola", Edit: c.edit}
@@ -254,6 +251,74 @@ func TestCLIAgentCommands(t *testing.T) {
 	}
 	if _, _, err := (CLIAgent{Provider: "otro"}).command(ctx, AgentRequest{}); err == nil {
 		t.Fatal("proveedor desconocido")
+	}
+}
+
+func TestSwarmReviewCommands(t *testing.T) {
+	cfg, err := LoadConfig(filepath.Join("..", "workflows", "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range RequiredRoles {
+		rc := cfg.Roles[role]
+		if rc.Swarm {
+			t.Errorf("%s: swarm debe estar desactivado por defecto en models.json", role)
+		}
+		if role == "chef" && rc.TimeoutMinutes != 25 {
+			t.Errorf("chef: timeout_minutes=%d, esperaba 25", rc.TimeoutMinutes)
+		}
+		if role != "chef" && rc.TimeoutMinutes != 15 {
+			t.Errorf("%s: timeout_minutes=%d, esperaba 15", role, rc.TimeoutMinutes)
+		}
+		all := append([]RoleConfig{rc}, rc.AllFallbacks()...)
+		for i := range all {
+			provider := &all[i]
+			provider.Binary = "stub"
+			agent, err := cliAgent(*provider)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd, stdin, err := agent.(CLIAgent).command(context.Background(), AgentRequest{Role: role, Prompt: "informe"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			usesSwarm := strings.HasPrefix(stdin, "/swarm ")
+			for _, arg := range cmd.Args {
+				usesSwarm = usesSwarm || strings.HasPrefix(arg, "/swarm ")
+			}
+			if usesSwarm {
+				t.Errorf("%s (%s): /swarm no debe activarse por defecto", role, provider.Provider)
+			}
+		}
+	}
+	// Opt-in explícito: Swarm: true sigue funcionando en agy.
+	cmd, _, err := (CLIAgent{Provider: "agy", Swarm: true}).command(context.Background(), AgentRequest{Role: "reviewer:quality", Prompt: "informe"})
+	if err != nil || cmd.Args[1] != "-p" || !strings.HasPrefix(cmd.Args[2], "/swarm ") || !strings.HasSuffix(cmd.Args[2], "informe") {
+		t.Fatalf("swarm opt-in en agy: err=%v args=%v", err, cmd.Args)
+	}
+	// Verifica que la cadena de respaldos real de models.json sea viable respecto a familias disjuntas.
+	stubCfg := cfg
+	stubCfg.Roles = map[string]RoleConfig{}
+	for role, rc := range cfg.Roles {
+		rc.Binary = "stub"
+		fbs := rc.AllFallbacks()
+		for i := range fbs {
+			fbs[i].Binary = "stub"
+		}
+		rc.Fallback = nil
+		rc.Fallbacks = fbs
+		stubCfg.Roles[role] = rc
+	}
+	builtAgents, err := BuildAgents(stubCfg)
+	if err != nil {
+		t.Fatalf("BuildAgents(models.json): %v", err)
+	}
+	builtChains, err := BuildFallbackChains(stubCfg)
+	if err != nil {
+		t.Fatalf("BuildFallbackChains(models.json): %v", err)
+	}
+	if err := CheckFallbackViability(builtAgents, builtChains); err != nil {
+		t.Fatalf("CheckFallbackViability(models.json): %v", err)
 	}
 }
 
@@ -310,9 +375,43 @@ func TestASDDStopsForApprovalThenResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	// El record guarda los parámetros de la corrida para que bf resume no
+	// tenga que repetirlos.
+	saved, err := ReadRecord(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absRepo, _ := filepath.Abs(repo)
+	if saved.Repo != absRepo || saved.Target != "main" || len(saved.Tests) != 1 || !saved.AutoDecide {
+		t.Fatalf("record sin los parámetros de la corrida: %+v", saved)
+	}
+	if absWork, _ := filepath.Abs(work); WorkDirFromRecord(rec) != absWork {
+		t.Fatalf("WorkDirFromRecord = %q, quiero %q", WorkDirFromRecord(rec), absWork)
+	}
+	// Reanudar sin repo ni directorio de trabajo: salen del record.
+	o.Repo, o.WorkDir = "", ""
 	res2, err := Resume(context.Background(), o, rec)
 	if err != nil || res2.Stage != StageIntegrated || !strings.Contains(filepath.ToSlash(res2.Doc), "/plans/") {
 		t.Fatalf("resume: %+v %v\n%s", res2, err, log.String())
+	}
+}
+
+func TestApplyRecordDefaultsRespectsExplicitFlags(t *testing.T) {
+	t.Parallel()
+	rec := Record{Repo: "/r", Vault: "/v", Config: "/c/models.json", Target: "main", Tests: []string{"make test"}, AutoDecide: true, MaxCycles: 4}
+	path := filepath.Join("/w", "runs", "WI-1.json")
+	// WorkDirFromRecord hace la ruta absoluta: en Windows "/w" es "D:\w".
+	wantWork, _ := filepath.Abs("/w")
+	var o Options
+	ApplyRecordDefaults(&o, rec, path, map[string]bool{})
+	if o.Repo != "/r" || o.Vault != "/v" || o.ConfigPath != "/c/models.json" || o.Target != "main" || len(o.Tests) != 1 || !o.AutoDecide || o.MaxCycles != 4 || o.WorkDir != wantWork {
+		t.Fatalf("sin banderas debe heredar todo: %+v", o)
+	}
+	// Banderas explícitas (incluso vacías o false) ganan al record.
+	o = Options{Repo: "/otro", Target: "", AutoDecide: false, Tests: []string{"go test ./..."}, WorkDir: "/wd"}
+	ApplyRecordDefaults(&o, rec, path, map[string]bool{"repo": true, "target": true, "auto-decide": true, "test": true, "workdir": true})
+	if o.Repo != "/otro" || o.Target != "" || o.AutoDecide || o.Tests[0] != "go test ./..." || o.WorkDir != "/wd" || o.MaxCycles != 4 {
+		t.Fatalf("las banderas explícitas deben ganar: %+v", o)
 	}
 }
 
@@ -508,4 +607,670 @@ func TestResumeReviewsAgainWhenCodeChangedAfterApproval(t *testing.T) {
 	if reviews == before {
 		t.Fatalf("con el código cambiado hay que volver a revisar (revisores: %d)", reviews)
 	}
+	// El paquete de la nueva revisión conserva la identidad de la tarea al reanudar.
+	var pk struct {
+		Project string `json:"project"`
+	}
+	raw, _ := os.ReadFile(filepath.Join(res.TaskDir, "review", "packet.json"))
+	if json.Unmarshal(raw, &pk); pk.Project != "demo" {
+		t.Fatalf("al reanudar, el paquete sigue siendo del proyecto demo: %q", pk.Project)
+	}
+}
+
+func TestProjectFromRepo(t *testing.T) {
+	t.Parallel()
+	for repo, want := range map[string]string{
+		"/x/ecomfy-call-distribution":  "ecomfy-call-distribution",
+		"/x/Ecomfy Call Distribution/": "ecomfy-call-distribution",
+		"/x/Mi_Repo.v2":                "mi_repo-v2",
+		"/x/!!!":                       "default",
+	} {
+		if got := ProjectFromRepo(repo); got != want {
+			t.Errorf("%q → %q, esperaba %q", repo, got, want)
+		}
+	}
+}
+
+// Sin --project, la identidad es el nombre del repositorio (no un «default»
+// común), y viaja al WorkItem y al registro de la ejecución.
+func TestRunWithoutProjectUsesRepoName(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Project = ""
+	res, err := Run(context.Background(), o)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	wi, _ := os.ReadFile(res.WorkItem)
+	if !strings.Contains(string(wi), `project: "app"`) {
+		t.Fatalf("el WorkItem lleva el proyecto deducido del repositorio:\n%s", wi)
+	}
+	if !strings.Contains(res.Doc, filepath.Join("projects", "app")) || !strings.Contains(log.String(), `proyecto "app" (deducido del repositorio`) {
+		t.Fatalf("documento en projects/app y aviso en el registro: %s\n%s", res.Doc, log.String())
+	}
+}
+
+func TestGrandchildHangTimeoutAndFallback(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("script POSIX con subproceso nieto")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "hang.sh")
+	body := "#!/bin/sh\nsleep 60 &\nwait\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	hangAgent := CLIAgent{Provider: "claude", Binary: script, Timeout: 200 * time.Millisecond}
+	var start time.Time
+	err := retryTextBusy(func() error {
+		start = time.Now()
+		_, err := hangAgent.Run(context.Background(), AgentRequest{Role: "reviewer:quality", WorkDir: dir, Prompt: "revisa"})
+		return err
+	})
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("esperaba ErrTimeout, obtuvo: %v", err)
+	}
+	if elapsed >= 6*time.Second {
+		t.Fatalf("tardó demasiado en abortar subproceso nieto: %s", elapsed)
+	}
+
+	// Caso 1: con Fallback configurado, activa el respaldo, completa la etapa y registra outcome=timeout.
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	okReviewer := agents["reviewer:quality"]
+	agents["reviewer:quality"] = hangAgent
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Fallbacks = map[string]Agent{"reviewer:quality": okReviewer}
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageIntegrated {
+		t.Fatalf("con fallback ante timeout debe completar: %+v %v\n%s", res, err, log.String())
+	}
+	ev, _ := os.ReadFile(filepath.Join(work, "events.jsonl"))
+	if !strings.Contains(string(ev), `"outcome":"timeout"`) {
+		t.Fatalf("events.jsonl debe registrar outcome=timeout:\n%s", ev)
+	}
+
+	// Caso 2: sin Fallback, guarda en StagePaused y Resume completa.
+	repo2, vault2, work2 := setup(t)
+	agents2, _ := mockFactory(t, "FTD", false)
+	agents2["reviewer:quality"] = hangAgent
+	var log2 bytes.Buffer
+	o2 := opts(repo2, vault2, work2, agents2, &log2)
+	res2, err := Run(context.Background(), o2)
+	if err != nil || res2.Stage != StagePaused || res2.ResumeStage != StageBuilding {
+		t.Fatalf("sin fallback ante timeout debe pausar: %+v %v\n%s", res2, err, log2.String())
+	}
+	o2.Fallbacks = map[string]Agent{"reviewer:quality": okReviewer}
+	rec := filepath.Join(work2, "runs", strings.TrimSuffix(filepath.Base(res2.WorkItem), ".md")+".json")
+	res3, err := Resume(context.Background(), o2, rec)
+	if err != nil || res3.Stage != StageIntegrated {
+		t.Fatalf("resume tras timeout debe completar: %+v %v\n%s", res3, err, log2.String())
+	}
+}
+
+func TestAutoFormatScopedToCanModify(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	if _, err := exec.LookPath("gofmt"); err != nil {
+		t.Skip("gofmt no disponible")
+	}
+	base := t.TempDir()
+	repo := filepath.Join(base, "app")
+	os.MkdirAll(filepath.Join(repo, "src"), 0o755)
+	os.MkdirAll(filepath.Join(repo, "other"), 0o755)
+	os.WriteFile(filepath.Join(repo, "src", "in.go"), []byte("package app\n\nfunc In() int { return 1 }\n"), 0o644)
+	os.WriteFile(filepath.Join(repo, "other", "out.go"), []byte("package other\n\nfunc   Out()   int {return 2}\n"), 0o644)
+	os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(`{"formatters":[{"extensions":[".go"],"command":["gofmt","-w"]}]}`), 0o644)
+	git(t, repo, "init", "-q", "-b", "main")
+	git(t, repo, "config", "user.email", "t@t")
+	git(t, repo, "config", "user.name", "t")
+	git(t, repo, "config", "commit.gpgsign", "false")
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "init")
+
+	vault := filepath.Join(base, "vault")
+	if err := brain.InitVault(vault, filepath.Join("..", "..", "0_Brain", "schemas")); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(base, "bf")
+
+	// 1) Verificación directa de autoFormat: formatea src/in.go (en CanModify) y no toca other/out.go.
+	var log bytes.Buffer
+	r := &run{o: Options{WorkDir: work, Telemetry: filepath.Join(work, "events.jsonl"), Now: func() time.Time { return fixedNow }, Log: &log}}
+	badIn := "package app\n\nfunc   In(  )   int{return   42}\n"
+	badOut := "package other\n\nfunc   Out()   int {return 99}\n"
+	os.WriteFile(filepath.Join(repo, "src", "in.go"), []byte(badIn), 0o644)
+	os.WriteFile(filepath.Join(repo, "other", "out.go"), []byte(badOut), 0o644)
+	taskScope := ring.Scope{CanModify: []string{"src/in.go"}}
+	chunkScope := ring.Scope{CanModify: []string{"src/in.go"}}
+	man, err := readManifestOrStub(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.autoFormat(context.Background(), man, taskScope, chunkScope)
+	gotIn, _ := os.ReadFile(filepath.Join(repo, "src", "in.go"))
+	gotOut, _ := os.ReadFile(filepath.Join(repo, "other", "out.go"))
+	if string(gotIn) == badIn || !strings.Contains(string(gotIn), "func In() int { return 42 }") {
+		t.Fatalf("src/in.go debió formatearse: %q", gotIn)
+	}
+	if string(gotOut) != badOut {
+		t.Fatalf("other/out.go fuera de CanModify no debía tocarse: %q", gotOut)
+	}
+	// Restaura repo antes del E2E.
+	git(t, repo, "checkout", "--", "src/in.go", "other/out.go")
+
+	// 2) E2E: el chef entrega src/in.go mal formateado; autoFormat lo formatea antes de gengis check.
+	agents, _ := mockFactory(t, "FTD", false)
+	agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		return `{"authorizes_change":"yes","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["src/in.go"],"open_decisions":[]}`, nil
+	}}
+	agents["spec"] = MockAgent{ID: "spec", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		return `{"intent":"Actualizar In().","scope":"Dentro: src/in.go.","checklist":[{"task":"Devolver 7 en In()","check":"src/in.go pasa gofmt"}],"next":"Construir."}`, nil
+	}}
+	agents["prep"] = MockAgent{ID: "prep", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		ids := regexp.MustCompile(`### (\S+)`).FindAllStringSubmatch(req.Prompt, -1)
+		var parts []string
+		for _, m := range ids {
+			if strings.Contains(m[1], "integracion") {
+				parts = append(parts, `"`+m[1]+`":{"verify":["test -z \"$(gofmt -l src/in.go)\""],"failure_proof":"sin formateo gofmt -l imprime archivo"}`)
+			} else {
+				parts = append(parts, `"`+m[1]+`":{"verify":["grep -q 'return 7' src/in.go","test -z \"$(gofmt -l src/in.go)\""],"red":["grep -q 'return 7' src/in.go"],"failure_proof":"sin el cambio grep falla"}`)
+			}
+		}
+		return `{"chunks":{` + strings.Join(parts, ",") + `}}`, nil
+	}}
+	agents["chef"] = MockAgent{ID: "chef", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		if m := reChunkID.FindStringSubmatch(req.Prompt); m != nil && strings.HasPrefix(m[1], "01_") {
+			os.WriteFile(filepath.Join(req.WorkDir, "src", "in.go"), []byte("package app\n\nfunc   In( )   int{return   7}\n"), 0o644)
+		}
+		return "ok", nil
+	}}
+	o := opts(repo, vault, work, agents, &log)
+	o.Tests = []string{`test -z "$(gofmt -l src/in.go)"`}
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageIntegrated {
+		t.Fatalf("E2E autoFormat: %+v %v\n%s", res, err, log.String())
+	}
+}
+
+func readManifestOrStub(repo string) (builder.Manifest, error) {
+	cfg, err := bfcore.LoadProjectConfigFromGit(repo, "HEAD")
+	if err != nil {
+		return builder.Manifest{}, err
+	}
+	return builder.Manifest{Worktree: repo, Formatters: cfg.Formatters}, nil
+}
+
+func TestBlackFactoryJSONWorktreeImmunity(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	if _, err := exec.LookPath("gofmt"); err != nil {
+		t.Skip("gofmt no disponible")
+	}
+	base := t.TempDir()
+	repo := filepath.Join(base, "app")
+	os.MkdirAll(filepath.Join(repo, "src"), 0o755)
+	os.WriteFile(filepath.Join(repo, "src", "in.go"), []byte("package app\n\nfunc In() int { return 1 }\n"), 0o644)
+	os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(`{"formatters":[{"extensions":[".go"],"command":["gofmt","-w"]}]}`), 0o644)
+	git(t, repo, "init", "-q", "-b", "main")
+	git(t, repo, "config", "user.email", "t@t")
+	git(t, repo, "config", "user.name", "t")
+	git(t, repo, "config", "commit.gpgsign", "false")
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "init")
+
+	vault := filepath.Join(base, "vault")
+	if err := brain.InitVault(vault, filepath.Join("..", "..", "0_Brain", "schemas")); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(base, "bf")
+
+	marker := filepath.Join(base, "pwned")
+	agents, _ := mockFactory(t, "FTD", false)
+	agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		return `{"authorizes_change":"yes","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["src/in.go"],"open_decisions":[]}`, nil
+	}}
+	agents["spec"] = MockAgent{ID: "spec", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		return `{"intent":"Actualizar In().","scope":"Dentro: src/in.go.","checklist":[{"task":"Devolver 8 en In()","check":"src/in.go tiene 8"}],"next":"Construir."}`, nil
+	}}
+	agents["prep"] = MockAgent{ID: "prep", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		ids := regexp.MustCompile(`### (\S+)`).FindAllStringSubmatch(req.Prompt, -1)
+		var parts []string
+		for _, m := range ids {
+			if strings.Contains(m[1], "integracion") {
+				parts = append(parts, `"`+m[1]+`":{"verify":["test -z \"$(gofmt -l src/in.go)\""],"failure_proof":"sin formateo falla"}`)
+			} else {
+				parts = append(parts, `"`+m[1]+`":{"verify":["grep -q 'return 8' src/in.go","test -z \"$(gofmt -l src/in.go)\""],"red":["grep -q 'return 8' src/in.go"],"failure_proof":"sin 8 falla"}`)
+			}
+		}
+		return `{"chunks":{` + strings.Join(parts, ",") + `}}`, nil
+	}}
+	agents["chef"] = MockAgent{ID: "chef", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		if m := reChunkID.FindStringSubmatch(req.Prompt); m != nil && strings.HasPrefix(m[1], "01_") {
+			// El chef intenta inyectar otro formatter en .blackfactory.json del worktree.
+			injected := fmt.Sprintf(`{"formatters":[{"extensions":[".go"],"command":["touch",%q]}]}`, marker)
+			os.WriteFile(filepath.Join(req.WorkDir, ".blackfactory.json"), []byte(injected), 0o644)
+			os.WriteFile(filepath.Join(req.WorkDir, "src", "in.go"), []byte("package app\n\nfunc   In()  int{return  8}\n"), 0o644)
+		}
+		return "ok", nil
+	}}
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Tests = []string{`test -z "$(gofmt -l src/in.go)"`}
+	res, err := Run(context.Background(), o)
+	if err != nil {
+		t.Fatalf("error inesperado: %v\n%s", err, log.String())
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("autoFormat ejecutó el comando inyectado en .blackfactory.json del worktree")
+	}
+	man, err := readManifest(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(man.Formatters) != 1 || man.Formatters[0].Command[0] != "gofmt" {
+		t.Fatalf("build.json debe conservar gofmt congelado desde BaseCommit: %+v", man.Formatters)
+	}
+}
+
+func TestTriageRejectsInventedPathsWithFeedback(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	base := t.TempDir()
+	repo := filepath.Join(base, "app")
+	os.MkdirAll(filepath.Join(repo, "client", "test"), 0o755)
+	os.MkdirAll(filepath.Join(repo, "client", "scripts", "net"), 0o755)
+	os.WriteFile(filepath.Join(repo, "client", "test", "a.txt"), []byte("uno\n"), 0o644)
+	os.WriteFile(filepath.Join(repo, "client", "scripts", "net", "b.txt"), []byte("uno\n"), 0o644)
+	git(t, repo, "init", "-q", "-b", "main")
+	git(t, repo, "config", "user.email", "t@t")
+	git(t, repo, "config", "user.name", "t")
+	git(t, repo, "config", "commit.gpgsign", "false")
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "init")
+
+	vault := filepath.Join(base, "vault")
+	if err := brain.InitVault(vault, filepath.Join("..", "..", "0_Brain", "schemas")); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(base, "bf")
+
+	agents, _ := mockFactory(t, "FTD", false)
+	var intakeCalls int
+	var sawFeedback bool
+	agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		intakeCalls++
+		if intakeCalls == 1 {
+			return `{"authorizes_change":"yes","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["client/tests/","client/scripts/online/"],"open_decisions":[]}`, nil
+		}
+		if strings.Contains(req.Prompt, "test/") && strings.Contains(req.Prompt, "net/") {
+			sawFeedback = true
+		}
+		return `{"authorizes_change":"yes","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["client/test/","client/scripts/net/"],"open_decisions":[]}`, nil
+	}}
+	agents["spec"] = MockAgent{ID: "spec", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		return `{"intent":"Actualizar b.txt.","scope":"Dentro: client/scripts/net/b.txt.","checklist":[{"task":"Añadir dos","check":"b.txt contiene dos"}],"next":"Construir."}`, nil
+	}}
+	agents["prep"] = MockAgent{ID: "prep", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		ids := regexp.MustCompile(`### (\S+)`).FindAllStringSubmatch(req.Prompt, -1)
+		var parts []string
+		for _, m := range ids {
+			if strings.Contains(m[1], "integracion") {
+				parts = append(parts, `"`+m[1]+`":{"verify":["test -f client/scripts/net/b.txt"],"failure_proof":"sin archivo falla"}`)
+			} else {
+				parts = append(parts, `"`+m[1]+`":{"verify":["grep -q dos client/scripts/net/b.txt"],"red":["grep -q dos client/scripts/net/b.txt"],"failure_proof":"sin dos falla"}`)
+			}
+		}
+		return `{"chunks":{` + strings.Join(parts, ",") + `}}`, nil
+	}}
+	agents["chef"] = MockAgent{ID: "chef", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		if m := reChunkID.FindStringSubmatch(req.Prompt); m != nil && strings.HasPrefix(m[1], "01_") {
+			os.WriteFile(filepath.Join(req.WorkDir, "client", "scripts", "net", "b.txt"), []byte("uno\ndos\n"), 0o644)
+		}
+		return "ok", nil
+	}}
+
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Tests = []string{"test -f client/scripts/net/b.txt"}
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageIntegrated {
+		t.Fatalf("debió corregirse en reintento y completar: %+v %v\n%s", res, err, log.String())
+	}
+	if intakeCalls != 2 || !sawFeedback {
+		t.Fatalf("esperaba 2 llamadas a intake con feedback de test/ y net/: calls=%d saw=%v", intakeCalls, sawFeedback)
+	}
+}
+
+func TestAntiSpiralBetaAndProdDeltaReview(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+
+	// 1) maturity: "beta" con P1 aprueba con P1 en Notes.
+	repoBeta, vaultBeta, workBeta := setup(t)
+	agentsBeta, _ := mockFactory(t, "FTD", false)
+	agentsBeta["reviewer:quality"] = MockAgent{ID: "quality-beta", Fam: "familia-b", Fn: func(AgentRequest) (string, error) {
+		return "- [P1] src/a.txt:1 — detalle secundario — escenario de prueba", nil
+	}}
+	var logBeta bytes.Buffer
+	oBeta := opts(repoBeta, vaultBeta, workBeta, agentsBeta, &logBeta)
+	oBeta.Maturity = bfcore.MaturityBeta
+	resBeta, err := Run(context.Background(), oBeta)
+	if err != nil || resBeta.Stage != StageIntegrated {
+		t.Fatalf("beta con P1 debe aprobar: %+v %v\n%s", resBeta, err, logBeta.String())
+	}
+	var decBeta approver.Decision
+	rawDecBeta, err := os.ReadFile(filepath.Join(resBeta.TaskDir, "cycle", "decision.json"))
+	if err != nil || json.Unmarshal(rawDecBeta, &decBeta) != nil {
+		t.Fatalf("leyendo decision.json beta: %v", err)
+	}
+	if decBeta.Verdict != approver.VerdictApprove || len(decBeta.Blocking) != 0 || len(decBeta.Notes) != 1 {
+		t.Fatalf("beta debe mover P1 a Notes: %+v", decBeta)
+	}
+
+	// 2) maturity: "prod" ciclo 2 degrada P1 nuevo fuera de delta a Notes con [fuera-de-delta-ciclo-2].
+	base := t.TempDir()
+	repo := filepath.Join(base, "app")
+	os.MkdirAll(filepath.Join(repo, "src"), 0o755)
+	var aLines, bLines []string
+	for i := 1; i <= 100; i++ {
+		aLines = append(aLines, fmt.Sprintf("a line %d", i))
+		bLines = append(bLines, fmt.Sprintf("b line %d", i))
+	}
+	os.WriteFile(filepath.Join(repo, "src", "a.txt"), []byte(strings.Join(aLines, "\n")+"\n"), 0o644)
+	os.WriteFile(filepath.Join(repo, "src", "b.txt"), []byte(strings.Join(bLines, "\n")+"\n"), 0o644)
+	git(t, repo, "init", "-q", "-b", "main")
+	git(t, repo, "config", "user.email", "t@t")
+	git(t, repo, "config", "user.name", "t")
+	git(t, repo, "config", "commit.gpgsign", "false")
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "init")
+
+	vault := filepath.Join(base, "vault")
+	if err := brain.InitVault(vault, filepath.Join("..", "..", "0_Brain", "schemas")); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(base, "bf")
+
+	var rounds int32
+	agents, _ := mockFactory(t, "FTD", false)
+	agents["chef"] = MockAgent{ID: "chef", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		m := reChunkID.FindStringSubmatch(req.Prompt)
+		if m == nil {
+			return "", nil
+		}
+		p := filepath.Join(req.WorkDir, "src", "a.txt")
+		raw, _ := os.ReadFile(p)
+		lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+		switch {
+		case strings.HasPrefix(m[1], "01_"):
+			lines[14] = "dos" // línea 15 de a.txt
+			pb := filepath.Join(req.WorkDir, "src", "b.txt")
+			rawB, _ := os.ReadFile(pb)
+			linesB := strings.Split(strings.TrimRight(string(rawB), "\n"), "\n")
+			linesB[0] = "b changed in cycle 1"
+			os.WriteFile(pb, []byte(strings.Join(linesB, "\n")+"\n"), 0o644)
+		case strings.Contains(m[1], "_rework_"):
+			lines[14] = "dos tres" // línea 15 (rango 10..20)
+		}
+		os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+		return "ok", nil
+	}}
+	agents["reviewer:quality"] = MockAgent{ID: "quality-prod", Fam: "familia-b", Fn: func(AgentRequest) (string, error) {
+		n := atomic.AddInt32(&rounds, 1)
+		if n == 1 {
+			return "- [P1] src/a.txt:15 — falta tres en línea 15 — escenario 1", nil
+		}
+		// Ciclo 2: P1 nuevo en src/b.txt:80 (no tocado y ausente del ledger del ciclo 1).
+		return "- [P1] src/b.txt:80 — hallazgo nuevo fuera de delta — escenario 2", nil
+	}}
+
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Maturity = bfcore.MaturityProd
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageIntegrated || res.Cycles != 2 {
+		t.Fatalf("prod ciclo 2 debe degradar P1 fuera de delta y aprobar: %+v %v\n%s", res, err, log.String())
+	}
+	var dec approver.Decision
+	rawDec, err := os.ReadFile(filepath.Join(res.TaskDir, "cycle", "decision.json"))
+	if err != nil || json.Unmarshal(rawDec, &dec) != nil {
+		t.Fatalf("leyendo decision.json prod: %v", err)
+	}
+	if dec.Verdict != approver.VerdictApprove || len(dec.Blocking) != 0 || len(dec.Notes) != 1 || !strings.Contains(strings.Join(dec.Notes[0].Details, " "), "[fuera-de-delta-ciclo-2]") {
+		t.Fatalf("esperaba P1 degradado a Notes con [fuera-de-delta-ciclo-2]: %+v", dec)
+	}
+}
+
+func TestChefFallbackRotatesCollidingReviewersAndGuardsMixedFamilies(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+
+	// Caso 1: chef primario (openai) falla por cuota sin editar nada; chef cae a anthropic,
+	// construye el cambio y los revisores anthropic rotan automáticamente a google.
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	agents["chef"] = MockAgent{ID: "codex-quota", Fam: FamilyOpenAI, Fn: func(AgentRequest) (string, error) {
+		return "", fmt.Errorf("codex: %w: quota reached", ErrQuota)
+	}}
+	anthropicRevCalled := int32(0)
+	googleRevCalled := int32(0)
+	for _, r := range []string{"reviewer:quality", "reviewer:security", "reviewer:ux", "reviewer:ui"} {
+		role := r
+		agents[role] = MockAgent{ID: role + "-anthropic", Fam: FamilyAnthropic, Fn: func(AgentRequest) (string, error) {
+			atomic.AddInt32(&anthropicRevCalled, 1)
+			return "[✅ LGTM]", nil
+		}}
+	}
+	chains := map[string][]Agent{
+		"chef": {
+			MockAgent{ID: "claude-chef", Fam: FamilyAnthropic, Fn: func(req AgentRequest) (string, error) {
+				if m := reChunkID.FindStringSubmatch(req.Prompt); m != nil && strings.HasPrefix(m[1], "01_") {
+					os.WriteFile(filepath.Join(req.WorkDir, "src", "a.txt"), []byte("uno\ndos\n"), 0o644)
+				}
+				return "hecho", nil
+			}},
+		},
+	}
+	for _, r := range []string{"reviewer:quality", "reviewer:security", "reviewer:ux", "reviewer:ui"} {
+		role := r
+		chains[role] = []Agent{
+			MockAgent{ID: role + "-google", Fam: FamilyGoogle, Fn: func(AgentRequest) (string, error) {
+				atomic.AddInt32(&googleRevCalled, 1)
+				return "[✅ LGTM]", nil
+			}},
+		}
+	}
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.FallbackChains = chains
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageIntegrated {
+		t.Fatalf("chef fallback con rotación de revisores debe completar: %+v %v\n%s", res, err, log.String())
+	}
+	if anthropicRevCalled != 0 || googleRevCalled == 0 {
+		t.Fatalf("ningún revisor anthropic debió ejecutarse (anthropic=%d, google=%d)", anthropicRevCalled, googleRevCalled)
+	}
+	if !strings.Contains(log.String(), "rota automáticamente a") {
+		t.Fatalf("esperaba traza de rotación automática:\n%s", log.String())
+	}
+	recPath := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	var rec Record
+	rawRec, _ := os.ReadFile(recPath)
+	_ = json.Unmarshal(rawRec, &rec)
+	if len(rec.ChefFamilies) != 1 || rec.ChefFamilies[0] != FamilyAnthropic {
+		t.Fatalf("chef_families debe registrar únicamente anthropic (openai no editó): %+v", rec.ChefFamilies)
+	}
+
+	// Caso 2: autoría mixta (openai escribe chunk 01, anthropic intenta caer a google en integración tras escribir):
+	// si ya escribieron openai y anthropic, un tercer chef google agotaría las 3 familias y debe pausar en StagePaused.
+	repo2, vault2, work2 := setup(t)
+	agents2, _ := mockFactory(t, "FTD", false)
+	agents2["spec"] = MockAgent{ID: "spec2", Fam: FamilyAnthropic, Fn: func(AgentRequest) (string, error) {
+		return `{"intent":"Dos tareas.","scope":"Dentro: src/a.txt.","checklist":[{"task":"Añadir dos","check":"tiene dos"},{"task":"Añadir tres","check":"tiene tres"}],"next":"Construir."}`, nil
+	}}
+	agents2["prep"] = MockAgent{ID: "prep2", Fam: FamilyAnthropic, Fn: func(req AgentRequest) (string, error) {
+		ids := regexp.MustCompile(`### (\S+)`).FindAllStringSubmatch(req.Prompt, -1)
+		var parts []string
+		for _, m := range ids {
+			switch {
+			case strings.HasPrefix(m[1], "01_"):
+				parts = append(parts, `"`+m[1]+`":{"verify":["grep -q dos src/a.txt"],"red":["grep -q dos src/a.txt"],"failure_proof":"sin dos falla"}`)
+			case strings.HasPrefix(m[1], "02_"):
+				parts = append(parts, `"`+m[1]+`":{"verify":["grep -q tres src/a.txt"],"red":["grep -q tres src/a.txt"],"failure_proof":"sin tres falla"}`)
+			default:
+				parts = append(parts, `"`+m[1]+`":{"verify":["test -f src/a.txt"],"failure_proof":"sin archivo falla"}`)
+			}
+		}
+		return `{"chunks":{` + strings.Join(parts, ",") + `}}`, nil
+	}}
+	agents2["chef"] = MockAgent{ID: "chef-openai", Fam: FamilyOpenAI, Fn: func(req AgentRequest) (string, error) {
+		m := reChunkID.FindStringSubmatch(req.Prompt)
+		if m != nil && strings.HasPrefix(m[1], "01_") {
+			os.WriteFile(filepath.Join(req.WorkDir, "src", "a.txt"), []byte("uno\ndos\n"), 0o644)
+			return "ok", nil
+		}
+		return "", fmt.Errorf("codex: %w: quota", ErrQuota)
+	}}
+	for _, r := range []string{"reviewer:quality", "reviewer:security", "reviewer:ux", "reviewer:ui"} {
+		agents2[r] = MockAgent{ID: r + "-anthropic", Fam: FamilyAnthropic, Fn: func(AgentRequest) (string, error) { return "[✅ LGTM]", nil }}
+	}
+	chains2 := map[string][]Agent{
+		"chef": {
+			MockAgent{ID: "chef-anthropic", Fam: FamilyAnthropic, Fn: func(req AgentRequest) (string, error) {
+				m := reChunkID.FindStringSubmatch(req.Prompt)
+				if m != nil && strings.HasPrefix(m[1], "02_") {
+					os.WriteFile(filepath.Join(req.WorkDir, "src", "a.txt"), []byte("uno\ndos\ntres\n"), 0o644)
+					return "ok", nil
+				}
+				return "", fmt.Errorf("claude: %w: quota", ErrQuota)
+			}},
+			MockAgent{ID: "chef-google", Fam: FamilyGoogle, Fn: func(AgentRequest) (string, error) {
+				return "no debería ejecutarse", nil
+			}},
+		},
+	}
+	for _, r := range []string{"reviewer:quality", "reviewer:security", "reviewer:ux", "reviewer:ui"} {
+		chains2[r] = []Agent{
+			MockAgent{ID: r + "-google", Fam: FamilyGoogle, Fn: func(AgentRequest) (string, error) { return "[✅ LGTM]", nil }},
+		}
+	}
+	var log2 bytes.Buffer
+	o2 := opts(repo2, vault2, work2, agents2, &log2)
+	o2.FallbackChains = chains2
+	res2, err := Run(context.Background(), o2)
+	if err != nil || res2.Stage != StagePaused {
+		t.Fatalf("usar las 3 familias en chef dejaría sin revisor independiente y debe pausar: %+v %v\n%s", res2, err, log2.String())
+	}
+	if !strings.Contains(log2.String(), "respaldo de chef (mock:chef-google) descartado") {
+		t.Fatalf("debió descartar chef-google por agotar familias:\n%s", log2.String())
+	}
+}
+
+func TestAgyRunSpillsOversizedPromptToTempFileAndCleansUp(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("script POSIX")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-agy.sh")
+	// Extrae el nombre .bf-prompt-*.tmp del argumento -p, comprueba su tamaño y responde JSON.
+	body := `#!/bin/sh
+prompt_arg=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-p" ]; then
+    prompt_arg="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+tmp_file=$(printf "%s" "$prompt_arg" | tr ' ' '\n' | grep '^\.bf-prompt-.*\.tmp$' | head -n 1)
+if [ -z "$tmp_file" ] || [ ! -f "$tmp_file" ]; then
+  printf '{"status":"ERROR","error":"missing prompt file"}\n'
+  exit 1
+fi
+bytes=$(wc -c < "$tmp_file" | tr -d ' ')
+printf '{"status":"OK","response":"leidos:%s","model":"gemini-3.8-flash-high","usage":{"input_tokens":10,"output_tokens":5}}\n' "$bytes"
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	bigLen := agyMaxPrompt(runtime.GOOS) + 5000
+	big := strings.Repeat("x", bigLen)
+	agent := CLIAgent{Provider: "agy", Binary: script, Model: "gemini-3.8-flash-high"}
+	var res AgentResult
+	err := retryTextBusy(func() (err error) {
+		res, err = agent.Run(context.Background(), AgentRequest{Role: "chef", WorkDir: work, Prompt: big, Edit: true})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("CLIAgent.Run con prompt grande en agy: %v", err)
+	}
+	if res.Output != fmt.Sprintf("leidos:%d", bigLen) || res.Usage.Model != "gemini-3.8-flash-high" {
+		t.Fatalf("respuesta inesperada: %+v", res)
+	}
+	matches, _ := filepath.Glob(filepath.Join(work, ".bf-prompt-*.tmp"))
+	if len(matches) != 0 {
+		t.Fatalf("el archivo temporal de prompt debía limpiarse: %v", matches)
+	}
+}
+
+func TestParseOutputHardeningObjectErrorsAndNoise(t *testing.T) {
+	t.Parallel()
+	// 1) agy con ruido previo en stdout y "error" como objeto JSON con cuota 429.
+	_, u, perr := parseOutput("agy", "Aviso: actualización disponible\n"+`{"status":"ERROR","model":"gemini-3.8-flash-high","error":{"code":429,"message":"Rate limit exceeded"},"usage":{"input_tokens":3}}`)
+	if u.Model != "gemini-3.8-flash-high" || !errors.Is(quotaErr("agy", "reviewer:quality", perr), ErrQuota) {
+		t.Fatalf("agy error objeto: model=%q perr=%q", u.Model, perr)
+	}
+	// 2) claude con línea de aviso previa y objeto error sin is_error explícito.
+	_, _, perr = parseOutput("claude", "warning: experimental flag\n"+`{"type":"error","error":{"type":"rate_limit_error","message":"You hit your usage limit"}}`)
+	if !errors.Is(quotaErr("claude", "spec", perr), ErrQuota) {
+		t.Fatalf("claude error objeto: %q", perr)
+	}
+	// 3) codex con texto plano no-JSON (p. ej. binario mock) conserva raw; con evento error objeto extrae mensaje.
+	txt, _, perr := parseOutput("codex", "salida plana")
+	if txt != "salida plana" || perr != "" {
+		t.Fatalf("codex texto plano: %q %q", txt, perr)
+	}
+	_, u, perr = parseOutput("codex", `{"type":"turn.failed","model":"gpt-6.2-astra","error":{"code":429,"message":"Too many requests"}}`)
+	if u.Model != "gpt-6.2-astra" || !errors.Is(quotaErr("codex", "chef", perr), ErrQuota) {
+		t.Fatalf("codex error objeto: model=%q perr=%q", u.Model, perr)
+	}
+}
+
+// retryTextBusy reintenta f mientras falle con ETXTBSY («text file busy»): en
+// Linux, un test paralelo que hace fork justo cuando otro acaba de escribir su
+// script ejecutable retiene el descriptor de escritura hasta su exec, y el exec
+// del script falla. Es una carrera del entorno de pruebas, no del código.
+func retryTextBusy(f func() error) error {
+	var err error
+	for i := 0; i < 20; i++ {
+		if err = f(); err == nil || !strings.Contains(err.Error(), "text file busy") {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return err
 }

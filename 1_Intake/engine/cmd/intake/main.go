@@ -95,6 +95,7 @@ func cmdNew(args []string, out, errOut io.Writer, now func() time.Time) int {
 	fs := flag.NewFlagSet("new", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	title := fs.String("title", "", "título del WorkItem")
+	project := fs.String("project", "", "proyecto destino (decide qué zonas de riesgo aplican; vacío = todas)")
 	request := fs.String("request", "", "texto de la petición")
 	fromFile := fs.String("from-file", "", "archivo con el texto de la petición")
 	dir := fs.String("dir", "", "carpeta de WorkItems (por defecto <raíz del repo>/1_Intake/work_items)")
@@ -127,7 +128,7 @@ func cmdNew(args []string, out, errOut io.Writer, now func() time.Time) int {
 		}
 		source, text = "file", string(raw)
 	}
-	path, err := intake.New(intake.NewOptions{Dir: *dir, Title: *title, Request: text, Source: source, Now: now()})
+	path, err := intake.New(intake.NewOptions{Dir: *dir, Title: *title, Request: text, Source: source, Project: *project, Now: now()})
 	if err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError

@@ -187,17 +187,22 @@ func TestValidate_G4BlocksSecrets(t *testing.T) {
 func TestRiskZones_FromVaultTable(t *testing.T) {
 	vault := t.TempDir()
 	os.MkdirAll(filepath.Join(vault, "wiki"), 0o755)
-	table := "| ID | Proyecto | Rutas | Nivel | Compuerta | G5 |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n" +
+	table := "# Zonas\n\n## Catálogo de Zonas de Riesgo\n\n| ID | Proyecto | Rutas | Nivel | Compuerta | G5 |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n" +
 		"| `RZ-001` | `bf` | `GengiSWAP/engine/` | `CRITICO` | PR | x |\n" +
-		"| `RZ-007` | `bf` | `db/migrations/**`, `src/auth/` | `ALTO` | PR | x |\n"
+		"| `RZ-007` | `bf` | `db/migrations/**`, `src/auth/` | `ALTO` | PR | x |\n" +
+		"| `RZ-009` | `*` | `src/auth/` | `ALTO` | PR | x |\n"
 	os.WriteFile(filepath.Join(vault, "wiki", "risk_zones.md"), []byte(table), 0o644)
 	zones, err := LoadRiskZones(vault)
-	if err != nil || len(zones) != 2 || len(zones[1].Paths) != 2 {
+	if err != nil || len(zones) != 3 || len(zones[1].CoversPaths) != 2 {
 		t.Fatalf("zonas mal leídas: %+v, %v", zones, err)
 	}
-	got := MatchRiskZones(zones, []string{"src/auth/login.go", "docs/x.md", "db/migrations/2026/01.sql"})
-	if strings.Join(got, ",") != "RZ-007" {
-		t.Fatalf("coincidencias = %v", got)
+	files := []string{"src/auth/login.go", "docs/x.md", "db/migrations/2026/01.sql"}
+	// Las zonas de «bf» solo aplican a bf; la global, a todos.
+	if got := MatchRiskZones(zones, "bf", files); strings.Join(got, ",") != "RZ-007,RZ-009" {
+		t.Fatalf("bf: coincidencias = %v", got)
+	}
+	if got := MatchRiskZones(zones, "otro", files); strings.Join(got, ",") != "RZ-009" {
+		t.Fatalf("otro proyecto: solo la global, got %v", got)
 	}
 	if none, _ := LoadRiskZones(t.TempDir()); len(none) != 0 {
 		t.Fatal("una bóveda sin risk_zones.md debe dar lista vacía")
@@ -355,7 +360,7 @@ func TestAffectedPathsWithCommasRoundTrip(t *testing.T) {
 	if strings.Join(wi.AffectedPaths, "|") != "datos/ventas,2025.csv|src/export/" {
 		t.Fatalf("una ruta con coma no debe dividirse: %q", wi.AffectedPaths)
 	}
-	zones := MatchRiskZones([]RiskZone{{ID: "RZ-1", Paths: []string{"datos/ventas,2025.csv"}}}, wi.AffectedPaths)
+	zones := MatchRiskZones([]RiskZone{{ID: "RZ-1", CoversPaths: []string{"datos/ventas,2025.csv"}}}, "", wi.AffectedPaths)
 	if strings.Join(zones, ",") != "RZ-1" {
 		t.Fatalf("la ruta debe coincidir con su zona: %v", zones)
 	}
@@ -370,5 +375,71 @@ func TestConditionalWordIsNotADependency(t *testing.T) {
 	}
 	if Classify(wi).Lane != LaneFTD {
 		t.Fatal("una decisión independiente sigue en FTD")
+	}
+}
+
+// Criterio de aceptación en el triaje: misma ruta y misma bóveda, dos proyectos.
+// El WorkItem guarda su proyecto y solo recibe sus zonas y las globales.
+func TestTriageRiskZonesRespectWorkItemProject(t *testing.T) {
+	vault := t.TempDir()
+	os.MkdirAll(filepath.Join(vault, "wiki"), 0o755)
+	os.WriteFile(filepath.Join(vault, "wiki", "risk_zones.md"), []byte("# Zonas\n\n## Catálogo de Zonas de Riesgo\n\n"+
+		"| ID | Proyecto | Rutas | Nivel | Compuerta | G5 |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n"+
+		"| `RZ-A` | `alfa` | `src/auth/` | `ALTO` | PR | x |\n| `RZ-G` | `*` | `src/auth/` | `CRITICO` | PR | x |\n"), 0o644)
+	dir := t.TempDir()
+	for project, want := range map[string]string{"alfa": "RZ-A,RZ-G", "beta": "RZ-G"} {
+		path, err := New(NewOptions{Dir: dir, Title: "Cambio en auth " + project, Request: "Ajusta el login", Source: "cli", Project: project, Now: time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wi := fill(t, path, map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "false", "affected_paths": "[src/auth/login.go]"})
+		if wi.Project != project {
+			t.Fatalf("el WorkItem debe guardar su proyecto: %q", wi.Project)
+		}
+		res, issues, err := Triage(path, vault, time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC))
+		if err != nil || len(issues) > 0 {
+			t.Fatalf("%s: %v %v", project, err, issues)
+		}
+		if got := strings.Join(res.RiskZones, ","); got != want {
+			t.Fatalf("%s: zonas %q, esperaba %q", project, got, want)
+		}
+	}
+}
+
+func TestMaturity_NewLoadAndValidate(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	// Valores válidos: beta, prod y vacío.
+	for _, m := range []string{"", "beta", "prod"} {
+		p, err := New(NewOptions{Dir: dir, Title: "Madurez " + m, Request: "Petición", Source: "cli", Maturity: m, Now: now})
+		if err != nil {
+			t.Fatalf("New(%q): %v", m, err)
+		}
+		wi := fill(t, p, map[string]string{"authorizes_change": "no"})
+		if wi.Maturity != m {
+			t.Fatalf("Maturity = %q, esperado %q", wi.Maturity, m)
+		}
+		if issues := Validate(wi); len(issues) > 0 {
+			t.Fatalf("Validate(%q): %v", m, issues)
+		}
+	}
+
+	// New rechaza maturity inválido.
+	if _, err := New(NewOptions{Dir: dir, Title: "Inválida", Request: "Petición", Source: "cli", Maturity: "alpha", Now: now}); err == nil {
+		t.Fatal("New debía rechazar maturity=alpha")
+	}
+
+	// Validate rechaza maturity inválido en frontmatter.
+	p := mustNew(t, dir, "Editado inválido", "Petición")
+	wi := fill(t, p, map[string]string{"authorizes_change": "no", "maturity": `"staging"`})
+	var found bool
+	for _, iss := range Validate(wi) {
+		if iss.Field == "maturity" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Validate debía rechazar maturity=staging: %v", Validate(wi))
 	}
 }

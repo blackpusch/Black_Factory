@@ -48,7 +48,7 @@ func TestCLI_SuccessPath(t *testing.T) {
 	os.WriteFile(filepath.Join(task, "build.json"), js, 0o644)
 	vault := filepath.Join(base, "vault")
 	os.MkdirAll(filepath.Join(vault, "wiki"), 0o755)
-	os.WriteFile(filepath.Join(vault, "wiki", "risk_zones.md"), []byte("|\n"), 0o644)
+	os.WriteFile(filepath.Join(vault, "wiki", "risk_zones.md"), []byte("# Zonas\n\n## Catálogo de Zonas de Riesgo\n\n| ID | Proyecto | Rutas | Nivel | Compuerta | G5 |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n"), 0o644)
 	rep := filepath.Join(base, "q.md")
 	os.WriteFile(rep, []byte("[✅ LGTM]\n"), 0o644)
 

@@ -1,21 +1,37 @@
 {
-  "_comentario": "Modelo por segmento. Familias: claude-* Anthropic, gpt-* OpenAI, gemini-* Google (la familia la da el modelo, no la CLI). Ningún revisor puede ser de la familia del chef. fallback: se usa si el principal agota su cuota y no rompe esa regla. El chef no tiene respaldo: Anthropic y Google ya revisan.",
+  "_comentario": "Modelo por segmento. Familias: claude-* Anthropic, gpt-* OpenAI, gemini-* Google (la familia la da el modelo, no la CLI). Ningún revisor puede ser de la(s) familia(s) que construyeron el código. fallback/fallbacks: cadena ordenada si el principal agota su cuota o supera su timeout; si el chef rota a otra familia, los revisores de esa familia conmutan automáticamente a su respaldo independiente.",
   "roles": {
-    "intake":            { "provider": "claude", "model": "claude-sonnet-5-5",
-                           "fallback": { "provider": "agy", "model": "gemini-3.8-flash-high" } },
-    "spec":              { "provider": "claude", "model": "claude-opus-5-5",
-                           "fallback": { "provider": "codex", "model": "gpt-6.2-astra", "effort": "medium" } },
-    "prep":              { "provider": "claude", "model": "claude-opus-5-5",
-                           "fallback": { "provider": "codex", "model": "gpt-6.2-astra", "effort": "medium" } },
-    "chef":              { "provider": "codex",  "model": "gpt-6.2-astra", "effort": "medium" },
-    "reviewer:security": { "provider": "claude", "model": "claude-opus-5-5",
-                           "fallback": { "provider": "agy", "model": "gemini-3.8-flash-high" } },
-    "reviewer:quality":  { "provider": "agy",    "model": "gemini-3.8-flash-high",
-                           "fallback": { "provider": "claude", "model": "claude-sonnet-5-5" } },
-    "reviewer:ux":       { "provider": "agy",    "model": "gemini-3.8-flash-high",
-                           "fallback": { "provider": "claude", "model": "claude-sonnet-5-5" } },
-    "reviewer:ui":       { "provider": "claude", "model": "claude-opus-5-5",
-                           "fallback": { "provider": "agy", "model": "gemini-3.8-flash-high" } }
+    "intake":            { "provider": "claude", "model": "claude-sonnet-5-5", "timeout_minutes": 15,
+                           "fallback": { "provider": "agy", "model": "gemini-3.8-flash-high", "timeout_minutes": 15 } },
+    "spec":              { "provider": "claude", "model": "claude-opus-5-5", "timeout_minutes": 15,
+                           "fallback": { "provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "timeout_minutes": 15 } },
+    "prep":              { "provider": "claude", "model": "claude-opus-5-5", "timeout_minutes": 15,
+                           "fallback": { "provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "timeout_minutes": 15 } },
+    "chef":              { "provider": "codex",  "model": "gpt-6.2-astra", "effort": "high", "timeout_minutes": 25,
+                           "fallbacks": [
+                             { "provider": "claude", "model": "claude-opus-5-5", "timeout_minutes": 25 },
+                             { "provider": "agy", "model": "gemini-3.8-flash-high", "effort": "high", "timeout_minutes": 25 }
+                           ] },
+    "reviewer:security": { "provider": "claude", "model": "claude-opus-5-5", "timeout_minutes": 15,
+                           "fallbacks": [
+                             { "provider": "agy", "model": "gemini-3.8-flash-high", "timeout_minutes": 15 },
+                             { "provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "timeout_minutes": 15 }
+                           ] },
+    "reviewer:quality":  { "provider": "agy", "model": "gemini-3.8-flash-high", "timeout_minutes": 15,
+                           "fallbacks": [
+                             { "provider": "claude", "model": "claude-sonnet-5-5", "timeout_minutes": 15 },
+                             { "provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "timeout_minutes": 15 }
+                           ] },
+    "reviewer:ux":       { "provider": "agy", "model": "gemini-3.8-flash-high", "timeout_minutes": 15,
+                           "fallbacks": [
+                             { "provider": "claude", "model": "claude-sonnet-5-5", "timeout_minutes": 15 },
+                             { "provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "timeout_minutes": 15 }
+                           ] },
+    "reviewer:ui":       { "provider": "claude", "model": "claude-opus-5-5", "timeout_minutes": 15,
+                           "fallbacks": [
+                             { "provider": "agy", "model": "gemini-3.8-flash-high", "timeout_minutes": 15 },
+                             { "provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "timeout_minutes": 15 }
+                           ] }
   },
   "enforce_distinct_reviewer_family": true
 }

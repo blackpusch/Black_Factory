@@ -19,33 +19,52 @@ paquete con ID, ciclos, filtro de riesgo).
 | Segmento | Modelo | Respaldo si se agota la cuota |
 | :--- | :--- | :--- |
 | `intake` (triaje) | Claude Sonnet 5.5 | Gemini 3.8 Flash (agy) |
-| `spec` (FTD, spec, plan) | Claude Opus 5.5 | gpt-6.2-astra (codex) |
-| `prep` (verificación y comprobación roja) | Claude Opus 5.5 | gpt-6.2-astra (codex) |
-| `chef` (código) | gpt-6.2-astra, razonamiento `medium` (codex) | — (ver abajo) |
-| `reviewer:security` / `reviewer:ui` | Claude Opus 5.5 | Gemini 3.8 Flash (agy) |
-| `reviewer:quality` / `reviewer:ux` | Gemini 3.8 Flash (agy) | Claude Sonnet 5.5 |
+| `spec` (FTD, spec, plan) | Claude Opus 5.5 | gpt-6.2-astra, razonamiento `high` (codex) |
+| `prep` (verificación y comprobación roja) | Claude Opus 5.5 | gpt-6.2-astra, razonamiento `high` (codex) |
+| `chef` (código) | gpt-6.2-astra, razonamiento `high` (codex) | Claude Opus 5.5 → Gemini 3.8 Flash High (agy) |
+| `reviewer:security` / `reviewer:ui` | Claude Opus 5.5 | Gemini 3.8 Flash (agy) → gpt-6.2-astra (codex) |
+| `reviewer:quality` / `reviewer:ux` | Gemini 3.8 Flash High (agy) | Claude Sonnet 5.5 → gpt-6.2-astra (codex) |
 
 - **La familia la da el modelo, no la CLI**: `agy` también sirve modelos Claude;
   `claude-*` es Anthropic, `gpt-*` OpenAI y `gemini-*` Google. Con
-  `enforce_distinct_reviewer_family`, ningún revisor (ni su respaldo) puede ser
-  de la familia del `chef`: `bf check` lo comprueba y `bf` descarta un respaldo
-  que la rompa.
-- El `chef` no tiene respaldo: Anthropic y Google ya revisan.
+  `enforce_distinct_reviewer_family`, ningún revisor puede pertenecer a ninguna
+  de las familias que construyeron código en la tarea (`chef_families`,
+  conservada en `runs/<WI>.json` para `bf resume`): `bf check` verifica la
+  viabilidad de toda la cadena de respaldos, y si el `chef` cae a otra familia
+  (p. ej. Anthropic), los revisores de esa familia conmutan automáticamente a su
+  respaldo independiente.
+- `"swarm": true` es **opt-in**: por defecto está desactivado en `models.json` para
+  que `reviewer:quality` y `reviewer:ux` corran como agente único en `agy`. Si se
+  activa en `models.json`, envía la petición a `agy -p` con `/swarm`.
+- `timeout_minutes` fija el límite por rol (`15` por defecto en lectura/revisores,
+  `25` en `chef`), con aislamiento de grupo de procesos (`Setpgid`/`taskkill /T`)
+  y `WaitDelay` de 5 s. Si un rol supera su timeout o agota cuota, `bf` recorre su
+  cadena `fallback`/`fallbacks` (tras limpiar archivos fuera de alcance si era el
+  `chef`) o pausa la ejecución.
+- **Prompts grandes en `agy`**: cuando el prompt supera el límite de argumentos
+  del sistema operativo (`agyMaxPrompt`), `CLIAgent.Run` lo vuelca a un archivo
+  temporal `.bf-prompt-*.tmp` dentro del directorio de trabajo y lo limpia al
+  terminar la invocación.
 - `effort` (codex, agy) fija el nivel de razonamiento.
 
-## Consumo y cuota
+## Consumo, cuota y timeouts
 
 - Cada invocación usa el modo JSON de su CLI y registra en la telemetría de la
   factoría los tokens (entrada, salida, caché, razonamiento) y el coste en USD
   cuando la CLI lo informa (claude). `bf stats [--project p]` lo resume por
   agente y por rol, de todos los proyectos o de uno.
-- **Cuota agotada a mitad de un paso:** `bf` reconoce el error («quota»,
-  «rate limit», «resets in»…). Si el rol tiene un respaldo válido, sigue con él;
-  si no, guarda la ejecución en `paused-quota` (con la etapa desde la que
-  continuar y el mensaje del proveedor, p. ej. «Resets in 1h2m») y termina con
-  el código 3. `bf resume` continúa desde ese punto. Los motores no avanzan con
-  una respuesta incompleta: un paso a medias se repite (el trabajo sin commit
-  del chef queda en el worktree y gengis lo verifica en el siguiente `check`).
+- **Cuota agotada o timeout a mitad de un paso:** `bf` reconoce el error de cuota
+  («quota», «rate limit», «resets in»…) y `ErrTimeout`. Si el rol tiene un respaldo
+  válido, sigue con él; si no, guarda la ejecución en `paused-quota` (con la etapa
+  desde la que continuar) y termina con el código 3. `bf resume` continúa desde
+  ese punto. Los motores no avanzan con una respuesta incompleta: un paso a medias
+  se repite (el trabajo sin commit del chef queda en el worktree y gengis lo
+  verifica en el siguiente `check`).
+- **Auto-formateo mecánico:** inmediatamente después de cada entrega del `chef` y
+  antes de `gengis check`, `bf` ejecuta las reglas `formatters` congeladas en
+  `build.json` sin shell y **solo** sobre archivos modificados o nuevos
+  permitidos directamente en `CanModify` (nunca sobre sidecars ni archivos fuera
+  de alcance).
 - Al cerrar el anillo, `bf` ejecuta `build reverify`: si alguna verificación de
   un chunk ya no se cumple sobre el HEAD final, se detiene antes de gastar
   revisores.
@@ -56,9 +75,24 @@ paquete con ID, ciclos, filtro de riesgo).
 cd Orchestrator/engine && CGO_ENABLED=0 go build -o ../bf ./cmd/bf && cd ../..
 Orchestrator/bf check
 Orchestrator/bf run --request "Añade la media a calc" --repo /ruta/app --vault 0_Brain/vault --project app \
-  --target main --test "go test ./..." [--auto-decide]
+  --target main --test "go test ./..." [--maturity beta|prod] [--format ".go:gofmt -w"] \
+  [--sidecar ".uid"] [--ignore-generated ".godot/**"] [--auto-decide]
 Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 ```
+
+### Configuración por proyecto (`.blackfactory.json`) y banderas CLI
+
+- Opcionalmente, la raíz del repositorio destino puede declarar `.blackfactory.json`
+  con `maturity` (`"beta"` | `"prod"`, por defecto `"prod"`), `formatters`
+  (`[{"extensions": [".go"], "command": ["gofmt", "-w"]}]`, sin intérpretes de
+  shell), `sidecars` (`[".uid", ".import"]`) e `ignore_generated` (`[".godot/**"]`).
+- **Inmutabilidad:** `bf` y `3_Builder` leen `.blackfactory.json` desde Git (`HEAD`
+  en triaje y `BaseCommit` al construir la tarea), nunca desde el worktree
+  mutable del `chef`, y lo congelan en `build.json`.
+- **Precedencia:** las banderas explícitas de `bf run` (`--maturity`, `--format`,
+  `--sidecar`, `--ignore-generated`, todas repetibles salvo `--maturity`) tienen
+  precedencia sobre `.blackfactory.json` y se conservan en `runs/<WI>.json` para
+  `bf resume`.
 
 - **Decisiones del Autor en GengiSWAP** (aprobar el plan, GO_NEXT/RETRY/ABORT):
   por defecto las toma una persona en la terminal. Con `--auto-decide` las
@@ -73,6 +107,17 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 - **Integración**: solo por la vía rápida. Sin `--target`, la ejecución
   termina en `ready`; con `--target` hace falta al menos un `--test` (si no,
   termina en `needs-action`, código 3).
+
+## Identidad del proyecto (`--project`)
+
+- Decide qué FTD, lecciones y zonas de riesgo de la bóveda corresponden a la
+  tarea. Sin `--project`, es el nombre del repositorio normalizado (p. ej.
+  `ecomfy-call-distribution`), no un `default` común que mezclaría repositorios.
+- Viaja al WorkItem (`project`), al documento (`projects/<proyecto>/…`) y al
+  paquete de revisión, que lo deduce de la ruta del documento, así que se
+  conserva al reanudar.
+- Una zona de riesgo aplica si su columna Proyecto nombra al proyecto o es `*`
+  (ver `0_Brain/schemas/risk_zones.template.md`).
 
 ## Estado (`--workdir`, por defecto `<repo>/../<repo>.blackfactory`)
 
@@ -91,6 +136,43 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   es conocimiento, así que tampoco va a la bóveda.
 - El `events.jsonl` de un workdir de versiones anteriores se migra solo en la
   siguiente `bf run`, `resume` o `retro` (queda como `events.jsonl.migrado`).
+- **Cierre por tarea (`task_closed`).** Al terminar una tarea en `integrated`,
+  `aborted` o `escalated`, `bf run`/`resume` añade un resumen calculado sin LLM
+  releyendo la telemetría de ese WorkItem (incluidas corridas anteriores de
+  `resume`): `work_item_id`, `target_repo`, `final_stage`, `gate_route`
+  (`fast_track` | `human_review` | `none` si no llegó al filtro),
+  `duration_sec` (reloj de pared desde el primer evento, incluye esperas),
+  `qa_attempts`, `review_cycles`, `had_rework` (algún QA falló o hubo más de un
+  ciclo), `total_tokens` (`input` incluye la caché), `cost_usd` y `cost_source`
+  (`reported`, o `partial` con `unpriced_calls` llamadas sin coste informado).
+  Una tarea reabierta con `resume` puede cerrarse otra vez: vale el último.
+- **Resumen por tarea (`bf stats --tasks [--project p] [--json]`).** Lee los
+  `task_closed` (el último de cada WorkItem): etapa final, ruta del gate,
+  horas, intentos de QA, ciclos, retrabajo y coste, con la tasa de retrabajo
+  sobre las tareas terminadas (sin contar abandonadas).
+- **Defectos post-integración (`bf stats --post-integrate [--window-days 14]
+  [--target-repo <repo>]... [--json]`).** Sin LLM, sobre `git log --all` de los
+  repositorios destino (los de las corridas registradas, más `--target-repo`):
+  por cada commit de tarea (trailer `Work-Item`, o los anteriores al trailer con
+  «Integrado por Black Factory … Tarea: <slug>», marcados *legado*) cuenta los
+  commits `fix:`/`hotfix:`/`revert:` (también con alcance o `Revert "…"`)
+  posteriores dentro de la ventana que tocan **sus líneas**: alguna línea de la
+  vecindad ±3 de los hunks del fix (lado del padre, así cuentan también los
+  borrados), vista con `git blame` en el padre del fix, pertenece a la tarea. Un
+  revert que cita «This reverts commit <sha>» se atribuye directo por SHA.
+  `--by-file` añade el criterio por archivo (cualquier fix en un archivo de la
+  tarea) como apoyo para ver archivos calientes. La tasa se calcula solo sobre
+  tareas con la ventana cerrada.
+- **Corridas abandonadas.** `bf check` y `bf stats` barren primero los workdirs
+  del registro `telemetria/workdirs.txt` (lo actualizan `bf run`/`resume`; con
+  `--workdir` se añade otro): una corrida en `intake`, `doc-draft`,
+  `plan-draft`, `building`, `incomplete` o `paused-quota` sin actividad
+  (último evento de su WorkItem o última escritura de su `runs/*.json`) durante
+  más de `stale_after_days` (en `models.json`; por defecto 3, negativo lo
+  desactiva) pasa a `abandoned` y emite su `task_closed`. Las etapas que
+  esperan a una persona (`hitl`, `spec-approval`, `aclarar`, `needs-action`,
+  `ready`) no se tocan. Es reversible: la etapa anterior queda en
+  `resume_stage` y `bf resume` la retoma.
 
 ## Integración
 
@@ -117,6 +199,10 @@ Orchestrator/bf retro [--vault 0_Brain/vault] <workdir>          # destila las t
 Orchestrator/bf retro [--vault 0_Brain/vault] --pin L-003        # o --discard / --activate
 ```
 
+- **Automática:** `bf run` y `bf resume` ejecutan la retro al terminar una
+  tarea lista o integrada (`--no-retro` la desactiva). Sin observaciones nuevas
+  no llama a ningún agente; si falla, solo avisa por stderr y no cambia el
+  código de salida ni el JSON de stdout.
 - `bf retro` recoge observaciones deterministas de las tareas terminadas del
   workdir (QA que falló, con la prueba que falló; entregas fuera de alcance;
   hallazgos corregidos o descartados; y lo que una persona corrigió de lo

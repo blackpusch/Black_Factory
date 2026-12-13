@@ -137,19 +137,33 @@ func TestContextForFiles_StructuredRiskHitsAndCaseInsensitiveWindowsPaths(t *tes
 		t.Fatalf("esperaba match case-insensitive en brain-engine-g4 (%v) y RZ-002 (%v): %+v", foundWiki, foundRZ2, ctxRes2)
 	}
 
-	// Major QA #4: ContextForFiles con --project distinto (ej. "gengiswap") debe incluir risk_hits transversales de "black-factory"
-	ctxSubProj, err := ContextForFiles(stats.DBPath, "gengiswap", []string{`GengiSWAP/engine/ring.go`})
-	if err != nil {
-		t.Fatalf("ContextForFiles gengiswap error: %v", err)
-	}
-	foundTransversalRZ := false
-	for _, r := range ctxSubProj {
-		if r.Type == "risk_zones" && len(r.RiskHits) == 1 && r.RiskHits[0].ID == "RZ-001" {
-			foundTransversalRZ = true
+	// Major QA #4 (revisado): una zona de "black-factory" ya no es un comodín global.
+	// Un subproyecto (p. ej. "gengiswap") la recibe solo si la fila lo declara.
+	rzHitsFor := func(project string) []RiskZoneHit {
+		res, err := ContextForFiles(stats.DBPath, project, []string{`GengiSWAP/engine/ring.go`})
+		if err != nil {
+			t.Fatalf("ContextForFiles %s: %v", project, err)
 		}
+		for _, r := range res {
+			if r.Type == "risk_zones" {
+				return r.RiskHits
+			}
+		}
+		return nil
 	}
-	if !foundTransversalRZ {
-		t.Fatalf("ContextForFiles(--project gengiswap) debia reportar RZ-001 transversal de black-factory: %+v", ctxSubProj)
+	if hits := rzHitsFor("gengiswap"); len(hits) != 0 {
+		t.Fatalf("una zona de black-factory no aplica a gengiswap si no lo declara: %+v", hits)
+	}
+	declared := strings.Replace(string(rawRiskZones), "| `RZ-001` | `black-factory` |", "| `RZ-001` | `black-factory, gengiswap` |", 1)
+	writeTestFile(t, root, "wiki/risk_zones.md", declared)
+	if _, err := BuildIndex(root); err != nil {
+		t.Fatalf("BuildIndex con RZ-001 declarada para gengiswap: %v", err)
+	}
+	if hits := rzHitsFor("gengiswap"); len(hits) != 1 || hits[0].ID != "RZ-001" {
+		t.Fatalf("declarada para «black-factory, gengiswap», RZ-001 aplica a gengiswap: %+v", hits)
+	}
+	if hits := rzHitsFor("otro-proyecto"); len(hits) != 0 {
+		t.Fatalf("y no a un proyecto no nombrado: %+v", hits)
 	}
 
 	// Caso 3: risk_zones.md con tabla malformada debe poblar RiskZonesParseError sin abortar la consulta

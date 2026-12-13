@@ -45,6 +45,13 @@ Documentos generados (bóveda privada, fuera de Git):
 La petición original citada (en un bloque fenced) no cuenta como contenido
 propio de ninguna sección.
 
+**Decisiones en un FTD.** Solo una persona resuelve las decisiones heredadas
+del WorkItem (`- [ ] Decisión: …`). Un agente no puede marcar casillas: `bf`
+convierte cualquier `[x]` suyo en `[ ]`. Si el agente escribe en `## Scope`
+sus propias líneas «- [ ] Decisión: …», `bf` las guarda como viñetas
+«- Decisión tomada: …». Así no se confunden con las heredadas, no bloquean el
+gate y no se acumulan entre reintentos.
+
 **Aprobación.** `spec approve` solo funciona en una terminal interactiva y
 exige escribir «aprobar». Es una barrera contra aprobaciones accidentales de un
 agente, **no un control de seguridad**: un agente podría simularla con una

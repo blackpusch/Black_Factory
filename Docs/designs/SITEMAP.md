@@ -14,6 +14,7 @@
 | `5_Cycle_Approver` | [../../5_Cycle_Approver/README.md](../../5_Cycle_Approver/README.md) | Implementado (motor `cycle` v1) | Consolidación de hallazgos con ID estable entre rondas, rebote a `3_Builder` y escalada |
 | `6_Filtro_de_Riesgo` | [../../6_Filtro_de_Riesgo/README.md](../../6_Filtro_de_Riesgo/README.md) | Implementado (motor `gate` v1) | Reglas deterministas, vía rápida o HITL (`[AUTOR]`) sobre `wiki/risk_zones.md` y `gate integrate` |
 | `Orchestrator` | [../../Orchestrator/README.md](../../Orchestrator/README.md) | Implementado (`bf`) | Tubería de punta a punta con un agente por rol (claude, codex, agy), revisores de otra familia de modelos que el chef, pausa reanudable por cuota con respaldos y `bf stats` |
+| `Transversal (bf v1.1)` | [./ORCHESTRATION_HARDENING.md](./ORCHESTRATION_HARDENING.md) | `Approved` | Endurecimiento de orquestación (`3 → 4 → 2 → 5 → 1`): timeouts con muerte de árbol de procesos y fallback, auto-formateo pre-check, validación de rutas reales contra el repo, `sidecars`/`ignore_generated` y perfil `maturity` (`beta`/`prod`) + Delta Review en rondas 2+ |
 
 ## Flujo EGM → GengiSWAP
 

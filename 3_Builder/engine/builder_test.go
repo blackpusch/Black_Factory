@@ -14,6 +14,7 @@ import (
 
 	brain "blackfactory/brain"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 	specwriter "blackfactory/specwriter"
 	ring "gengiswap/ring"
 )
@@ -517,5 +518,140 @@ func TestIDWidthKeepsOrder(t *testing.T) {
 	a, b := fmt.Sprintf("%0*d_x", idWidth(100), 10), fmt.Sprintf("%0*d_integracion", idWidth(100), 100)
 	if !(a < b) {
 		t.Fatalf("%s debe ordenarse antes que %s", a, b)
+	}
+}
+
+func TestTask_RejectsInventedCoverPathsAndCitesSiblings(t *testing.T) {
+	t.Parallel()
+	vault, repo := newVault(t), newRepo(t)
+	os.MkdirAll(filepath.Join(repo, "client", "test"), 0o755)
+	os.WriteFile(filepath.Join(repo, "client", "test", "smoke.txt"), []byte("ok\n"), 0o644)
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-qm", "client test dir")
+
+	doc := readyFTD(t, vault)
+	raw, _ := os.ReadFile(doc)
+	updated, err := intake.SetFrontmatter(string(raw), []string{"covers_paths"}, map[string]string{
+		"covers_paths": "[client/tests/]",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(doc, []byte(updated), 0o644)
+
+	tasks := filepath.Join(t.TempDir(), "gt")
+	wt := filepath.Join(t.TempDir(), "wt")
+	_, err = Task(TaskOptions{DocPath: doc, Repo: repo, TasksRoot: tasks, WorktreeRoot: wt, Now: now})
+	if err == nil {
+		t.Fatal("debía rechazar client/tests/ cuando solo existe client/test/")
+	}
+	if !strings.Contains(err.Error(), "client/tests/") || !strings.Contains(err.Error(), "test/") {
+		t.Fatalf("error debía citar ruta inválida y hermano real test/: %v", err)
+	}
+	if out, _ := exec.Command("git", "-C", repo, "branch", "--list", "bf/*").Output(); strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("no debía crear rama tras rechazar covers_paths: %s", out)
+	}
+}
+
+func TestTask_LoadsProjectConfigFromBaseCommitAndPropagatesToRing(t *testing.T) {
+	t.Parallel()
+	vault, repo := newVault(t), newRepo(t)
+
+	// Commit inicial con .blackfactory.json en BaseCommit.
+	cfgJSON := `{
+  "maturity": "beta",
+  "formatters": [{"extensions": [".go"], "command": ["gofmt", "-w"]}],
+  "sidecars": [".uid"],
+  "ignore_generated": [".godot/**", ".DS_Store"]
+}
+`
+	os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(cfgJSON), 0o644)
+	runGit(t, repo, "add", ".blackfactory.json")
+	runGit(t, repo, "commit", "-qm", "project config")
+
+	// Modificación sucia sin commitear en el working tree (NO debe leerse).
+	dirtyJSON := `{
+  "maturity": "prod",
+  "formatters": [{"extensions": [".go"], "command": ["eviltool"]}],
+  "sidecars": [".bad"],
+  "ignore_generated": ["dirty/**"]
+}
+`
+	os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(dirtyJSON), 0o644)
+
+	doc := readyFTD(t, vault)
+	tasks := filepath.Join(t.TempDir(), "gengis_task")
+	wt := filepath.Join(t.TempDir(), "wt")
+
+	// 1) Sin overrides: hereda todo de BaseCommit (ignorando working tree sucio).
+	res, err := Task(TaskOptions{DocPath: doc, Repo: repo, TasksRoot: tasks, WorktreeRoot: wt, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var man Manifest
+	rawMan, _ := os.ReadFile(filepath.Join(res.TaskDir, "build.json"))
+	if err := json.Unmarshal(rawMan, &man); err != nil {
+		t.Fatal(err)
+	}
+	if man.Maturity != bfcore.MaturityBeta {
+		t.Fatalf("Maturity = %q, esperado beta (desde BaseCommit)", man.Maturity)
+	}
+	if len(man.Formatters) != 1 || man.Formatters[0].Command[0] != "gofmt" {
+		t.Fatalf("Formatters inesperados: %+v", man.Formatters)
+	}
+	if strings.Join(man.Sidecars, ",") != ".uid" || strings.Join(man.IgnoreGenerated, ",") != ".godot/**,.DS_Store" {
+		t.Fatalf("Sidecars/IgnoreGenerated inesperados: %v / %v", man.Sidecars, man.IgnoreGenerated)
+	}
+
+	// Propagación a index.md y .ring/state.json vía ring.PlanTask.
+	fillChunks(t, res.TaskDir, map[string]string{
+		"01_anadir-columna-total": "true",
+		"02_documentar-columna":   "true",
+		"03_integracion":          "true",
+	})
+	var outBuf bytes.Buffer
+	cfg := ring.CLIConfig{
+		GengisRoot: filepath.Dir(tasks),
+		TaskDir:    res.TaskDir,
+		Now:        func() time.Time { return now },
+		In:         strings.NewReader("s\nok\n"),
+		Out:        &outBuf,
+	}
+	if err := ring.PlanTask(context.Background(), cfg); err != nil {
+		t.Fatalf("PlanTask: %v", err)
+	}
+	rawState, err := os.ReadFile(filepath.Join(res.TaskDir, ".ring", "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st ring.State
+	if err := json.Unmarshal(rawState, &st); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(st.Scope.Sidecars, ",") != ".uid" || strings.Join(st.Scope.IgnoreGenerated, ",") != ".godot/**,.DS_Store" {
+		t.Fatalf("state.json Scope = %+v", st.Scope)
+	}
+
+	// 2) Overrides en TaskOptions tienen precedencia sobre BaseCommit.
+	doc2 := readyFTD(t, newVault(t))
+	res2, err := Task(TaskOptions{
+		DocPath:         doc2,
+		Repo:            repo,
+		TasksRoot:       filepath.Join(t.TempDir(), "gt2"),
+		WorktreeRoot:    filepath.Join(t.TempDir(), "wt2"),
+		Branch:          "bf/override-test",
+		Maturity:        bfcore.MaturityProd,
+		Sidecars:        []string{".import"},
+		IgnoreGenerated: []string{"*.tmp"},
+		Now:             now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var man2 Manifest
+	rawMan2, _ := os.ReadFile(filepath.Join(res2.TaskDir, "build.json"))
+	_ = json.Unmarshal(rawMan2, &man2)
+	if man2.Maturity != bfcore.MaturityProd || strings.Join(man2.Sidecars, ",") != ".import" || strings.Join(man2.IgnoreGenerated, ",") != "*.tmp" {
+		t.Fatalf("overrides no aplicados: %+v", man2)
 	}
 }

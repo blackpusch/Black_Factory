@@ -1,13 +1,18 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -16,6 +21,7 @@ import (
 	approver "blackfactory/approver"
 	builder "blackfactory/builder"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 	reviewers "blackfactory/reviewers"
 	riskgate "blackfactory/riskgate"
 	specwriter "blackfactory/specwriter"
@@ -43,25 +49,33 @@ const (
 
 // Options configura una ejecución de bf.
 type Options struct {
-	FactoryRoot string // raíz de Black Factory (skills y prompts de revisores)
-	Request     string
-	Title       string
-	Repo        string // repositorio destino
-	Vault       string // bóveda de 0_Brain
-	Project     string // proyecto en la bóveda
-	WorkDir     string // estado de bf: wi/, gengis/gengis_task, worktrees/, runs/
-	Telemetry   string // events.jsonl de la factoría (por defecto DefaultTelemetry)
-	Author      string
-	Target      string   // rama destino para gate integrate (vacío = no integrar)
-	Tests       []string // pruebas del proyecto para gate integrate
-	AutoDecide  bool     // decisiones del Autor en GengiSWAP por política (si no, pregunta a una persona)
-	MaxCycles   int
-	MaxRetries  int // reintentos de agente ante una compuerta fallida (por defecto 2)
+	FactoryRoot     string // raíz de Black Factory (skills y prompts de revisores)
+	Request         string
+	Title           string
+	Repo            string // repositorio destino
+	Vault           string // bóveda de 0_Brain
+	Project         string // proyecto en la bóveda
+	WorkDir         string // estado de bf: wi/, gengis/gengis_task, worktrees/, runs/
+	Telemetry       string // events.jsonl de la factoría (por defecto DefaultTelemetry)
+	ConfigPath      string // models.json usado (se guarda en runs/<WI>.json para bf resume)
+	derivedProject  bool   // el proyecto se dedujo del nombre del repositorio
+	Author          string
+	Target          string   // rama destino para gate integrate (vacío = no integrar)
+	Tests           []string // pruebas del proyecto para gate integrate
+	AutoDecide      bool     // decisiones del Autor en GengiSWAP por política (si no, pregunta a una persona)
+	MaxCycles       int
+	MaxRetries      int // reintentos de agente ante una compuerta fallida (por defecto 2)
+	Maturity        string
+	Formatters      []bfcore.FormatterRule
+	Sidecars        []string
+	IgnoreGenerated []string
 	// EnforceDistinct exige que ningún revisor sea de la familia del chef.
 	EnforceDistinct bool
 	Agents          map[string]Agent
-	// Fallbacks: agente de respaldo por rol si el principal agota su cuota.
+	// Fallbacks: primer agente de respaldo por rol (compatibilidad).
 	Fallbacks map[string]Agent
+	// FallbackChains: cadena ordenada de agentes de respaldo por rol si el principal agota cuota o supera timeout.
+	FallbackChains map[string][]Agent
 	// Ask hace una pregunta a una persona (aprobación del plan o decisiones del
 	// Autor cuando no hay AutoDecide). nil = no hay persona disponible.
 	Ask func(question string) (string, error)
@@ -83,9 +97,10 @@ type Result struct {
 }
 
 type run struct {
-	o   Options
-	res Result
-	mu  sync.Mutex // eventos desde revisores en paralelo
+	o            Options
+	res          Result
+	mu           sync.Mutex // eventos desde revisores en paralelo y familias del chef
+	chefFamilies map[string]bool
 }
 
 func (o *Options) defaults() error {
@@ -109,7 +124,10 @@ func (o *Options) defaults() error {
 		*p = abs
 	}
 	if o.Project == "" {
-		o.Project = "default"
+		// Sin --project, la identidad es el nombre del repositorio: con un «default»
+		// común, dos repositorios compartirían FTD, lecciones y zonas de riesgo.
+		o.Project = ProjectFromRepo(o.Repo)
+		o.derivedProject = true
 	}
 	if o.Telemetry == "" {
 		o.Telemetry = DefaultTelemetry(o.FactoryRoot)
@@ -137,20 +155,214 @@ func (r *run) event(stage, actor, outcome string, d time.Duration, extra map[str
 	appendEvent(r.o.Telemetry, ev)
 }
 
-func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string, error) {
-	req.Role = role
-	out, err := r.invoke(ctx, role, r.o.Agents[role], req)
-	if errors.Is(err, ErrQuota) {
-		if fb := r.o.Fallbacks[role]; fb != nil {
-			if ferr := r.fallbackAllowed(role, fb); ferr != nil {
-				r.logf("respaldo de %s descartado: %v", role, ferr)
-				return out, err
-			}
-			r.logf("%s: cuota agotada en %s; uso el respaldo %s", role, r.o.Agents[role].Name(), fb.Name())
-			return r.invoke(ctx, role, fb, req)
+func (r *run) fallbacksFor(role string) []Agent {
+	if list := r.o.FallbackChains[role]; len(list) > 0 {
+		return list
+	}
+	if fb := r.o.Fallbacks[role]; fb != nil {
+		return []Agent{fb}
+	}
+	return nil
+}
+
+func (r *run) recordChefFamily(fam string) {
+	if fam == "" || fam == FamilyMock {
+		return
+	}
+	r.mu.Lock()
+	if r.chefFamilies == nil {
+		r.chefFamilies = map[string]bool{}
+	}
+	r.chefFamilies[fam] = true
+	r.mu.Unlock()
+}
+
+func (r *run) chefFamiliesList() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.chefFamilies) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(r.chefFamilies))
+	for f := range r.chefFamilies {
+		out = append(out, f)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (r *run) chefFamiliesSnapshot() map[string]bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := make(map[string]bool, len(r.chefFamilies))
+	for f := range r.chefFamilies {
+		cp[f] = true
+	}
+	return cp
+}
+
+// effectiveChefFamilies devuelve las familias que han construido código en la
+// tarea; si el chef aún no ha editado nada, usa la familia del chef principal.
+func (r *run) effectiveChefFamilies() map[string]bool {
+	cp := r.chefFamiliesSnapshot()
+	if len(cp) == 0 {
+		if chef := r.o.Agents["chef"]; chef != nil && chef.Family() != "" && chef.Family() != FamilyMock {
+			cp[chef.Family()] = true
 		}
 	}
-	return out, err
+	return cp
+}
+
+func sortedFamilyKeys(m map[string]bool) string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return strings.Join(ks, ", ")
+}
+
+// chefCandidateAllowed verifica que añadir cand a las familias constructoras de
+// la tarea deje al menos un candidato revisor de otra familia en cada rol reviewer:*.
+func (r *run) chefCandidateAllowed(cand Agent) error {
+	if !r.o.EnforceDistinct || cand == nil || cand.Family() == "" || cand.Family() == FamilyMock {
+		return nil
+	}
+	fams := r.chefFamiliesSnapshot()
+	fams[cand.Family()] = true
+	var blocked []string
+	for _, role := range RequiredRoles {
+		if !strings.HasPrefix(role, "reviewer:") {
+			continue
+		}
+		cands := append([]Agent{r.o.Agents[role]}, r.fallbacksFor(role)...)
+		ok := false
+		for _, rc := range cands {
+			if rc != nil && (rc.Family() == FamilyMock || !fams[rc.Family()]) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			blocked = append(blocked, role)
+		}
+	}
+	if len(blocked) > 0 {
+		sort.Strings(blocked)
+		return fmt.Errorf("ningún revisor independiente disponible para %s frente a familias constructoras (%s)", strings.Join(blocked, ", "), sortedFamilyKeys(fams))
+	}
+	return nil
+}
+
+// worktreeFingerprint resume el estado actual de git del worktree para saber si
+// un intento fallido o con timeout del chef dejó cambios reales en disco.
+func worktreeFingerprint(worktree string) string {
+	if strings.TrimSpace(worktree) == "" {
+		return ""
+	}
+	head, err := exec.Command("git", "-C", worktree, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	status, err := exec.Command("git", "-C", worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all").Output()
+	if err != nil {
+		return ""
+	}
+	diff, _ := exec.Command("git", "-C", worktree, "diff", "--binary", "HEAD").Output()
+	h := sha256.New()
+	h.Write(bytes.TrimSpace(head))
+	h.Write([]byte{0})
+	h.Write(status)
+	h.Write([]byte{0})
+	h.Write(diff)
+	for _, e := range parseGitStatusZ(status) {
+		if e.xy == "??" {
+			if fi, lerr := os.Lstat(filepath.Join(worktree, filepath.FromSlash(e.path))); lerr == nil {
+				fmt.Fprintf(h, "\x00%s:%d:%d", e.path, fi.Size(), fi.ModTime().UnixNano())
+			}
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string, error) {
+	req.Role = role
+	candidates := append([]Agent{r.o.Agents[role]}, r.fallbacksFor(role)...)
+	isReviewer := strings.HasPrefix(role, "reviewer:")
+	usedChef := r.effectiveChefFamilies()
+
+	var (
+		lastOut            string
+		lastErr            error
+		prevName           string
+		lastReason         string
+		rotatedFromPrimary Agent
+	)
+
+	for i, cand := range candidates {
+		if cand == nil {
+			continue
+		}
+		if role == "chef" && i > 0 {
+			if ferr := r.chefCandidateAllowed(cand); ferr != nil {
+				r.logf("respaldo de chef (%s) descartado: %v", cand.Name(), ferr)
+				continue
+			}
+		}
+		if isReviewer && r.o.EnforceDistinct && cand.Family() != FamilyMock && usedChef[cand.Family()] {
+			if i == 0 {
+				rotatedFromPrimary = cand
+				continue
+			}
+			r.logf("respaldo de %s (%s) descartado: comparte familia con el constructor (%s)", role, cand.Name(), cand.Family())
+			continue
+		}
+
+		if rotatedFromPrimary != nil {
+			r.logf("%s: %s comparte familia con el chef (%s); rota automáticamente a %s", role, rotatedFromPrimary.Name(), rotatedFromPrimary.Family(), cand.Name())
+			rotatedFromPrimary = nil
+		} else if lastErr != nil {
+			r.logf("%s: %s en %s; uso el respaldo %s", role, lastReason, prevName, cand.Name())
+		}
+
+		var beforeFP string
+		if role == "chef" {
+			beforeFP = worktreeFingerprint(req.WorkDir)
+		}
+		out, err := r.invoke(ctx, role, cand, req)
+		isQuota := errors.Is(err, ErrQuota)
+		isTimeout := errors.Is(err, ErrTimeout)
+		if role == "chef" {
+			if isTimeout {
+				r.cleanOutOfScopeOnTimeout(req.WorkDir)
+			}
+			afterFP := worktreeFingerprint(req.WorkDir)
+			if err == nil || (beforeFP != "" && afterFP != "" && beforeFP != afterFP) {
+				r.recordChefFamily(cand.Family())
+				if strings.TrimSpace(r.res.WorkItem) != "" {
+					_ = r.save()
+				}
+			}
+		}
+		if err == nil {
+			return out, nil
+		}
+		if !isQuota && !isTimeout {
+			return out, err
+		}
+		lastOut, lastErr = out, err
+		prevName = cand.Name()
+		if isTimeout {
+			lastReason = "tiempo límite agotado"
+		} else {
+			lastReason = "cuota agotada"
+		}
+	}
+
+	if lastErr != nil {
+		return lastOut, lastErr
+	}
+	return "", fmt.Errorf("%s: ningún agente disponible fuera de las familias que construyeron el código (%s)", role, sortedFamilyKeys(usedChef))
 }
 
 func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest) (string, error) {
@@ -160,6 +372,8 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 	switch {
 	case errors.Is(err, ErrQuota):
 		outcome = "quota"
+	case errors.Is(err, ErrTimeout):
+		outcome = "timeout"
 	case err != nil:
 		outcome = "error"
 	}
@@ -174,27 +388,14 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 	return res.Output, err
 }
 
-// fallbackAllowed comprueba que el respaldo no rompa la regla de familias.
-func (r *run) fallbackAllowed(role string, fb Agent) error {
-	if !r.o.EnforceDistinct {
-		return nil
-	}
-	agents := map[string]Agent{}
-	for k, v := range r.o.Agents {
-		agents[k] = v
-	}
-	agents[role] = fb
-	return CheckDistinctFamilies(agents)
-}
-
-// finish convierte una cuota agotada en una pausa reanudable.
+// finish convierte una cuota agotada o timeout en una pausa reanudable.
 func (r *run) finish(err error) (Result, error) {
-	if errors.Is(err, ErrQuota) {
+	if errors.Is(err, ErrQuota) || errors.Is(err, ErrTimeout) {
 		if r.res.Stage != StagePaused {
 			r.res.ResumeStage = r.res.Stage
 		}
 		r.res.Stage = StagePaused
-		r.res.Message = err.Error() + " — cuando se restablezca la cuota (o con un fallback en models.json): bf resume " + r.recordPath()
+		r.res.Message = err.Error() + " — cuando se restablezca la cuota o quieras reintentar (o con un fallback en models.json): bf resume " + r.recordPath()
 		return r.res, r.save()
 	}
 	return r.res, err
@@ -205,7 +406,9 @@ func (r *run) skill(rel string) string {
 }
 
 // Run ejecuta la tubería completa para una petición nueva.
-func Run(ctx context.Context, o Options) (Result, error) {
+func Run(ctx context.Context, o Options) (_ Result, err error) {
+	var r *run
+	defer func() { r.closeTask() }()
 	if err := o.defaults(); err != nil {
 		return Result{}, err
 	}
@@ -215,17 +418,34 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if _, err := MigrateLegacyEvents(o.WorkDir, o.Telemetry, o.Project); err != nil {
 		return Result{}, err
 	}
+	RegisterWorkdir(o.Telemetry, o.WorkDir)
 	for _, d := range []string{"wi", "gengis/gengis_task", "worktrees"} {
 		if err := os.MkdirAll(filepath.Join(o.WorkDir, filepath.FromSlash(d)), 0o755); err != nil {
 			return Result{}, err
 		}
 	}
-	r := &run{o: o}
+	r = &run{o: o}
 	title := o.Title
 	if title == "" {
 		title = firstWords(o.Request, 8)
 	}
-	wi, err := intake.New(intake.NewOptions{Dir: filepath.Join(o.WorkDir, "wi"), Title: title, Request: o.Request, Source: "cli", Now: o.Now()})
+	if o.derivedProject {
+		r.logf("proyecto %q (deducido del repositorio; indícalo con --project para fijarlo)", o.Project)
+	}
+	baseCfg, err := bfcore.LoadProjectConfigFromGit(o.Repo, "HEAD")
+	if err != nil {
+		return r.res, fmt.Errorf("cargando .blackfactory.json: %w", err)
+	}
+	mergedCfg, err := bfcore.MergeProjectConfig(baseCfg, bfcore.ProjectConfig{
+		Maturity:        o.Maturity,
+		Formatters:      o.Formatters,
+		Sidecars:        o.Sidecars,
+		IgnoreGenerated: o.IgnoreGenerated,
+	})
+	if err != nil {
+		return r.res, err
+	}
+	wi, err := intake.New(intake.NewOptions{Dir: filepath.Join(o.WorkDir, "wi"), Title: title, Request: o.Request, Source: "cli", Project: o.Project, Maturity: mergedCfg.Maturity, Now: o.Now()})
 	if err != nil {
 		return r.res, err
 	}
@@ -303,8 +523,17 @@ func issueLines[T fmt.Stringer](issues []T) string {
 // ---------------------------------------------------------------- 3_Builder + GengiSWAP
 
 func (r *run) build(ctx context.Context, doc string) (Result, error) {
-	res, err := builder.Task(builder.TaskOptions{DocPath: doc, Repo: r.o.Repo, TasksRoot: filepath.Join(r.o.WorkDir, "gengis", "gengis_task"),
-		WorktreeRoot: filepath.Join(r.o.WorkDir, "worktrees"), Now: r.o.Now()})
+	res, err := builder.Task(builder.TaskOptions{
+		DocPath:         doc,
+		Repo:            r.o.Repo,
+		TasksRoot:       filepath.Join(r.o.WorkDir, "gengis", "gengis_task"),
+		WorktreeRoot:    filepath.Join(r.o.WorkDir, "worktrees"),
+		Maturity:        r.o.Maturity,
+		Formatters:      r.o.Formatters,
+		Sidecars:        r.o.Sidecars,
+		IgnoreGenerated: r.o.IgnoreGenerated,
+		Now:             r.o.Now(),
+	})
 	if err != nil {
 		return r.res, err
 	}
@@ -389,6 +618,7 @@ func (r *run) ringLoop(ctx context.Context) error {
 			if err := r.chef(ctx, man, c); err != nil {
 				return err
 			}
+			r.autoFormat(ctx, man, st.Scope, c.Scope)
 			if err := ring.CheckChunk(ctx, r.gengisCfg("")); err != nil {
 				return fmt.Errorf("gengis check: %w", err)
 			}
@@ -655,7 +885,43 @@ func (r *run) integrate(ctx context.Context) (Result, error) {
 // Record es el registro de una ejecución (WorkDir/runs/<WI>.json), para bf resume.
 type Record struct {
 	Result
-	Project string `json:"project"`
+	Project         string                 `json:"project"`
+	Maturity        string                 `json:"maturity,omitempty"`
+	Formatters      []bfcore.FormatterRule `json:"formatters,omitempty"`
+	Sidecars        []string               `json:"sidecars,omitempty"`
+	IgnoreGenerated []string               `json:"ignore_generated,omitempty"`
+	ChefFamilies    []string               `json:"chef_families,omitempty"`
+	// Parámetros de la corrida: bf resume los reutiliza si no se repiten las banderas.
+	Repo       string   `json:"repo,omitempty"`
+	Vault      string   `json:"vault,omitempty"`
+	Config     string   `json:"config,omitempty"`
+	Target     string   `json:"target,omitempty"`
+	Tests      []string `json:"tests,omitempty"`
+	AutoDecide bool     `json:"auto_decide,omitempty"`
+	MaxCycles  int      `json:"max_cycles,omitempty"`
+}
+
+// ReadRecord lee el estado de una ejecución (runs/<WI>.json).
+func ReadRecord(path string) (Record, error) {
+	var rec Record
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return rec, err
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return rec, fmt.Errorf("%s: %w", path, err)
+	}
+	return rec, nil
+}
+
+// WorkDirFromRecord deduce el directorio de trabajo de bf de la ruta de su
+// record: <workdir>/runs/<WI>.json.
+func WorkDirFromRecord(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	return filepath.Dir(filepath.Dir(abs))
 }
 
 func (r *run) recordPath() string {
@@ -666,32 +932,74 @@ func (r *run) save() error {
 	if err := os.MkdirAll(filepath.Join(r.o.WorkDir, "runs"), 0o755); err != nil {
 		return err
 	}
-	js, _ := json.MarshalIndent(Record{Result: r.res, Project: r.o.Project}, "", "  ")
+	js, _ := json.MarshalIndent(Record{
+		Result:          r.res,
+		Project:         r.o.Project,
+		Maturity:        r.o.Maturity,
+		Formatters:      r.o.Formatters,
+		Sidecars:        r.o.Sidecars,
+		IgnoreGenerated: r.o.IgnoreGenerated,
+		ChefFamilies:    r.chefFamiliesList(),
+		Repo:            r.o.Repo,
+		Vault:           r.o.Vault,
+		Config:          r.o.ConfigPath,
+		Target:          r.o.Target,
+		Tests:           r.o.Tests,
+		AutoDecide:      r.o.AutoDecide,
+		MaxCycles:       r.o.MaxCycles,
+	}, "", "  ")
 	return os.WriteFile(r.recordPath(), append(js, '\n'), 0o644)
 }
 
 // Resume continúa una ejecución detenida (spec aprobada, aprobación HITL
 // registrada o construcción interrumpida).
+//
+// Si Options no trae repo, bóveda o directorio de trabajo, se toman del record
+// (el directorio, de la ruta del record). La herencia del resto de parámetros
+// (config, rama destino, pruebas, --auto-decide, --max-cycles) la decide quien
+// llama, que sabe qué banderas se dieron explícitamente: ver ApplyRecordDefaults.
 func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
-	if err := o.defaults(); err != nil {
-		return Result{}, err
-	}
-	var rec Record
-	raw, err := os.ReadFile(recordPath)
+	rec, err := ReadRecord(recordPath)
 	if err != nil {
 		return Result{}, err
 	}
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	if o.Repo == "" {
+		o.Repo = rec.Repo
+	}
+	if o.Vault == "" {
+		o.Vault = rec.Vault
+	}
+	if o.WorkDir == "" {
+		o.WorkDir = WorkDirFromRecord(recordPath)
+	}
+	if err := o.defaults(); err != nil {
 		return Result{}, err
 	}
 	if rec.Project != "" {
 		o.Project = rec.Project
 	}
+	if o.Maturity == "" && rec.Maturity != "" {
+		o.Maturity = rec.Maturity
+	}
+	if len(o.Formatters) == 0 && len(rec.Formatters) > 0 {
+		o.Formatters = rec.Formatters
+	}
+	if len(o.Sidecars) == 0 && len(rec.Sidecars) > 0 {
+		o.Sidecars = rec.Sidecars
+	}
+	if len(o.IgnoreGenerated) == 0 && len(rec.IgnoreGenerated) > 0 {
+		o.IgnoreGenerated = rec.IgnoreGenerated
+	}
 	if _, err := MigrateLegacyEvents(o.WorkDir, o.Telemetry, o.Project); err != nil {
 		return Result{}, err
 	}
+	RegisterWorkdir(o.Telemetry, o.WorkDir)
 	r := &run{o: o, res: rec.Result}
-	if rec.Stage == StagePaused {
+	defer r.closeTask()
+	for _, f := range rec.ChefFamilies {
+		r.recordChefFamily(f)
+	}
+	if rec.Stage == StagePaused || rec.Stage == StageAbandoned {
 		rec.Stage, r.res.Stage = rec.ResumeStage, rec.ResumeStage
 	}
 	res, err := r.resumeFrom(ctx, rec)
@@ -774,3 +1082,47 @@ func Stages() []string {
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+var reProjectSlugInvalid = regexp.MustCompile(`[^a-z0-9_-]+`)
+
+// ProjectFromRepo deduce la identidad del proyecto del nombre del repositorio
+// («Ecomfy Call Distribution» → «ecomfy-call-distribution»), válida como nombre
+// de carpeta en la bóveda. «default» solo si no queda nada utilizable.
+func ProjectFromRepo(repo string) string {
+	name := strings.ToLower(filepath.Base(filepath.Clean(repo)))
+	name = strings.Trim(reProjectSlugInvalid.ReplaceAllString(name, "-"), "-")
+	if name == "" || name == "." {
+		return "default"
+	}
+	return name
+}
+
+// ApplyRecordDefaults completa o con los parámetros guardados en rec, salvo los
+// que explicit marca como dados por la persona (nombres de bandera: repo, vault,
+// workdir, config, target, test, auto-decide, max-cycles).
+func ApplyRecordDefaults(o *Options, rec Record, recordPath string, explicit map[string]bool) {
+	if !explicit["repo"] && rec.Repo != "" {
+		o.Repo = rec.Repo
+	}
+	if !explicit["vault"] && rec.Vault != "" {
+		o.Vault = rec.Vault
+	}
+	if !explicit["workdir"] {
+		o.WorkDir = WorkDirFromRecord(recordPath)
+	}
+	if !explicit["config"] && rec.Config != "" {
+		o.ConfigPath = rec.Config
+	}
+	if !explicit["target"] {
+		o.Target = rec.Target
+	}
+	if !explicit["test"] {
+		o.Tests = rec.Tests
+	}
+	if !explicit["auto-decide"] {
+		o.AutoDecide = rec.AutoDecide
+	}
+	if !explicit["max-cycles"] {
+		o.MaxCycles = rec.MaxCycles
+	}
+}

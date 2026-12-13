@@ -18,7 +18,7 @@ Repositorio oficial: `https://github.com/blackpusch/Black_Factory`
 - `Docs`: [./Docs/BLACK_FACTORY_BRAIN.md](./Docs/BLACK_FACTORY_BRAIN.md) — Documentación técnica transversal de arquitectura y protocolos ([`PROYECTO_TUNGSTENO.md`](./Docs/PROYECTO_TUNGSTENO.md)).
 - `GengiSWAP`: [./GengiSWAP/README.md](./GengiSWAP/README.md) — Núcleo de ejecución determinista por chunks (`gengis.exe`), protocolos v2 y plantillas canónicas.
 
-1. [`0_Brain/`](0_Brain/README.md) — Memoria persistente (*The Brain*): estándar OKF/RSC + motor Go `brain` (`brain.exe` en Windows) con índice SQLite FTS5, validación `G4`/enlaces, detección de *drift* Git y futura exposición MCP. Bajo **Opción i**, `0_Brain/vault/` permanece *untracked* en `.gitignore`.
+1. [`0_Brain/`](0_Brain/README.md) — Memoria persistente (*The Brain*): estándar OKF/RSC + motor Go `brain` (`brain.exe` en Windows) con índice SQLite FTS5, validación `G4`/enlaces, detección de *drift* Git y servidor MCP `stdio` (`brain mcp`). Bajo **Opción i**, `0_Brain/vault/` permanece *untracked* en `.gitignore`.
 2. [`1_Intake/`](1_Intake/README.md) — Recepción y normalización de incidencias/peticiones (`WorkItem`) y triaje de carril (`ASDD` / `FTD`).
 3. [`2_Spec_Writer/`](2_Spec_Writer/README.md) — Generación de especificaciones técnicas consultando `0_Brain` antes de construir.
 4. [`3_Builder/`](3_Builder/README.md) — Construcción y remediación bajo TDD en ramas/worktrees aislados, integrando el anillo determinista de **`GengiSWAP/` (`gengis`)**.
@@ -106,3 +106,19 @@ go build -o ../brain ./cmd/brain
 ## Orquestador
 
 [`Orchestrator/`](Orchestrator/README.md) — `bf`: ejecuta la tubería completa con un agente por rol (Claude, ChatGPT/Codex, Antigravity/Gemini), con revisores de otra familia de modelos que el constructor.
+
+## Medición de la factoría
+
+`bf` deja telemetría en `Orchestrator/telemetria/events.jsonl` (ignorada por git) y, con ella, una línea base de la propia factoría:
+
+- **`task_closed`**: un evento por tarea cerrada (integrada, abortada, escalada o abandonada) con horas, intentos de QA, ciclos de revisión, ruta del gate y coste. Se consulta con `bf stats --tasks`.
+- **Trailer `Work-Item`**: cada commit integrado lleva `Work-Item: WI-…` y enlaza el código con su tarea.
+- **Corridas abandonadas**: `bf check` y `bf stats` marcan como `abandoned` las corridas sin actividad durante `stale_after_days` (3 por defecto). `bf resume` las recupera.
+- **Defectos post-integración**: `bf stats --post-integrate [--by-file]` cuenta los `fix:`/`hotfix:`/`revert:` que tocan las líneas de una tarea (±3) en los 14 días siguientes.
+- **Retro automática**: tras integrar, `bf` extrae lecciones a `0_Brain/vault/wiki/bf-lecciones.md` (`--no-retro` la omite).
+
+Detalle en [`Orchestrator/README.md`](Orchestrator/README.md).
+
+## Calidad del propio Black Factory
+
+El CI corre en cada push y además una vez al día: tests en Linux y Windows, `-race`, `staticcheck`, `govulncheck` y fuzzing con corpus persistente. Si la corrida diaria falla, abre un issue `mantenimiento`. Detalle en [`Docs/CI.md`](Docs/CI.md).

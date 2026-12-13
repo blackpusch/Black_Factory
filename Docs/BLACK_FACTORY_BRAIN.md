@@ -164,12 +164,12 @@ go build -o ..\brain.exe .\cmd\brain
 
 ---
 
-## 6. Hoja de Ruta Fase 2 — Servidor MCP (`brain mcp`)
+## 6. Fase 2 Implementada — Servidor MCP (`brain mcp`)
 
-El punto de entrada CLI ya separa el transporte de la lógica de dominio mediante la interfaz [`BrainService`](../0_Brain/engine/cmd/brain/main.go#L18-L28) (implementada por [`LocalService`](../0_Brain/engine/cmd/brain/main.go#L30-L65)) y reserva el subcomando [`mcp`](../0_Brain/engine/cmd/brain/main.go#L114-L116):
+El punto de entrada CLI separa el transporte de la lógica de dominio mediante la interfaz [`BrainService`](../0_Brain/engine/cmd/brain/main.go#L18-L28) (implementada por [`LocalService`](../0_Brain/engine/cmd/brain/main.go#L30-L70)) y expone el subcomando [`mcp`](../0_Brain/engine/cmd/brain/mcp.go):
 
-1. **Transporte MCP (`stdio` / JSON-RPC 2.0):** implementar `cmdMCP` delegando en `BrainService` sin duplicar reglas de parser, SQLite FTS5, validación `G4` ni *drift*.
+1. **Transporte MCP (`stdio` / JSON-RPC 2.0):** `cmdMCP` ([`0_Brain/engine/cmd/brain/mcp.go`](../0_Brain/engine/cmd/brain/mcp.go)) soporta tanto mensajes JSON-RPC delimitados por salto de línea como framing `Content-Length`, delegando en `BrainService` sin duplicar reglas de parser, SQLite FTS5, validación `G4` ni *drift*.
 2. **Herramientas expuestas a agentes externos:**
    - Lectura directa (`brain_query`, `brain_context`, `brain_verify`): seguras e idempotentes sobre `.index/brain.db` en `PRAGMA query_only = ON`.
    - Propuesta (`brain_propose`): escribe únicamente en `0_Brain/vault/_proposals/` sin alterar documentos activos.
-3. **Invariante HITL preservada en MCP:** `brain_apply` sobre `constitution.md` o `wiki/risk_zones.md` continuará bloqueado por [`ApplyUpdate`](../0_Brain/engine/vault.go#L325) (`ErrAutorApprovalRequired`, código de salida `2` en CLI) mientras no medie autorización explícita del `[AUTOR]`.
+3. **Invariante HITL preservada en MCP:** `brain_apply` no expone ningún booleano `approve_autor`; sobre `constitution.md`, `wiki/risk_zones.md` o documentos transversales exige firma criptográfica Ed25519 real (`autor_sig`) verificada por [`ApplyUpdate`](../0_Brain/engine/vault.go#L325) (`ErrAutorApprovalRequired`).

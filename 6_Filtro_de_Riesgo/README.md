@@ -64,6 +64,12 @@ conservan en las comprobaciones siguientes de la tarea.
 
 ## Integración (`gate integrate`)
 
+Todo commit que `gate integrate` crea en el destino (el squash por defecto o el
+merge de `--keep-history`) termina con el trailer git `Work-Item: WI-…`, leído
+del campo `work_item` del documento de la tarea (FTD, spec o plan). Si falta o
+no es un id `WI-…` válido, no se integra. Para rastrear qué tarea introdujo un
+cambio: `git log --format='%h %(trailers:key=Work-Item,valueonly)'`.
+
 Dos tareas pueden pasar por separado y romper la rama destino al juntarse.
 `gate integrate <dir-tarea> --target main [--test "cmd"]... [--apply]`:
 

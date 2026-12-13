@@ -39,6 +39,13 @@ los archivos del worktree. **No modifiques nada.**
 
 Solo problemas materiales; nada de estilo.
 
+## Calibración de severidades y rondas de Rework
+
+- `P0`: fallo funcional reproducible sobre el alcance pedido, incumplimiento directo de criterio del FTD/Spec, corrupción o pérdida de datos, pánico/crash o vulnerabilidad explotable.
+- `P1`: defecto en caso borde secundario, cobertura de test incompleta en rama no principal o riesgo operativo sin exploit directo.
+- `P2` / `P3`: endurecimiento defensivo adicional, limpieza arquitectónica o pulido.
+- **Rondas de Rework (`Ciclo >= 2`):** si el paquete incluye «Alcance de esta ronda (Verificación de Rework — Ciclo N)», limita la auditoría a verificar la resolución de los hallazgos del ledger previo y posibles regresiones en el diff incremental `<prevHead>..HEAD`. No abras nuevos `P1` sobre código sin cambios respecto a la ronda anterior.
+
 ## Salida
 
 Sigue exactamente [_formato.md](_formato.md).

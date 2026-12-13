@@ -13,6 +13,7 @@ import (
 	"time"
 
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 	specwriter "blackfactory/specwriter"
 	ring "gengiswap/ring"
 )
@@ -27,9 +28,13 @@ type Manifest struct {
 	BaseCommit string `json:"base_commit"` // commit del que parte la rama del build (base de la revisión)
 	// CoversPaths es el alcance del documento al crear la tarea: 6_Filtro_de_Riesgo
 	// detecta si se amplía después (un FTD no tiene approval_hash).
-	CoversPaths []string        `json:"covers_paths,omitempty"`
-	CreatedAt   string          `json:"created_at"`
-	Chunks      []ManifestChunk `json:"chunks"`
+	CoversPaths     []string               `json:"covers_paths,omitempty"`
+	Maturity        string                 `json:"maturity,omitempty"`
+	Formatters      []bfcore.FormatterRule `json:"formatters,omitempty"`
+	Sidecars        []string               `json:"sidecars,omitempty"`
+	IgnoreGenerated []string               `json:"ignore_generated,omitempty"`
+	CreatedAt       string                 `json:"created_at"`
+	Chunks          []ManifestChunk        `json:"chunks"`
 }
 
 // ManifestChunk relaciona un chunk con la tarea del documento. Las tareas se
@@ -46,13 +51,17 @@ type ManifestChunk struct {
 
 // TaskOptions describe la generación de una tarea gengis.
 type TaskOptions struct {
-	DocPath      string // FTD o plan que supera su gate
-	Repo         string // repositorio destino (cualquier ruta dentro de él)
-	TasksRoot    string // carpeta donde se crea <slug>/ (p. ej. GengiSWAP/gengis_task)
-	WorktreeRoot string // carpeta de worktrees (por defecto <repo>/../<repo>.worktrees)
-	Branch       string // rama nueva del build (por defecto bf/<slug>); no debe existir
-	From         string // opcional: la rama nueva parte de este ref (p. ej. la rama de un FTD promovido); la base de revisión sigue siendo su merge-base con HEAD
-	Now          time.Time
+	DocPath         string                 // FTD o plan que supera su gate
+	Repo            string                 // repositorio destino (cualquier ruta dentro de él)
+	TasksRoot       string                 // carpeta donde se crea <slug>/ (p. ej. GengiSWAP/gengis_task)
+	WorktreeRoot    string                 // carpeta de worktrees (por defecto <repo>/../<repo>.worktrees)
+	Branch          string                 // rama nueva del build (por defecto bf/<slug>); no debe existir
+	From            string                 // opcional: la rama nueva parte de este ref (p. ej. la rama de un FTD promovido); la base de revisión sigue siendo su merge-base con HEAD
+	Maturity        string                 // opcional: override de madurez (beta | prod)
+	Formatters      []bfcore.FormatterRule // opcional: override de reglas de auto-formateo
+	Sidecars        []string               // opcional: override de sufijos/patrones sidecar
+	IgnoreGenerated []string               // opcional: override de patrones de generados a ignorar
+	Now             time.Time
 }
 
 // TaskResult resume lo creado.
@@ -126,6 +135,9 @@ func Task(o TaskOptions) (TaskResult, error) {
 	if err != nil {
 		return TaskResult{}, fmt.Errorf("el repositorio destino no es un repo Git: %w", err)
 	}
+	if issues := bfcore.ValidateRepoCoverPaths(top, doc.Meta.CoversPaths); len(issues) > 0 {
+		return TaskResult{}, fmt.Errorf("covers_paths inválidos respecto al repositorio:\n%s", bfcore.FormatRepoPathIssues(issues))
+	}
 	if _, err := git(top, "check-ref-format", "--branch", branch); err != nil {
 		return TaskResult{}, fmt.Errorf("nombre de rama no válido %q", branch)
 	}
@@ -147,6 +159,48 @@ func Task(o TaskOptions) (TaskResult, error) {
 		}
 	}
 
+	baseCommit, err := git(top, "rev-parse", "HEAD")
+	if err != nil {
+		return TaskResult{}, err
+	}
+	start := baseCommit
+	if from := strings.TrimSpace(o.From); from != "" {
+		// Conserva el trabajo de from, pero la revisión cubre todo lo que
+		// añade respecto a la rama principal (incluido ese trabajo previo).
+		if start, err = git(top, "rev-parse", "--verify", from+"^{commit}"); err != nil {
+			return TaskResult{}, fmt.Errorf("--from %q no es un commit o rama válidos", from)
+		}
+		switch {
+		case start == baseCommit:
+			return TaskResult{}, fmt.Errorf("HEAD del repo es la propia rama --from %q: haz checkout de la rama principal para que la revisión incluya el trabajo previo", from)
+		case func() bool { _, err := git(top, "merge-base", "--is-ancestor", start, baseCommit); return err == nil }():
+			start = baseCommit // el trabajo previo ya está integrado en HEAD
+		default:
+			if baseCommit, err = git(top, "merge-base", start, baseCommit); err != nil {
+				return TaskResult{}, fmt.Errorf("--from %q no comparte historia con HEAD", from)
+			}
+		}
+	}
+
+	// Carga inmutable de .blackfactory.json desde BaseCommit (nunca desde el worktree mutable).
+	baseCfg, err := bfcore.LoadProjectConfigFromGit(top, baseCommit)
+	if err != nil {
+		return TaskResult{}, fmt.Errorf("cargando .blackfactory.json en %s: %w", baseCommit, err)
+	}
+	maturityOverride := strings.TrimSpace(o.Maturity)
+	if maturityOverride == "" {
+		maturityOverride = strings.TrimSpace(doc.Meta.Extra["maturity"])
+	}
+	cfg, err := bfcore.MergeProjectConfig(baseCfg, bfcore.ProjectConfig{
+		Maturity:        maturityOverride,
+		Formatters:      o.Formatters,
+		Sidecars:        o.Sidecars,
+		IgnoreGenerated: o.IgnoreGenerated,
+	})
+	if err != nil {
+		return TaskResult{}, fmt.Errorf("configuración de proyecto inválida: %w", err)
+	}
+
 	// 1) Escribe la tarea completa en una carpeta temporal.
 	if err := os.MkdirAll(tasksRoot, 0o755); err != nil {
 		return TaskResult{}, err
@@ -161,8 +215,21 @@ func Task(o TaskOptions) (TaskResult, error) {
 		chunks[i].ID = fmt.Sprintf("%0*d_%s", idWidth(len(chunks)+1), i+1, chunkSlug(chunks[i].TaskText))
 	}
 	chunks = append(chunks, ManifestChunk{ID: fmt.Sprintf("%0*d_integracion", idWidth(len(chunks)+1), len(chunks)+1), Ordinal: -1})
-	man := Manifest{Doc: docAbs, DocType: r.Type, Repo: top, Worktree: wt, Branch: branch, CreatedAt: o.Now.Format(time.RFC3339), Chunks: chunks,
-		CoversPaths: append([]string{}, doc.Meta.CoversPaths...)}
+	man := Manifest{
+		Doc:             docAbs,
+		DocType:         r.Type,
+		Repo:            top,
+		Worktree:        wt,
+		Branch:          branch,
+		BaseCommit:      baseCommit,
+		CoversPaths:     append([]string{}, doc.Meta.CoversPaths...),
+		Maturity:        cfg.Maturity,
+		Formatters:      cfg.Formatters,
+		Sidecars:        cfg.Sidecars,
+		IgnoreGenerated: cfg.IgnoreGenerated,
+		CreatedAt:       o.Now.Format(time.RFC3339),
+		Chunks:          chunks,
+	}
 	if err := writeTask(tmp, man, slug, doc.Meta.Title, doc.Meta.ID, doc.Meta.CoversPaths); err != nil {
 		cleanupTmp()
 		return TaskResult{}, err
@@ -173,32 +240,6 @@ func Task(o TaskOptions) (TaskResult, error) {
 		cleanupTmp()
 		return TaskResult{}, err
 	}
-	baseCommit, err := git(top, "rev-parse", "HEAD")
-	if err != nil {
-		cleanupTmp()
-		return TaskResult{}, err
-	}
-	start := baseCommit
-	if from := strings.TrimSpace(o.From); from != "" {
-		// Conserva el trabajo de from, pero la revisión cubre todo lo que
-		// añade respecto a la rama principal (incluido ese trabajo previo).
-		if start, err = git(top, "rev-parse", "--verify", from+"^{commit}"); err != nil {
-			cleanupTmp()
-			return TaskResult{}, fmt.Errorf("--from %q no es un commit o rama válidos", from)
-		}
-		switch {
-		case start == baseCommit:
-			cleanupTmp()
-			return TaskResult{}, fmt.Errorf("HEAD del repo es la propia rama --from %q: haz checkout de la rama principal para que la revisión incluya el trabajo previo", from)
-		case func() bool { _, err := git(top, "merge-base", "--is-ancestor", start, baseCommit); return err == nil }():
-			start = baseCommit // el trabajo previo ya está integrado en HEAD
-		default:
-			if baseCommit, err = git(top, "merge-base", start, baseCommit); err != nil {
-				cleanupTmp()
-				return TaskResult{}, fmt.Errorf("--from %q no comparte historia con HEAD", from)
-			}
-		}
-	}
 	if _, err := git(top, "worktree", "add", "-b", branch, wt, start); err != nil {
 		cleanupTmp()
 		return TaskResult{}, err
@@ -207,11 +248,6 @@ func Task(o TaskOptions) (TaskResult, error) {
 		git(top, "worktree", "remove", "--force", wt)
 		git(top, "branch", "-D", branch)
 		cleanupTmp()
-	}
-	man.BaseCommit = baseCommit
-	if js, err := json.MarshalIndent(man, "", "  "); err != nil || writeFile(filepath.Join(tmp, "build.json"), string(js)+"\n") != nil {
-		rollback()
-		return TaskResult{}, fmt.Errorf("registrando base_commit en build.json")
 	}
 	if err := os.Rename(tmp, taskDir); err != nil {
 		rollback()
@@ -250,7 +286,7 @@ func writeTask(dir string, man Manifest, slug, title, docID string, covers []str
 			return err
 		}
 	}
-	if err := writeFile(filepath.Join(dir, "index.md"), indexMD(slug, title, docID, man.Doc, man.Worktree, man.Repo, man.Branch, covers, man.Chunks)); err != nil {
+	if err := writeFile(filepath.Join(dir, "index.md"), indexMD(slug, title, docID, man.Doc, man.Worktree, man.Repo, man.Branch, covers, man.Sidecars, man.IgnoreGenerated, man.Chunks)); err != nil {
 		return err
 	}
 	js, _ := json.MarshalIndent(man, "", "  ")
@@ -319,11 +355,12 @@ func chunkMD(n int, text, check string, red bool) string {
 		n, oneLine(text), oneLine(text), oneLine(check), redLine)
 }
 
-func indexMD(slug, title, docID, docPath, wt, repo, branch string, covers []string, chunks []ManifestChunk) string {
-	var paths []string
-	for _, p := range covers {
-		paths = append(paths, "`"+p+"`")
-	}
+func indexMD(slug, title, docID, docPath, wt, repo, branch string, covers, sidecars, ignoreGenerated []string, chunks []ManifestChunk) string {
+	scopeSection := ring.FormatScopeSection(ring.Scope{
+		CanModify:       covers,
+		Sidecars:        sidecars,
+		IgnoreGenerated: ignoreGenerated,
+	})
 	var trace strings.Builder
 	for _, c := range chunks {
 		src := c.TaskText
@@ -335,8 +372,7 @@ func indexMD(slug, title, docID, docPath, wt, repo, branch string, covers []stri
 	return "# Mapa de Tarea: " + slug + "\n" +
 		"Plantilla: build v1 (3_Builder)\n\n" +
 		"**Objetivo genérico:** " + oneLine(title) + " (documento " + docID + ")\n\n" +
-		"## Alcance\n" +
-		"- Puede modificar: " + strings.Join(paths, ", ") + "\n" +
+		scopeSection +
 		"- Mutación de datos (G3): no autorizada\n\n" +
 		"## Directorio de Destino Real\n" +
 		"- Repositorio destino: `" + filepath.ToSlash(wt) + "`\n" +
