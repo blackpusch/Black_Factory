@@ -150,7 +150,7 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 	if err := readJSON(filepath.Join(taskDir, "build.json"), &man); err != nil {
 		return Result{}, fmt.Errorf("build.json ilegible: %w", err)
 	}
-	r := Result{Tier: p.Tier, Level: p.Level, SoftNotes: p.SoftReasons, DocType: man.DocType, Doc: man.Doc, Branch: man.Branch,
+	r := Result{Tier: p.Tier, Level: p.Level, DocType: man.DocType, Doc: man.Doc, Branch: man.Branch,
 		Base: d.Base, Head: d.Head, Dirty: d.Dirty, Cycle: d.Cycle, Notes: len(d.Notes)}
 
 	covers, cerr := docCovers(man.Doc)
@@ -161,7 +161,7 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 		widened = coversWidened(man.CoversPaths, covers)
 		covers = man.CoversPaths
 	}
-	r.Reasons, r.OutOfScope = rulesWithSidecars(p, covers, cerr, man.Sidecars)
+	r.Reasons, r.OutOfScope, r.SoftNotes = rulesWithSidecars(p, covers, cerr, man.Sidecars)
 	if len(widened) > 0 {
 		r.Reasons = appendUnique(r.Reasons, "covers_paths ampliado tras build task: "+strings.Join(widened, ", "))
 	}
@@ -194,13 +194,14 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 // rules aplica las reglas deterministas: devuelve los motivos de HITL y los
 // archivos fuera del alcance del documento.
 func rules(p reviewers.PacketInfo, covers []string, coversErr error) (reasons, outOfScope []string) {
-	return rulesWithSidecars(p, covers, coversErr, nil)
+	reasons, outOfScope, _ = rulesWithSidecars(p, covers, coversErr, nil)
+	return reasons, outOfScope
 }
 
 // rulesWithSidecars son las reglas de contenido (contentRules) seguidas de las
 // reglas de alcance (covers_paths y archivos fuera de alcance), en ese orden.
-func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error, sidecars []string) (reasons, outOfScope []string) {
-	reasons = contentRules(p)
+func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error, sidecars []string) (reasons, outOfScope, notes []string) {
+	reasons, notes = contentRulesWithNotes(p)
 	add := func(s string) { reasons = appendUnique(reasons, s) }
 	if coversErr != nil {
 		add("alcance no comprobable: " + coversErr.Error())
@@ -224,21 +225,37 @@ func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error,
 			}
 		}
 	}
-	return reasons, outOfScope
+	return reasons, outOfScope, notes
 }
 
 // contentRules devuelve los motivos de HITL que dependen solo del contenido
 // del cambio: nivel C, nivel de riesgo 2 sin motivos blandos, zonas de riesgo,
 // G4, G3 y tamaño según el nivel. No mira el alcance (covers_paths).
 func contentRules(p reviewers.PacketInfo) (reasons []string) {
+	reasons, _ = contentRulesWithNotes(p)
+	return reasons
+}
+
+// contentRulesWithNotes separa los motivos de HITL de las notas para la
+// evaluación de la tarea y la repetición del histórico.
+func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 	add := func(s string) { reasons = appendUnique(reasons, s) }
 	if p.Level == reviewers.LevelC {
 		add("nivel C (HITL fijo): " + strings.Join(p.LevelFiles[reviewers.LevelC], ", "))
+		// SoftReasons es un subconjunto de TierReasons. Recorremos la lista
+		// completa para conservar el orden al incluir los avisos de pruebas.
+		for _, reason := range p.TierReasons {
+			if strings.HasSuffix(reason, " [prueba]") || containsStr(p.SoftReasons, reason) {
+				notes = appendUnique(notes, reason)
+			}
+		}
+	} else {
+		notes = p.SoftReasons
 	}
 	if p.Tier >= 2 {
 		var hard []string
 		for _, reason := range p.TierReasons {
-			if !containsStr(p.SoftReasons, reason) {
+			if !containsStr(notes, reason) {
 				hard = append(hard, reason)
 			}
 		}
@@ -274,7 +291,7 @@ func contentRules(p reviewers.PacketInfo) (reasons []string) {
 	if p.DiffTruncated || p.DiffBytes > maxBytes {
 		add(fmt.Sprintf("diff grande (%d bytes; máximo de la vía rápida %d)", p.DiffBytes, maxBytes))
 	}
-	return reasons
+	return reasons, notes
 }
 
 func inCoverWithSidecars(f string, covers, sidecars []string) bool {

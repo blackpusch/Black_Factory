@@ -53,6 +53,13 @@ sus avisos están en pruebas A o B. Una señal eliminada exige HITL incluso en
 pruebas. Si hay motivos duros y blandos, la ruta es HITL y las notas siguen
 visibles. El panel de revisores sigue evaluando todos los motivos.
 
+En nivel C la ruta sigue siendo HITL fijo. Tanto `gate check` como `gate bench`
+muestran como notas los motivos de `TierReasons` que terminan en ` [prueba]`,
+en orden de aparición y sin duplicar los que ya figuran en `SoftReasons`.
+El motivo «nivel de riesgo 2» solo enumera los motivos duros y se omite si
+no queda ninguno. Por ejemplo, `exec` en código de nivel C sigue siendo un
+motivo duro. Los avisos G4 en pruebas de nivel C también siguen siendo duros.
+
 ## Evaluación asistida
 
 El agente puede añadir motivos con `gate check --hitl "motivo"` (repetible).
@@ -82,6 +89,27 @@ conservan en las comprobaciones siguientes de la tarea.
   del PR.
 - El motor no abre PRs. La integración local la hace `gate integrate`, que
   solo actúa con `gate status` en `0`.
+
+## Aprobar y reanudar una ejecución HITL
+
+Si `bf` se detuvo en HITL, puedes aprobar y reanudar desde tu terminal.
+Sustituye el directorio y el nombre por los tuyos.
+
+```bash
+6_Filtro_de_Riesgo/gate approve <dir-tarea> --by "Ana" --resume
+```
+
+En cada parada HITL, `bf` escribe en `<dir-tarea>/gate/run_record` la ruta
+absoluta del registro `runs/<WI>.json` y un salto de línea. Antes de pedir
+«aprobar», `gate` valida la ruta y el JSON, comprueba que `task_dir` coincide
+con la tarea y busca el ejecutable `../Orchestrator/bf` desde el directorio
+real de `gate`. Si algo falla, sale con código `1` sin escribir `approval.json`.
+
+Una vez guardada la aprobación, `gate` ejecuta `bf resume <registro>` en la
+misma terminal y devuelve el código de `bf` (`0` si se integró, `3` si vuelve a
+pedir intervención, `1` si hubo un error). Sin `--resume`, `gate approve`
+solo registra la aprobación. Puedes ejecutar `bf resume <registro>` después,
+también para tareas antiguas sin `gate/run_record`.
 
 ## Integración (`gate integrate`)
 

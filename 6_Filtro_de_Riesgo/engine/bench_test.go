@@ -1,6 +1,7 @@
 package riskgate
 
 import (
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -48,6 +49,48 @@ func TestBenchRouteContentReasonsGiveHITL(t *testing.T) {
 		if !reflect.DeepEqual(reasons, contentRules(p)) {
 			t.Errorf("%s: los motivos deben ser los de contentRules: %q", name, reasons)
 		}
+	}
+}
+
+func TestBenchRouteLevelCMatchesCheck(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, opts{
+		initFiles: map[string]string{".blackfactory.json": `{"levels":{"C":["src/"]}}`},
+		covers:    []string{"src/"},
+		files: map[string]string{
+			"src/x.go":      "package x\n",
+			"src/x_test.go": "package x\nvar run = exec.Command\nfunc deduplicate() {}\n",
+		},
+	})
+	r, err := Check(task, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p reviewers.PacketInfo
+	if err := readJSON(filepath.Join(task, "review", "packet.json"), &p); err != nil {
+		t.Fatal(err)
+	}
+	route, reasons, notes := BenchRoute(p)
+	if route != RouteHITL || route != r.Route || !reflect.DeepEqual(reasons, r.Reasons) ||
+		len(notes) != 2 || !reflect.DeepEqual(notes, r.SoftNotes) {
+		t.Fatalf("BenchRoute: %s %q %q, Check: %s %q %q", route, reasons, notes, r.Route, r.Reasons, r.SoftNotes)
+	}
+}
+
+func TestBenchRouteLevelCNotesInOrderWithoutDuplicates(t *testing.T) {
+	const first, second = "exec [prueba]", "deduplicación [prueba]"
+	const hard = "exec [prueba] en código"
+	p := reviewers.PacketInfo{
+		Level: reviewers.LevelC, Tier: 2,
+		TierReasons: []string{first, hard, second, first},
+		SoftReasons: []string{second},
+	}
+	route, reasons, notes := BenchRoute(p)
+	if route != RouteHITL || len(reasons) != 2 || reasons[1] != "nivel de riesgo 2: "+hard {
+		t.Errorf("ruta %q, motivos %q", route, reasons)
+	}
+	if !reflect.DeepEqual(notes, []string{first, second}) {
+		t.Errorf("notas en orden de aparición sin duplicados: %q", notes)
 	}
 }
 

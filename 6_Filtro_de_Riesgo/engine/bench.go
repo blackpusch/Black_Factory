@@ -18,10 +18,9 @@ const RouteBlocked = "BLOQUEADO"
 //   - Si contentRules devuelve algún motivo: HITL.
 //   - Si no: FAST_TRACK.
 //
-// notes es p.SoftReasons (motivos blandos que no bloquean).
+// notes incluye los motivos blandos y, en nivel C, los avisos de pruebas.
 func BenchRoute(p reviewers.PacketInfo) (route string, reasons, notes []string) {
-	reasons = contentRules(p)
-	notes = p.SoftReasons
+	reasons, notes = contentRulesWithNotes(p)
 	if p.Level == reviewers.LevelD {
 		d := "nivel D (solo commit manual del autor): " + strings.Join(p.LevelFiles[reviewers.LevelD], ", ")
 		return RouteBlocked, append([]string{d}, reasons...), notes

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	brain "blackfactory/brain"
 	builder "blackfactory/builder"
 	bfcore "blackfactory/pkg/bfcore"
+	"blackfactory/riskgate"
 	specwriter "blackfactory/specwriter"
 	ring "gengiswap/ring"
 )
@@ -205,6 +207,115 @@ func TestRunEndToEndWithRework(t *testing.T) {
 	}
 }
 
+func TestHITLRunRecord(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(`{"levels":{"C":["src/"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", ".blackfactory.json")
+	git(t, repo, "commit", "-qm", "nivel C en src")
+	agents, _ := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+	if err != nil || res.Stage != StageHITL {
+		t.Fatalf("esperaba HITL: %+v %v\n%s", res, err, log.String())
+	}
+	record := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	got, err := os.ReadFile(filepath.Join(res.TaskDir, "gate", "run_record"))
+	if err != nil || !filepath.IsAbs(record) || string(got) != record+"\n" {
+		t.Fatalf("run_record = %q, %v, quiero %q", got, err, record+"\n")
+	}
+	if rec, err := ReadRecord(record); err != nil || rec.TaskDir != res.TaskDir || rec.Stage != StageHITL {
+		t.Fatalf("registro HITL: %+v, %v", rec, err)
+	}
+	want := "bf resume " + record + " — o en un solo paso: 6_Filtro_de_Riesgo/gate approve " + res.TaskDir + ` --by "…" --resume`
+	if !strings.HasSuffix(res.Message, want) {
+		t.Fatalf("faltan las opciones de reanudación en %q", res.Message)
+	}
+}
+
+func TestLevelCNotesAndResumeAfterApproval(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(`{"levels":{"C":["src/"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", ".blackfactory.json")
+	git(t, repo, "commit", "-qm", "nivel C en src")
+	agents, _ := mockFactory(t, "FTD", false)
+	chef := agents["chef"].(MockAgent)
+	agents["chef"] = MockAgent{ID: chef.ID, Fam: chef.Fam, Fn: func(req AgentRequest) (string, error) {
+		if err := os.WriteFile(filepath.Join(req.WorkDir, "src", "a_test.go"), []byte("package app\nfunc deduplicate() {}\n"), 0o644); err != nil {
+			return "", err
+		}
+		return chef.Fn(req)
+	}}
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	res, err := Run(t.Context(), o)
+	if err != nil || res.Stage != StageHITL {
+		t.Fatalf("esperaba HITL: %+v %v\n%s", res, err, log.String())
+	}
+	st, err := riskgate.GetStatus(res.TaskDir)
+	if err != nil || st.Cleared {
+		t.Fatalf("esperaba aprobación pendiente: %+v %v", st, err)
+	}
+	g := st.Result
+	if len(g.Reasons) != 1 || !strings.HasPrefix(g.Reasons[0], "nivel C (HITL fijo)") ||
+		len(g.SoftNotes) != 1 || !strings.Contains(g.SoftNotes[0], "deduplicación") || !strings.HasSuffix(g.SoftNotes[0], " [prueba]") {
+		t.Fatalf("motivos %q, notas %q", g.Reasons, g.SoftNotes)
+	}
+	if !strings.Contains(res.Message, g.Reasons[0]) || strings.Contains(res.Message, "deduplicación") || !strings.Contains(res.Message, "--resume") {
+		t.Fatalf("mensaje HITL: %s", res.Message)
+	}
+	events, err := os.ReadFile(o.Telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundGate := false
+	for _, line := range bytes.Split(bytes.TrimSpace(events), []byte("\n")) {
+		var event struct {
+			Actor     string   `json:"actor"`
+			Reasons   []string `json:"reasons"`
+			SoftNotes []string `json:"soft_notes"`
+		}
+		if err := json.Unmarshal(line, &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Actor != "gate" {
+			continue
+		}
+		foundGate = true
+		if !slices.Equal(event.Reasons, g.Reasons) || !slices.Equal(event.SoftNotes, g.SoftNotes) {
+			t.Fatalf("evento del gate incoherente con la decisión: %+v", event)
+		}
+	}
+	if !foundGate {
+		t.Fatal("falta el evento del gate")
+	}
+	link, err := os.ReadFile(filepath.Join(res.TaskDir, "gate", "run_record"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := strings.TrimSpace(string(link))
+	if _, err := Resume(t.Context(), o, record); err == nil || !strings.Contains(err.Error(), "aprobación humana vigente") {
+		t.Fatalf("esperaba rechazo por falta de aprobación, recibí %v", err)
+	}
+	if _, err := riskgate.Approve(res.TaskDir, "Ana", g, fixedNow); err != nil {
+		t.Fatal(err)
+	}
+	if resumed, err := Resume(t.Context(), o, record); err != nil || resumed.Stage != StageIntegrated {
+		t.Fatalf("reanudación tras aprobar: %+v %v\n%s", resumed, err, log.String())
+	}
+}
+
 func TestRunAbortsOnRepeatedFailure(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -355,6 +466,38 @@ func TestCLIAgentCommands(t *testing.T) {
 	}
 	if _, _, err := (CLIAgent{Provider: "otro"}).command(ctx, AgentRequest{}); err == nil {
 		t.Fatal("proveedor desconocido")
+	}
+}
+
+func TestDefaultModelChains(t *testing.T) {
+	cfg, err := LoadConfig(filepath.Join("..", "workflows", "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		sonnet = "claude:claude-sonnet-5-5"
+		opus   = "claude:claude-opus-5-5"
+		gemini = "agy:gemini-4-hydrogen-high"
+		astra  = "codex:gpt-6.3-astra"
+	)
+	for role, want := range map[string][]string{
+		"intake":            {sonnet, gemini},
+		"spec":              {opus, astra},
+		"prep":              {opus, astra},
+		"chef":              {astra, opus, gemini},
+		"reviewer:security": {opus, gemini, astra},
+		"reviewer:quality":  {gemini, sonnet, astra},
+		"reviewer:ux":       {gemini, sonnet, astra},
+		"reviewer:ui":       {opus, gemini, astra},
+	} {
+		rc := cfg.Roles[role]
+		got := []string{rc.Provider + ":" + rc.Model}
+		for _, fb := range rc.AllFallbacks() {
+			got = append(got, fb.Provider+":"+fb.Model)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: modelos %v, esperaba %v", role, got, want)
+		}
 	}
 }
 

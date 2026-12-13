@@ -18,12 +18,12 @@ paquete con ID, ciclos, filtro de riesgo).
 
 | Segmento | Modelo | Respaldo si se agota la cuota |
 | :--- | :--- | :--- |
-| `intake` (triaje) | Claude Sonnet 5.5 | Gemini 3.8 Flash (agy) |
-| `spec` (FTD, spec, plan) | Claude Opus 5.5 | gpt-6.2-astra, razonamiento `high` (codex) |
-| `prep` (verificación y comprobación roja) | Claude Opus 5.5 | gpt-6.2-astra, razonamiento `high` (codex) |
-| `chef` (código) | gpt-6.2-astra, razonamiento `high` (codex) | Claude Opus 5.5 → Gemini 3.8 Flash High (agy) |
-| `reviewer:security` / `reviewer:ui` | Claude Opus 5.5 | Gemini 3.8 Flash (agy) → gpt-6.2-astra (codex) |
-| `reviewer:quality` / `reviewer:ux` | Gemini 3.8 Flash High (agy) | Claude Sonnet 5.5 → gpt-6.2-astra (codex) |
+| `intake` (triaje) | Claude Sonnet 5.5 | Gemini 4 Hydrogen High (agy) |
+| `spec` (FTD, spec, plan) | Claude Opus 5.5 | gpt-6.3-astra, razonamiento `high` (codex) |
+| `prep` (verificación y comprobación roja) | Claude Opus 5.5 | gpt-6.3-astra, razonamiento `high` (codex) |
+| `chef` (código) | gpt-6.3-astra, razonamiento `high` (codex) | Claude Opus 5.5 → Gemini 4 Hydrogen High (agy) |
+| `reviewer:security` / `reviewer:ui` | Claude Opus 5.5 | Gemini 4 Hydrogen High (agy) → gpt-6.3-astra (codex) |
+| `reviewer:quality` / `reviewer:ux` | Gemini 4 Hydrogen High (agy) | Claude Sonnet 5.5 → gpt-6.3-astra (codex) |
 
 - **La familia la da el modelo, no la CLI**: `agy` también sirve modelos Claude;
   `claude-*` es Anthropic, `gpt-*` OpenAI y `gemini-*` Google. Con
@@ -143,6 +143,17 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   `spec approve`, ruta HITL pendiente de `gate approve`, escalada de
   5_Cycle_Approver, construcción incompleta o petición que hay que aclarar.
   Tras la acción humana, `bf resume <registro>` continúa.
+  En una parada HITL puedes aprobar y reanudar en tu terminal con un solo
+  comando, sustituyendo el directorio y el nombre por los tuyos.
+
+  ```bash
+  6_Filtro_de_Riesgo/gate approve <dir-tarea> --by "Ana" --resume
+  ```
+
+  Antes de pedirte que escribas «aprobar», `gate` comprueba que el registro
+  corresponde a la tarea y que puede ejecutar `Orchestrator/bf`. Si falla
+  alguna comprobación, la tarea queda sin aprobar. Tras guardar la aprobación,
+  `gate` ejecuta `bf resume` y devuelve su código de salida.
 - **REWORK**: entra al anillo como chunk propio (`build rework`), el Chef lo
   corrige, se registra la evidencia y vuelve a revisar el panel completo.
 - **Integración**: solo por la vía rápida. Sin `--target`, la ejecución
@@ -172,6 +183,9 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 
 - `wi/`, `gengis/gengis_task/`, `worktrees/`: artefactos de los motores.
 - `runs/<WI>.json`: registro de la ejecución (para `bf resume`).
+- En cada parada HITL, `bf` crea o reescribe `<dir-tarea>/gate/run_record`
+  con la ruta absoluta de ese registro y un salto de línea. Así
+  `gate approve` con `--resume` localiza la ejecución.
 - `retro.json`: contabilidad de `bf retro` (qué observaciones de este repositorio
   ya se procesaron). Las lecciones no viven aquí: están en la bóveda (ver abajo),
   así que borrar el workdir no las pierde.

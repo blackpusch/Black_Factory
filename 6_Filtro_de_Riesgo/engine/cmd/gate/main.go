@@ -1,7 +1,7 @@
 // Comando gate: CLI del equipo 6_Filtro_de_Riesgo de Black Factory.
 //
 //	gate check <dir-tarea> [--hitl "motivo"]... [--json]
-//	gate approve <dir-tarea> --by "<persona>"   (solo en una terminal interactiva)
+//	gate approve <dir-tarea> --by "<persona>" [--resume]   (solo en una terminal interactiva)
 //	gate status <dir-tarea> [--json]
 //	gate integrate <dir-tarea> --target <rama> [--test "cmd"]... [--apply] [--json]
 //	gate bench --repo <ruta> --vault <ruta> --project <nombre> [--config-ref <ref>] [--max <n>] [--json]
@@ -9,7 +9,7 @@
 // Códigos de salida: 0 vía rápida o HITL aprobado (integrate: lista o
 // integrada; bench: informe generado), 5 HITL pendiente de una persona, 6
 // integrate requiere acción (conflicto, re-revisión o comprobaciones
-// fallidas), 1 error, 2 uso incorrecto.
+// fallidas), 1 error, 2 uso incorrecto. Al reanudar se devuelve el código de bf.
 package main
 
 import (
@@ -48,12 +48,15 @@ type env struct {
 	out, errOut io.Writer
 	now         func() time.Time
 	isTTY       bool
+	executable  func() (string, error)
+	resume      func(bf, record string) int
 }
 
 func main() {
 	info, _ := os.Stdin.Stat()
 	os.Exit(run(os.Args[1:], env{in: os.Stdin, out: os.Stdout, errOut: os.Stderr, now: time.Now,
-		isTTY: info != nil && info.Mode()&os.ModeCharDevice != 0}))
+		isTTY:      info != nil && info.Mode()&os.ModeCharDevice != 0,
+		executable: os.Executable, resume: resumeBF}))
 }
 
 func run(args []string, e env) int {
@@ -87,6 +90,7 @@ func usage(w io.Writer) {
 Subcomandos:
   check    Aplica las reglas deterministas (y --hitl del agente) y decide FAST_TRACK o HITL
   approve  Aprobación humana de una ruta HITL (terminal interactiva y «aprobar»)
+           Con --resume ejecuta bf resume tras aprobar y devuelve su código de salida.
   status     Indica si la rama puede integrarse
   integrate  Fusión de prueba con la rama destino + comprobaciones de la tarea y del proyecto; --apply avanza la rama destino
   bench      Aplica las reglas de hoy a los commits ya integrados (trailer Work-Item) y da la ruta de cada uno; no escribe nada
@@ -168,13 +172,29 @@ func cmdApprove(args []string, e env) int {
 	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
 	fs.SetOutput(e.errOut)
 	by := fs.String("by", "", "persona que aprueba")
+	resume := fs.Bool("resume", false, "reanudar con bf tras la aprobación")
 	if err := fs.Parse(flags); err != nil || len(pos) != 1 || strings.TrimSpace(*by) == "" {
-		fmt.Fprintln(e.errOut, `uso: gate approve <dir-tarea> --by "<persona>"`)
+		fmt.Fprintln(e.errOut, `uso: gate approve <dir-tarea> --by "<persona>" [--resume]`)
 		return exitUsage
 	}
 	if !e.isTTY {
 		fmt.Fprintln(e.errOut, "error: gate approve requiere una terminal interactiva: la aprobación la hace una persona, nunca un agente")
 		return exitError
+	}
+	var record, bf string
+	if *resume {
+		var err error
+		record, err = runRecord(pos[0])
+		if err == nil {
+			bf, err = findBF(e.executable)
+		}
+		if err != nil {
+			if record == "" {
+				record = "<registro>"
+			}
+			fmt.Fprintf(e.errOut, "error: %v. Para continuar manualmente, aprueba sin --resume y ejecuta bf resume %s\n", err, record)
+			return exitError
+		}
 	}
 	st, err := riskgate.GetStatus(pos[0])
 	if err != nil {
@@ -194,6 +214,71 @@ func cmdApprove(args []string, e env) int {
 		return exitError
 	}
 	fmt.Fprintf(e.out, "aprobado por %s (commit %s)\n", a.By, a.Head)
+	if *resume {
+		fmt.Fprintf(e.out, "reanudando: %s resume %s\n", bf, record)
+		return e.resume(bf, record)
+	}
+	return exitOK
+}
+
+// runRecord devuelve también la ruta conocida en caso de error, para indicar
+// cómo reanudar a mano. El gate solo necesita el campo task_dir del registro.
+func runRecord(task string) (string, error) {
+	raw, err := os.ReadFile(filepath.Join(task, "gate", "run_record"))
+	if err != nil {
+		return "", fmt.Errorf("no se pudo leer gate/run_record: %w", err)
+	}
+	path := strings.TrimSpace(string(raw))
+	if !filepath.IsAbs(path) || !strings.HasSuffix(path, ".json") {
+		return path, errors.New("gate/run_record debe contener una ruta absoluta terminada en .json")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return path, fmt.Errorf("no se pudo leer el registro: %w", err)
+	}
+	var rec struct {
+		TaskDir string `json:"task_dir"`
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return path, fmt.Errorf("registro JSON inválido: %w", err)
+	}
+	abs, err := filepath.Abs(task)
+	if err != nil {
+		return path, err
+	}
+	if !filepath.IsAbs(rec.TaskDir) || filepath.Clean(rec.TaskDir) != abs {
+		return path, fmt.Errorf("task_dir del registro (%q) no coincide con la tarea %q", rec.TaskDir, abs)
+	}
+	return path, nil
+}
+
+func findBF(executable func() (string, error)) (string, error) {
+	gate, err := executable()
+	if err != nil {
+		return "", fmt.Errorf("no se pudo localizar gate: %w", err)
+	}
+	gate, err = filepath.EvalSymlinks(gate)
+	if err != nil {
+		return "", fmt.Errorf("no se pudo resolver la ruta de gate: %w", err)
+	}
+	bf := filepath.Join(filepath.Dir(gate), "..", "Orchestrator", "bf")
+	if _, err := exec.LookPath(bf); err != nil {
+		return "", fmt.Errorf("no se encontró un bf ejecutable en %s: %w", bf, err)
+	}
+	return bf, nil
+}
+
+func resumeBF(bf, record string) int {
+	cmd := exec.Command(bf, "resume", record)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() >= 0 {
+			return exit.ExitCode()
+		}
+		fmt.Fprintf(os.Stderr, "error al reanudar: %v. Reintenta con bf resume %s\n", err, record)
+		return exitError
+	}
 	return exitOK
 }
 

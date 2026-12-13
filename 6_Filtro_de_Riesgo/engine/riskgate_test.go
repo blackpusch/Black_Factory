@@ -140,7 +140,7 @@ func TestRoutesByLevel(t *testing.T) {
 		{"dedup en código", "B", map[string]string{prod: dedup}, RouteFast, "", "deduplicación"},
 		{"exec en código", "B", map[string]string{prod: command}, RouteHITL, "ejecución de comandos", ""},
 		{"motivos mixtos", "B", map[string]string{test: dedup, prod: command}, RouteHITL, "ejecución de comandos", "deduplicación"},
-		{"C con dedup", "C", withTest(dedup), RouteHITL, "nivel C (HITL fijo): " + test + ", src/z.go", ""},
+		{"C con dedup", "C", withTest(dedup), RouteHITL, "nivel C (HITL fijo): " + test + ", src/z.go", "deduplicación"},
 		{"C sin señales", "C", map[string]string{prod: plain}, RouteHITL, "nivel C (HITL fijo): " + prod, ""},
 		{"D", "D", map[string]string{prod: plain}, "", "", ""},
 		{"30 archivos A", "A", many, RouteFast, "", ""},
@@ -198,6 +198,55 @@ func TestRoutesByLevel(t *testing.T) {
 				t.Fatalf("gate.md: %v\n%s", err, report)
 			}
 		})
+	}
+}
+
+func TestSoftNotesLevelCOnlyInTests(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ line, note string }{
+		{"func deduplicate() {}", "deduplicación"},
+		{"var run = exec.Command", "ejecución de comandos"},
+	} {
+		t.Run(tc.note, func(t *testing.T) {
+			t.Parallel()
+			task, _ := pipeline(t, opts{
+				initFiles: map[string]string{".blackfactory.json": `{"levels":{"C":["src/"]}}`},
+				covers:    []string{"src/"},
+				files: map[string]string{
+					"src/x.go":      "package x\n",
+					"src/x_test.go": "package x\n" + tc.line + "\n",
+				},
+			})
+			r, err := Check(task, nil, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Route != RouteHITL || len(r.Reasons) != 1 || !strings.HasPrefix(r.Reasons[0], "nivel C (HITL fijo): ") ||
+				strings.Contains(r.Reasons[0], tc.note) {
+				t.Errorf("se esperaba solo HITL fijo de nivel C, ruta %q, motivos %q", r.Route, r.Reasons)
+			}
+			if len(r.SoftNotes) != 1 || !strings.Contains(r.SoftNotes[0], tc.note) || !strings.HasSuffix(r.SoftNotes[0], " [prueba]") {
+				t.Errorf("se esperaba la nota de %s en pruebas, notas %q", tc.note, r.SoftNotes)
+			}
+		})
+	}
+}
+
+func TestSoftNotesLevelCKeepsExecInCode(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, opts{
+		initFiles: map[string]string{".blackfactory.json": `{"levels":{"C":["src/"]}}`},
+		covers:    []string{"src/"},
+		files:     map[string]string{"src/x.go": "package x\nvar run = exec.Command\n"},
+	})
+	r, err := Evaluate(task, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Route != RouteHITL || len(r.SoftNotes) != 0 || len(r.Reasons) != 2 ||
+		!strings.HasPrefix(r.Reasons[0], "nivel C (HITL fijo): ") ||
+		!strings.HasPrefix(r.Reasons[1], "nivel de riesgo 2: ") || !strings.Contains(r.Reasons[1], "ejecución de comandos") {
+		t.Fatalf("exec en código debe seguir como motivo duro, ruta %q, motivos %q, notas %q", r.Route, r.Reasons, r.SoftNotes)
 	}
 }
 

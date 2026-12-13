@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +57,170 @@ func TestCheckSoftNotesAndApprove(t *testing.T) {
 	}
 	if code := run([]string{"approve", b.TaskDir, "--by", "Ana"}, e); code != exitOK {
 		t.Fatalf("gate approve: %d, %s", code, errOut)
+	}
+}
+
+func pendingHITL(t *testing.T) string {
+	t.Helper()
+	b := buildtest.Built(t, buildtest.Options{
+		Files:  map[string]string{"src/x.go": "package x\n"},
+		Covers: []string{"src/"},
+	})
+	p, err := reviewers.Packet(b.TaskDir, b.Vault, buildtest.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	writeT(t, dir, "lgtm.md", "[✅ LGTM]\n")
+	for _, role := range p.Required {
+		if _, err := reviewers.Submit(b.TaskDir, p.ID, role, filepath.Join(dir, "lgtm.md"), buildtest.Now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := approver.Decide(b.TaskDir, 0, buildtest.Now); err != nil {
+		t.Fatal(err)
+	}
+	e, _, errOut := testEnv(false, "")
+	if code := run([]string{"check", b.TaskDir, "--hitl", "revisión solicitada"}, e); code != exitPending {
+		t.Fatalf("gate check: %d, %s", code, errOut)
+	}
+	return b.TaskDir
+}
+
+func TestApproveResume(t *testing.T) {
+	t.Parallel()
+	for _, want := range []int{0, 3} {
+		t.Run(strconv.Itoa(want), func(t *testing.T) {
+			task := pendingHITL(t)
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeT(t, root, "6_Filtro_de_Riesgo/gate", "")
+			link := filepath.Join(root, "gate")
+			if err := os.Symlink(filepath.Join(root, "6_Filtro_de_Riesgo", "gate"), link); err != nil {
+				t.Fatal(err)
+			}
+			bf := filepath.Join(root, "Orchestrator", "bf")
+			writeT(t, root, "Orchestrator/bf", "")
+			if err := os.Chmod(bf, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			record := filepath.Join(root, "runs", "WI con espacios.json")
+			writeT(t, root, "runs/WI con espacios.json", `{"task_dir":`+strconv.Quote(task+"/.")+`}`)
+			writeT(t, task, "gate/run_record", record+"\n")
+			e, out, errOut := testEnv(true, "aprobar\n")
+			e.executable = func() (string, error) { return link, nil }
+			calls := 0
+			e.resume = func(binary, path string) int {
+				calls++
+				if binary != bf || path != record {
+					t.Errorf("resume(%q, %q), quiero (%q, %q)", binary, path, bf, record)
+				}
+				if _, err := os.Stat(filepath.Join(task, "gate", "approval.json")); err != nil {
+					t.Fatalf("falta aprobación antes de reanudar: %v", err)
+				}
+				if !strings.Contains(out.String(), "Escribe «aprobar»") || !strings.HasSuffix(out.String(), "reanudando: "+bf+" resume "+record+"\n") {
+					t.Errorf("salida antes de reanudar: %s", out)
+				}
+				return want
+			}
+			code := run([]string{"approve", task, "--by", "Ana", "--resume"}, e)
+			if code != want || calls != 1 {
+				t.Fatalf("código %d, llamadas %d: %s%s", code, calls, out, errOut)
+			}
+		})
+	}
+}
+
+func TestApproveResumeRejectsInvalidInput(t *testing.T) {
+	t.Parallel()
+	task := pendingHITL(t)
+	root := t.TempDir()
+	gate := filepath.Join(root, "6_Filtro_de_Riesgo", "gate")
+	writeT(t, root, "6_Filtro_de_Riesgo/gate", "")
+	valid := `{"task_dir":` + strconv.Quote(task) + `}`
+	record := filepath.Join(root, "run.json")
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(cwd, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeT(t, root, "run.json", valid)
+	writeT(t, root, "run.txt", valid)
+	writeT(t, root, "bad.json", "{")
+	writeT(t, root, "other.json", `{"task_dir":`+strconv.Quote(root)+`}`)
+	writeT(t, root, "Orchestrator/bf", "")
+	bf := filepath.Join(root, "Orchestrator", "bf")
+	noResume := func(string, string) int {
+		t.Error("no debe reanudar")
+		return 0
+	}
+	for _, tc := range []struct{ name, path string }{
+		{"sin run_record", ""},
+		{"ruta relativa", relative},
+		{"extensión incorrecta", filepath.Join(root, "run.txt")},
+		{"no existe", filepath.Join(root, "missing.json")},
+		{"JSON inválido", filepath.Join(root, "bad.json")},
+		{"otra tarea", filepath.Join(root, "other.json")},
+		{"bf sin permiso de ejecución", record},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.path != "" {
+				writeT(t, task, "gate/run_record", tc.path+"\n")
+			}
+			mode := os.FileMode(0o755)
+			if tc.path == record {
+				mode = 0o644
+			}
+			if err := os.Chmod(bf, mode); err != nil {
+				t.Fatal(err)
+			}
+			e, out, errOut := testEnv(true, "aprobar\n")
+			e.executable = func() (string, error) { return gate, nil }
+			e.resume = noResume
+			code := run([]string{"approve", task, "--by", "Ana", "--resume"}, e)
+			if code != exitError || !strings.Contains(errOut.String(), "bf resume "+tc.path) ||
+				strings.Contains(out.String(), "Escribe «aprobar»") || e.in.(*strings.Reader).Len() != len("aprobar\n") {
+				t.Fatalf("validación previa: %d, %s%s", code, out, errOut)
+			}
+			if _, err := os.Stat(filepath.Join(task, "gate", "approval.json")); !os.IsNotExist(err) {
+				t.Fatalf("no debe haber aprobación: %v", err)
+			}
+		})
+	}
+	if err := os.Chmod(bf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeT(t, task, "gate/run_record", record+"\n")
+	for _, tc := range []struct{ by, input, want string }{
+		{"Ana", "no\n", "cancelado"},
+		{"…", "aprobar\n", "firma de ejemplo"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			e, out, errOut := testEnv(true, tc.input)
+			e.executable = func() (string, error) { return gate, nil }
+			e.resume = noResume
+			code := run([]string{"approve", task, "--by", tc.by, "--resume"}, e)
+			if code != exitError || !strings.Contains(out.String(), "Escribe «aprobar»") || !strings.Contains(errOut.String(), tc.want) {
+				t.Fatalf("confirmación: %d, %s%s", code, out, errOut)
+			}
+			if _, err := os.Stat(filepath.Join(task, "gate", "approval.json")); !os.IsNotExist(err) {
+				t.Fatalf("no debe haber aprobación: %v", err)
+			}
+		})
+	}
+}
+
+func TestApproveResumeWithoutTTY(t *testing.T) {
+	e, out, errOut := testEnv(false, "aprobar\n")
+	code := run([]string{"approve", t.TempDir(), "--by", "Ana", "--resume"}, e)
+	if code != exitError || out.Len() != 0 || e.in.(*strings.Reader).Len() != len("aprobar\n") ||
+		errOut.String() != "error: gate approve requiere una terminal interactiva: la aprobación la hace una persona, nunca un agente\n" {
+		t.Fatalf("sin terminal: %d, %s%s", code, out, errOut)
 	}
 }
 

@@ -869,8 +869,18 @@ func (r *run) gate(ctx context.Context) (Result, error) {
 	})
 	if g.Route == riskgate.RouteHITL {
 		r.res.Stage = StageHITL
-		r.res.Message = "revisión humana obligatoria: " + strings.Join(g.Reasons, "; ") + ". Una persona ejecuta 6_Filtro_de_Riesgo/gate approve " + r.res.TaskDir + " --by \"…\" en su terminal y después bf resume " + r.recordPath()
-		return r.res, r.save()
+		approve := "6_Filtro_de_Riesgo/gate approve " + r.res.TaskDir + ` --by "…"`
+		record := r.recordPath()
+		r.res.Message = "revisión humana obligatoria: " + strings.Join(g.Reasons, "; ") + ". Una persona ejecuta " + approve +
+			" en su terminal y después bf resume " + record + " — o en un solo paso: " + approve + " --resume"
+		if err := r.save(); err != nil {
+			return r.res, err
+		}
+		dir := filepath.Join(r.res.TaskDir, "gate")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return r.res, err
+		}
+		return r.res, os.WriteFile(filepath.Join(dir, "run_record"), []byte(record+"\n"), 0o644)
 	}
 	return r.integrate(ctx)
 }
