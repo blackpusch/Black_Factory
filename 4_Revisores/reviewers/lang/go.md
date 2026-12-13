@@ -38,6 +38,8 @@ de funciones o cobertura no son hallazgos.
   validar su presencia al arrancar; secretos en logs o mensajes de error.
 - **HTTP:** `http.Client` o servidor sin timeouts; cuerpos leídos sin límite
   (`io.LimitReader`).
+- **TLS:** `tls.Config{InsecureSkipVerify: true}` (o certificados sin verificar de otra forma) fuera de pruebas: permite suplantar al servidor (MITM).
+- **unsafe:** uso del paquete `unsafe` sin una justificación escrita junto al código (por qué hace falta y qué invariante lo hace seguro).
 
 ---
 Adaptado de las reglas `rules/golang` y `rules/common` de ECC

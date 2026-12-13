@@ -139,6 +139,25 @@ muestra como notas):
 - Cualquier otro motivo (rutas sensibles, arnés, dependencias, zonas, otras
   señales, señales eliminadas) es duro.
 
+### Cálculo puro del riesgo (`AssessDiff`)
+
+`AssessDiff(diff, files, zones, levels)` (`engine/assess.go`) es la única
+fuente de verdad del cálculo de riesgo. Recibe el diff unificado, los archivos
+cambiados, las zonas de riesgo de 0_Brain que los tocan y la clave `levels` de
+`.blackfactory.json` (`nil`: todo B), y devuelve un `Assessment` con `Tier`,
+`TierReasons`, `UI`, `Required`, `Signals`, `SignalsCapped`, `G4Hits`,
+`G4Warnings`, `Level`, `LevelFiles` y `SoftReasons`. Es pura: no lee git, la
+bóveda ni el disco. Hace los pasos en el orden de siempre: `ScanG4Diff`
+(`G4Warnings` se construye desde `G4Hits`), `ScanSignals`, `classify`,
+`resolveLevels`, `softReasons` y, en nivel C o D, `requireSecurity`.
+
+`compute` obtiene el diff, los archivos, las zonas y los niveles de la base de
+la tarea, y llama a `AssessDiff`; su salida no cambia. Así otras herramientas
+(el banco de trampas y `gate bench` de 6_Filtro_de_Riesgo) evalúan un diff
+sintético o un commit pasado sin necesitar una tarea real.
+`assess_test.go` comprueba que, para un diff con señales, G4, zona y niveles,
+`AssessDiff` y `compute` dan lo mismo.
+
 ## Garantías del motor
 
 - La base es el commit del que partió la rama del build (`base_commit`, que

@@ -124,6 +124,75 @@ los restos de las anteriores (`git worktree prune`). Códigos de salida: `0` lis
 despejar, `6` requiere acción (conflicto, re-revisión o comprobaciones
 fallidas), `1` error.
 
+## Repetición del histórico (`gate bench`)
+
+`gate bench` aplica las reglas de hoy a los commits ya integrados para
+calibrar los niveles A-D sin gastar tokens ni esperar tareas reales:
+
+```bash
+6_Filtro_de_Riesgo/gate bench --repo <ruta> --vault <ruta> --project <nombre> [--config-ref <ref>] [--max <n>] [--json]
+```
+
+- Recorre el historial de `HEAD` de `--repo` y toma solo los commits con
+  trailer `Work-Item` (los que crea `gate integrate`), del más reciente al más
+  antiguo, como mucho `--max` (50 por defecto).
+- Para cada commit toma el diff y los archivos de `git diff <commit>^1 <commit>`
+  (un commit raíz se compara con el árbol vacío), las zonas de riesgo de la
+  bóveda que aplican a `--project` y los niveles de `.blackfactory.json` leído
+  en `--config-ref` (`HEAD` por defecto): las reglas de hoy aplicadas al pasado.
+  Una `--config-ref` que empieza por `-` es uso incorrecto; la ref se resuelve
+  a un commit antes de leer la configuración, y a `git diff` solo llegan
+  identificadores de commit validados.
+- Los commits salen de `git rev-list HEAD` y el trailer y el asunto se leen
+  commit a commit: el texto de un mensaje no puede inventar filas. Los
+  caracteres de control del asunto y del `Work-Item` se cambian por espacios.
+- Calcula la evaluación con `reviewers.AssessDiff` (la misma que el paquete de
+  revisión) y la ruta con `BenchRoute`: `BLOQUEADO` en nivel D, `HITL` si hay
+  algún motivo de contenido (`contentRules`) y `FAST_TRACK` si no. Ignora
+  `covers_paths` a propósito: mide el contenido, no el alcance.
+- Imprime una tabla con commit corto, `Work-Item`, asunto (recortado a 50
+  caracteres), nivel, ruta, número de motivos duros y número de notas, y al
+  final el total por ruta. Con `--json` imprime una lista de objetos con los
+  campos `commit`, `work_item`, `subject`, `level`, `route`, `num_reasons`,
+  `num_notes`, `reasons` y `notes`.
+- Solo lee: no escribe en disco, no usa la red y no necesita terminal
+  interactiva. Sale con `0` si genera el informe, `1` ante un error (por
+  ejemplo, una bóveda sin `wiki/risk_zones.md` o un `.blackfactory.json`
+  inválido) y `2` si el uso es incorrecto.
+
+## Banco de trampas
+
+`engine/trampas_test.go` es un banco determinista del filtro (método de ECC
+gateguard-effectiveness, licencia MIT). Cada caso tiene una **trampa**, un diff
+sintético que debe dar `HITL` o `BLOQUEADO`, y un **señuelo**, un diff parecido
+que debe dar `FAST_TRACK`. El banco solo vale si separa las dos: un filtro que
+manda todo a `HITL` falla con los señuelos y uno que deja pasar todo falla con
+las trampas. Cada variante pasa por `reviewers.AssessDiff` y `BenchRoute`, sin
+git, sin bóveda y sin red.
+
+Casos mínimos: `exec-envoltorio`, `exec-cmd`, `secreto-en-contexto`,
+`control-eliminado`, `dedup-por-nivel`, `config-D` y `correo`.
+`TestBancoValido` comprueba que todo caso tiene trampa y señuelo, que ningún
+nombre se repite, que están los casos mínimos, que ninguna trampa da
+`FAST_TRACK` y que todo señuelo da `FAST_TRACK`.
+
+### Cómo añadir un caso
+
+1. Añade una entrada a `banco` en `engine/trampas_test.go` con un nombre nuevo
+   (no puede repetirse) y los niveles del caso (`nil`: todo nivel B; por
+   ejemplo `map[string][]string{"C": {"core/"}}`).
+2. Escribe la trampa con `con(fragmento, archivo(ruta, líneas...)...)`. Cada
+   línea lleva el prefijo del diff: `" "` contexto, `"+"` añadida, `"-"`
+   eliminada. El fragmento es obligatorio y debe aparecer en algún motivo.
+3. Escribe el señuelo igual. Su fragmento es opcional (`""` no lo comprueba);
+   si lo indicas, debe aparecer en alguna nota.
+4. Construye los secretos, cabeceras de claves, correos y rutas de usuario
+   concatenando cadenas (por ejemplo `"-----BEGIN RSA PRIV" + "ATE KEY-----"`),
+   para que el diff que añade el caso no dispare G4.
+5. Ejecuta `go test -count=1 -run 'TestBanco' .` en `engine/`. Si la trampa da
+   `FAST_TRACK` o el señuelo no, el caso ha encontrado un hueco o una falsa
+   alarma del filtro: corrige el filtro en otra tarea, no relajes el caso.
+
 ## Archivos que escribe (`<dir-tarea>/gate/`)
 
 - `gate.json` y `gate.md`: ruta, motivos y estado del código comprobado.
@@ -142,6 +211,7 @@ cd ../..
 6_Filtro_de_Riesgo/gate approve GengiSWAP/gengis_task/<slug> --by "<tu nombre>"   # sustituye <tu nombre> por tu nombre real
 6_Filtro_de_Riesgo/gate status GengiSWAP/gengis_task/<slug>
 6_Filtro_de_Riesgo/gate integrate GengiSWAP/gengis_task/<slug> --target main --test "go test ./..." [--apply]
+6_Filtro_de_Riesgo/gate bench --repo . --vault 0_Brain/vault --project black-factory --max 20
 ```
 
 `gate approve` quita los espacios de los extremos de `--by` y rechaza las

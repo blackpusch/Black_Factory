@@ -1,0 +1,91 @@
+package riskgate
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	reviewers "blackfactory/reviewers"
+)
+
+func TestBenchRouteLevelDIsBlocked(t *testing.T) {
+	p := reviewers.PacketInfo{
+		Tier: 2, TierReasons: []string{"instrucciones o configuración del arnés de agentes: .blackfactory.json"},
+		ChangedFiles: []string{".blackfactory.json"}, Level: reviewers.LevelD,
+		LevelFiles: map[string][]string{reviewers.LevelD: {".blackfactory.json"}},
+	}
+	route, reasons, _ := BenchRoute(p)
+	if route != "BLOQUEADO" {
+		t.Fatalf("ruta = %q; quiero BLOQUEADO", route)
+	}
+	if len(reasons) == 0 || !strings.Contains(reasons[0], "nivel D") || !strings.Contains(reasons[0], ".blackfactory.json") {
+		t.Fatalf("el primer motivo debe ser el de nivel D: %q", reasons)
+	}
+	// Aunque no haya motivos de contenido, el nivel D sigue bloqueado.
+	p.Tier, p.TierReasons = 1, []string{"código ordinario"}
+	if route, _, _ := BenchRoute(p); route != RouteBlocked {
+		t.Fatalf("nivel D sin motivos de contenido: ruta = %q", route)
+	}
+}
+
+func TestBenchRouteContentReasonsGiveHITL(t *testing.T) {
+	ordinary := []string{"código ordinario"}
+	cases := []struct {
+		name string
+		p    reviewers.PacketInfo
+	}{
+		{"nivel 2 duro", reviewers.PacketInfo{Tier: 2, TierReasons: []string{"operación sensible en el código añadido (ejecución de comandos o código): a.go:1"}, ChangedFiles: []string{"a.go"}, Level: reviewers.LevelB}},
+		{"nivel C", reviewers.PacketInfo{Tier: 1, TierReasons: ordinary, ChangedFiles: []string{"core/a.go"}, Level: reviewers.LevelC, LevelFiles: map[string][]string{reviewers.LevelC: {"core/a.go"}}}},
+		{"G3", reviewers.PacketInfo{Tier: 1, TierReasons: ordinary, ChangedFiles: []string{"db/schema.sql"}, Level: reviewers.LevelB}},
+		{"zonas", reviewers.PacketInfo{Tier: 2, TierReasons: []string{"zona de riesgo de 0_Brain: RZ-001"}, ChangedFiles: []string{"a.go"}, RiskZones: []string{"RZ-001"}, Level: reviewers.LevelB}},
+	}
+	for _, c := range cases {
+		name, p := c.name, c.p
+		route, reasons, _ := BenchRoute(p)
+		if route != RouteHITL || len(reasons) == 0 {
+			t.Errorf("%s: ruta %q motivos %q; quiero HITL con motivos", name, route, reasons)
+		}
+		if !reflect.DeepEqual(reasons, contentRules(p)) {
+			t.Errorf("%s: los motivos deben ser los de contentRules: %q", name, reasons)
+		}
+	}
+}
+
+func TestBenchRouteOnlyNotesIsFastTrack(t *testing.T) {
+	soft := "operación sensible en el código añadido (idempotencia o deduplicación): src/x.go:3"
+	p := reviewers.PacketInfo{Tier: 2, TierReasons: []string{soft}, SoftReasons: []string{soft},
+		ChangedFiles: []string{"src/x.go"}, Level: reviewers.LevelB}
+	route, reasons, notes := BenchRoute(p)
+	if route != RouteFast || len(reasons) != 0 {
+		t.Fatalf("solo notas: ruta %q motivos %q; quiero FAST_TRACK sin motivos", route, reasons)
+	}
+	if !reflect.DeepEqual(notes, []string{soft}) {
+		t.Fatalf("notes debe ser SoftReasons: %q", notes)
+	}
+}
+
+// El banco mide el contenido: el alcance (covers_paths) no cuenta, aunque las
+// reglas completas sí lo exijan.
+func TestBenchRouteIgnoresScope(t *testing.T) {
+	p := reviewers.PacketInfo{Tier: 1, TierReasons: []string{"código ordinario"}, ChangedFiles: []string{"src/a.go"}, Level: reviewers.LevelB}
+	if route, reasons, _ := BenchRoute(p); route != RouteFast || len(reasons) != 0 {
+		t.Fatalf("ruta %q motivos %q; quiero FAST_TRACK", route, reasons)
+	}
+	if reasons, _ := rules(p, nil, nil); len(reasons) == 0 {
+		t.Fatal("rules sin covers_paths debe exigir HITL (control del caso)")
+	}
+}
+
+// rulesWithSidecars = contentRules + reglas de alcance, en ese orden.
+func TestRulesStartWithContentRules(t *testing.T) {
+	p := reviewers.PacketInfo{Tier: 2, TierReasons: []string{"motivo duro"}, ChangedFiles: []string{"src/a.go", "fuera/b.go", "db/x.sql"},
+		RiskZones: []string{"RZ-009"}, Level: reviewers.LevelC, LevelFiles: map[string][]string{reviewers.LevelC: {"src/a.go"}}}
+	content := contentRules(p)
+	reasons, out := rules(p, []string{"src/"}, nil)
+	if len(reasons) != len(content)+1 || !reflect.DeepEqual(reasons[:len(content)], content) {
+		t.Fatalf("motivos %q; quiero %q más el de alcance", reasons, content)
+	}
+	if !strings.HasPrefix(reasons[len(content)], "archivos fuera del alcance del documento: ") || len(out) != 2 {
+		t.Fatalf("motivo de alcance %q, fuera %q", reasons[len(content)], out)
+	}
+}

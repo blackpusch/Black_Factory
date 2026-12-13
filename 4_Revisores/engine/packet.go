@@ -450,15 +450,6 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 	}
 	project := DocProject(man.Doc)
 	zones := intake.MatchRiskZones(rz, project, s.files)
-	// G4 por archivo y línea; G4Warnings se conserva (compatibilidad) y se
-	// construye desde G4Hits.
-	g4Hits := ScanG4Diff(s.diff)
-	var g4 []string
-	for _, h := range g4Hits {
-		g4 = append(g4, h.String())
-	}
-	signals, capped := ScanSignals(s.diff)
-	tier, reasons, ui, required := classify(s.files, zones, g4, signals)
 	// Niveles por ruta: siempre desde el commit base (nunca del árbol de la
 	// tarea, que no puede rebajar su propio nivel). Fallo cerrado: un archivo
 	// ilegible o inválido en la base detiene el paquete.
@@ -466,12 +457,8 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 	if err != nil {
 		return PacketInfo{}, "", fmt.Errorf("niveles de riesgo: .blackfactory.json de la base %s: %w", short(s.base), err)
 	}
-	level, levelFiles := resolveLevels(cfg.Levels, s.files)
-	soft := softReasons(cfg.Levels, reasons, g4Hits, signals)
-	if levelRank[level] >= levelRank[LevelC] {
-		// Nivel C (o D): seguridad es obligatoria aunque el tier sea menor.
-		required = requireSecurity(required)
-	}
+	// G4, señales, tier, niveles y motivos blandos: una sola fuente de verdad.
+	a := AssessDiff(s.diff, s.files, zones, cfg.Levels)
 	maturity := strings.TrimSpace(man.Maturity)
 	if maturity == "" {
 		maturity = bfcore.MaturityProd
@@ -495,9 +482,9 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 		TaskDir: taskDir, Doc: man.Doc, Project: project, Vault: absVault, Worktree: man.Worktree, Branch: man.Branch,
 		Base: s.base, EffectiveBase: effBase, Head: s.head, DirtyHash: s.dirty,
 		Maturity: maturity, PrevCycleHead: prevHead, ReworkRanges: reworkRanges,
-		Tier: tier, TierReasons: reasons, UI: ui, Required: required, ChangedFiles: s.files, RiskZones: zones, G4Warnings: g4, G4Hits: g4Hits, Signals: signals, SignalsCapped: capped,
+		Tier: a.Tier, TierReasons: a.TierReasons, UI: a.UI, Required: a.Required, ChangedFiles: s.files, RiskZones: zones, G4Warnings: a.G4Warnings, G4Hits: a.G4Hits, Signals: a.Signals, SignalsCapped: a.SignalsCapped,
 		DiffBytes: len(s.diff), DiffTruncated: len(s.diff) > MaxDiffBytes, CreatedAt: now.Format(time.RFC3339),
-		Level: level, LevelFiles: levelFiles, SoftReasons: soft,
+		Level: a.Level, LevelFiles: a.LevelFiles, SoftReasons: a.SoftReasons,
 	}
 	return info, s.diff, nil
 }

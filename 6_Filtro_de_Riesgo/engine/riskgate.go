@@ -197,7 +197,40 @@ func rules(p reviewers.PacketInfo, covers []string, coversErr error) (reasons, o
 	return rulesWithSidecars(p, covers, coversErr, nil)
 }
 
+// rulesWithSidecars son las reglas de contenido (contentRules) seguidas de las
+// reglas de alcance (covers_paths y archivos fuera de alcance), en ese orden.
 func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error, sidecars []string) (reasons, outOfScope []string) {
+	reasons = contentRules(p)
+	add := func(s string) { reasons = appendUnique(reasons, s) }
+	if coversErr != nil {
+		add("alcance no comprobable: " + coversErr.Error())
+	} else {
+		unbounded := len(covers) == 0
+		for _, c := range covers {
+			if unboundedCover(c) {
+				unbounded = true
+			}
+		}
+		if unbounded {
+			add("el documento no declara un alcance acotado (covers_paths)")
+		} else {
+			for _, f := range p.ChangedFiles {
+				if !inCoverWithSidecars(f, covers, sidecars) {
+					outOfScope = append(outOfScope, f)
+				}
+			}
+			if len(outOfScope) > 0 {
+				add("archivos fuera del alcance del documento: " + strings.Join(outOfScope, ", "))
+			}
+		}
+	}
+	return reasons, outOfScope
+}
+
+// contentRules devuelve los motivos de HITL que dependen solo del contenido
+// del cambio: nivel C, nivel de riesgo 2 sin motivos blandos, zonas de riesgo,
+// G4, G3 y tamaño según el nivel. No mira el alcance (covers_paths).
+func contentRules(p reviewers.PacketInfo) (reasons []string) {
 	add := func(s string) { reasons = appendUnique(reasons, s) }
 	if p.Level == reviewers.LevelC {
 		add("nivel C (HITL fijo): " + strings.Join(p.LevelFiles[reviewers.LevelC], ", "))
@@ -241,29 +274,7 @@ func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error,
 	if p.DiffTruncated || p.DiffBytes > maxBytes {
 		add(fmt.Sprintf("diff grande (%d bytes; máximo de la vía rápida %d)", p.DiffBytes, maxBytes))
 	}
-	if coversErr != nil {
-		add("alcance no comprobable: " + coversErr.Error())
-	} else {
-		unbounded := len(covers) == 0
-		for _, c := range covers {
-			if unboundedCover(c) {
-				unbounded = true
-			}
-		}
-		if unbounded {
-			add("el documento no declara un alcance acotado (covers_paths)")
-		} else {
-			for _, f := range p.ChangedFiles {
-				if !inCoverWithSidecars(f, covers, sidecars) {
-					outOfScope = append(outOfScope, f)
-				}
-			}
-			if len(outOfScope) > 0 {
-				add("archivos fuera del alcance del documento: " + strings.Join(outOfScope, ", "))
-			}
-		}
-	}
-	return reasons, outOfScope
+	return reasons
 }
 
 func inCoverWithSidecars(f string, covers, sidecars []string) bool {
