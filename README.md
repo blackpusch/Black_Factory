@@ -123,6 +123,7 @@ go build -o ../brain ./cmd/brain
 - **Trailer `Work-Item`**: cada commit integrado lleva `Work-Item: WI-…` y enlaza el código con su tarea.
 - **Corridas abandonadas**: `bf check` y `bf stats` marcan como `abandoned` las corridas sin actividad durante `stale_after_days` (3 por defecto). `bf resume` las recupera.
 - **Defectos post-integración**: `bf stats --post-integrate [--by-file]` cuenta los `fix:`/`hotfix:`/`revert:` que tocan las líneas de una tarea (±3) en los 14 días siguientes.
+- **[Pendientes](Orchestrator/README.md)** — Al integrar una tarea aprobada, `bf` guarda las notas P2/P3 en la bóveda. `bf pendientes` lista las abiertas y `bf check` muestra el total.
 - **Retro automática**: tras integrar, `bf` extrae lecciones a `0_Brain/vault/wiki/bf-lecciones.md` (`--no-retro` la omite).
 
 Detalle en [`Orchestrator/README.md`](Orchestrator/README.md).

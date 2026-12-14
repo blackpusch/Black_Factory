@@ -9,6 +9,7 @@
 //	bf check  [--config models.json]   (comprueba CLIs y familias de modelos)
 //	bf stats  <workdir>                 (consumo por proveedor y rol)
 //	bf retro  <workdir> [--pin|--discard|--activate L-NNN]  (lecciones aprendidas)
+//	bf pendientes [--vault V] [--import <dir-tarea> --project P | --close P-NNN --by A --evidence E]
 //
 // Códigos de salida: 0 integrada o lista, 3 detenida para una persona (spec,
 // HITL, escalada, aclarar), 4 consulta, 1 error, 2 uso incorrecto.
@@ -91,6 +92,8 @@ Subcomandos:
   check   Comprueba las CLI de agentes y que los revisores no sean de la familia del constructor
   stats   Consumo por proveedor y por rol (tokens, coste, duración) de la telemetría de la factoría [--project p]
   retro   Destila lecciones de las tareas terminadas (--pin/--discard/--activate L-NNN para decidir sobre una)
+  pendientes  Lista las notas P2/P3 abiertas, importa una tarea o cierra una nota con evidencia
+              [--vault V] [--import <dir-tarea> --project P | --close P-NNN --by A --evidence E]
 
 Códigos de salida: 0 integrada o lista, 3 detenida para una persona, 4 consulta, 1 error, 2 uso incorrecto.
 `)
@@ -123,7 +126,16 @@ func absPath(p string) string {
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
+type pipeline struct {
+	start  func(context.Context, orchestrator.Options) (orchestrator.Result, error)
+	resume func(context.Context, orchestrator.Options, string) (orchestrator.Result, error)
+}
+
 func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
+	return pipeline{start: orchestrator.Run, resume: orchestrator.Resume}.run(ctx, args, in, out, errOut)
+}
+
+func (p pipeline) run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
 	if len(args) == 0 {
 		usage(errOut)
 		return exitUsage
@@ -136,12 +148,16 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	fs := flag.NewFlagSet(sub, flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	root := factoryRoot()
+	defaultVault := filepath.Join(root, "0_Brain", "vault")
+	if sub == "pendientes" {
+		return pendientes(fs, rest, defaultVault, out, errOut)
+	}
 	cfgPath := fs.String("config", filepath.Join(root, "Orchestrator", "workflows", "models.json"), "proveedor por rol")
 	request := fs.String("request", "", "petición")
 	requestFile := fs.String("request-file", "", "run: archivo con el texto de la petición (en lugar de --request)")
 	title := fs.String("title", "", "título del WorkItem")
 	repo := fs.String("repo", "", "repositorio destino")
-	vault := fs.String("vault", filepath.Join(root, "0_Brain", "vault"), "bóveda de 0_Brain")
+	vault := fs.String("vault", defaultVault, "bóveda de 0_Brain")
 	project := fs.String("project", "", "proyecto en la bóveda")
 	workdir := fs.String("workdir", "", "estado de bf (por defecto <repo>/../<repo>.blackfactory)")
 	telemetry := fs.String("telemetry", orchestrator.DefaultTelemetry(root), "telemetría de la factoría (events.jsonl de todos los proyectos)")
@@ -329,6 +345,13 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		findings := append(orchestrator.AuditEnv(os.Environ()), orchestrator.AuditUserConfig("", provs)...)
 		findings = append(findings, orchestrator.CheckModelCatalogs(checkAgents(agents, fallbackChains, retroAgent), orchestrator.ListAgyModels)...)
 		warn, risk := orchestrator.PrintAudit(out, findings)
+		if n, exists, err := orchestrator.CountOpenPending(*vault); err != nil {
+			fmt.Fprintln(out, "[aviso] pendientes:", err)
+		} else if exists {
+			fmt.Fprintf(out, "pendientes: %d abierto(s) (%s)\n", n, orchestrator.PendingDocPath)
+		} else {
+			fmt.Fprintln(out, "pendientes: 0 abierto(s)")
+		}
 		if *strict && warn+risk+len(stale) > 0 {
 			fmt.Fprintf(errOut, "--strict: %d aviso(s) y %d riesgo(s) en la configuración de usuario, %d binario(s) desactualizado(s)\n", warn, risk, len(stale))
 			return exitError
@@ -379,7 +402,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	var res orchestrator.Result
 	switch sub {
 	case "run":
-		res, err = orchestrator.Run(ctx, opts)
+		res, err = p.start(ctx, opts)
 	case "resume":
 		if len(pos) != 1 {
 			fmt.Fprintln(errOut, "uso: bf resume <runs/WI-….json>")
@@ -388,7 +411,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		if rec != nil {
 			orchestrator.ApplyRecordDefaults(&opts, *rec, pos[0], explicit)
 		}
-		res, err = orchestrator.Resume(ctx, opts, pos[0])
+		res, err = p.resume(ctx, opts, pos[0])
 	default:
 		usage(errOut)
 		return exitUsage
@@ -403,7 +426,20 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	case orchestrator.StagePaused:
 		fmt.Fprintln(errOut, "pausa:", res.Message)
 		return exitHuman
-	case orchestrator.StageIntegrated, orchestrator.StageReady:
+	case orchestrator.StageIntegrated:
+		// Run y Resume resuelven el proyecto sobre una copia de las opciones.
+		if rec != nil && rec.Project != "" {
+			opts.Project = rec.Project
+		} else if opts.Project == "" {
+			opts.Project = orchestrator.ProjectFromRepo(absPath(opts.Repo))
+		}
+		if n, err := orchestrator.RecordPending(opts.Vault, opts.Project, res.TaskDir, res.WorkItem, time.Now()); err != nil {
+			fmt.Fprintln(errOut, "aviso: pendientes omitidos:", err)
+		} else if n > 0 {
+			printPendingAdded(errOut, n)
+		}
+		fallthrough
+	case orchestrator.StageReady:
 		if !*noRetro {
 			autoRetro(ctx, cfg, opts.Vault, opts.Telemetry, opts.WorkDir, *allowUserConfig, errOut)
 		}
@@ -412,6 +448,77 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		return exitConsulta
 	}
 	return exitHuman
+}
+
+func printPendingAdded(w io.Writer, n int) {
+	fmt.Fprintf(w, "pendientes: %d nota(s) P2/P3 añadidas a %s\n", n, orchestrator.PendingDocPath)
+}
+
+// flag acepta la siguiente bandera como valor de texto si falta un argumento.
+// En pendientes todas requieren valor. Para un texto que empiece por "--"
+// se puede usar la forma --evidence=--texto.
+func validPendingValues(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		_, value, inline := strings.Cut(args[i], "=")
+		if !inline {
+			i++
+			if i >= len(args) || strings.HasPrefix(args[i], "--") {
+				return false
+			}
+			value = args[i]
+		}
+		if strings.TrimSpace(value) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// pendientes solo registra las banderas de esta consulta, sin cargar agentes.
+func pendientes(fs *flag.FlagSet, args []string, defaultVault string, out, errOut io.Writer) int {
+	vault := fs.String("vault", defaultVault, "bóveda de 0_Brain")
+	task := fs.String("import", "", "directorio de la tarea integrada")
+	project := fs.String("project", "", "proyecto de la tarea que se importa")
+	id := fs.String("close", "", "ID del pendiente que se cierra (P-NNN)")
+	by := fs.String("by", "", "persona que cierra el pendiente")
+	evidence := fs.String("evidence", "", "evidencia del cierre")
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
+	importing := *task != "" || *project != ""
+	closing := *id != "" || *by != "" || *evidence != ""
+	if fs.NArg() != 0 || !validPendingValues(args) || (importing && closing) ||
+		(importing && (*task == "" || *project == "")) ||
+		(closing && (*id == "" || *by == "" || *evidence == "")) {
+		fmt.Fprintln(errOut, "uso: bf pendientes [--vault V] [--import <dir-tarea> --project P | --close P-NNN --by A --evidence E]")
+		return exitUsage
+	}
+	switch {
+	case importing:
+		n, err := orchestrator.RecordPending(*vault, *project, absPath(*task), "", time.Now())
+		if err != nil {
+			fmt.Fprintln(errOut, "error:", err)
+			return exitError
+		}
+		printPendingAdded(out, n)
+	case closing:
+		if err := orchestrator.ClosePending(*vault, *id, *by, *evidence, time.Now()); err != nil {
+			fmt.Fprintln(errOut, "error:", err)
+			return exitError
+		}
+		fmt.Fprintf(out, "%s cerrado\n", *id)
+	default:
+		rows, err := orchestrator.ListOpenPending(*vault)
+		if err != nil {
+			fmt.Fprintln(errOut, "error:", err)
+			return exitError
+		}
+		for _, p := range rows {
+			fmt.Fprintf(out, "%s %s %s/%s %s:%d %s\n", p.ID, p.Severity, p.Project, p.Task, p.File, p.Line, p.Summary)
+		}
+		fmt.Fprintf(out, "%d pendiente(s) abierto(s)\n", len(rows))
+	}
+	return exitOK
 }
 
 // lessonStatus aplica --pin/--discard/--activate (sin models.json ni agente).

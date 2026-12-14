@@ -7,9 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"blackfactory/brain"
 	orchestrator "blackfactory/orchestrator"
@@ -404,5 +406,303 @@ func TestAutoRetroIsBestEffort(t *testing.T) {
 	autoRetro(context.Background(), cfg, vault, filepath.Join(dir, "events.jsonl"), work, true, &errOut)
 	if !strings.Contains(errOut.String(), "aviso: retro automática omitida") {
 		t.Fatalf("esperaba aviso de retro omitida: %q", errOut.String())
+	}
+}
+
+func pendingFixture(t *testing.T) (vault, task string) {
+	t.Helper()
+	vault = filepath.Join(t.TempDir(), "vault")
+	if err := brain.InitVault(vault, filepath.Join(factoryRoot(), "0_Brain", "schemas")); err != nil {
+		t.Fatal(err)
+	}
+	task = filepath.Join(t.TempDir(), "ajuste")
+	if err := os.MkdirAll(filepath.Join(task, "cycle"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	decision := `{"verdict":"APPROVE","blocking":[],"notes":[
+		{"id":"F-003","severity":"P2","file":"a.go","line":8,"summary":"Validar entrada"},
+		{"id":"F-007","severity":"P3","file":"b.go","line":21,"summary":"Añadir ejemplo"}
+	]}`
+	if err := os.WriteFile(filepath.Join(task, "cycle", "decision.json"), []byte(decision), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return vault, task
+}
+
+func pendingCLI(t *testing.T, vault string, wantCode int, flags ...string) string {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	args := append([]string{"pendientes", "--vault", vault}, flags...)
+	if code := run(t.Context(), args, strings.NewReader(""), &out, &errOut); code != wantCode {
+		t.Fatalf("pendientes %q: código %d, esperaba %d, salida %q, error %q", flags, code, wantCode, out.String(), errOut.String())
+	}
+	return out.String()
+}
+
+func TestCLIPendingDocumentation(t *testing.T) {
+	t.Parallel()
+	root := factoryRoot()
+	guide, err := os.ReadFile(filepath.Join(root, "Orchestrator", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"bf pendientes", orchestrator.PendingDocPath} {
+		if !bytes.Contains(guide, []byte(want)) {
+			t.Errorf("falta %q en Orchestrator/README.md", want)
+		}
+	}
+
+	readme, err := os.ReadFile(filepath.Join(root, "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, found := strings.Cut("\n"+string(readme), "\n## Medición de la factoría")
+	section, _, _ := strings.Cut(rest, "\n## ")
+	bullet := regexp.MustCompile(`(?m)^[ \t]*[-*] .*Pendientes.*\]\((\./)?Orchestrator/README\.md\)`)
+	if !found || !bullet.MatchString(section) {
+		t.Error("falta la viñeta Pendientes con enlace a Orchestrator/README.md en «Medición de la factoría» de README.md")
+	}
+}
+
+func TestCLIPendingImportListClose(t *testing.T) {
+	t.Parallel()
+	vault, task := pendingFixture(t)
+	if got := pendingCLI(t, vault, exitOK); got != "0 pendiente(s) abierto(s)\n" {
+		t.Fatalf("sin documento: %q", got)
+	}
+	for _, n := range []string{"2", "0"} {
+		got := pendingCLI(t, vault, exitOK, "--import", task, "--project", "demo")
+		if !strings.Contains(got, n+" nota(s) P2/P3 añadidas") {
+			t.Fatalf("esperaba %s notas nuevas: %q", n, got)
+		}
+	}
+	got := pendingCLI(t, vault, exitOK)
+	if !strings.Contains(got, "P-001 P2 demo/ajuste a.go:8 Validar entrada") ||
+		!strings.Contains(got, "P-002 P3 demo/ajuste b.go:21 Añadir ejemplo") ||
+		!strings.HasSuffix(got, "2 pendiente(s) abierto(s)\n") {
+		t.Fatalf("listado incompleto: %q", got)
+	}
+
+	closeID := func(id string, code int) {
+		t.Helper()
+		pendingCLI(t, vault, code, "--close", id, "--by", "Ana", "--evidence", "Prueba verde")
+	}
+	closeID("P-001", exitOK)
+	got = pendingCLI(t, vault, exitOK)
+	if strings.Contains(got, "P-001") || !strings.Contains(got, "P-002") || !strings.HasSuffix(got, "1 pendiente(s) abierto(s)\n") {
+		t.Fatalf("listado tras cerrar: %q", got)
+	}
+	path := filepath.Join(vault, "wiki", "bf-pendientes.md")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, rest, ok := strings.Cut(string(before), "## Cerrados")
+	closed, _, _ := strings.Cut(rest, "## Datos")
+	if !ok || strings.Contains(open, "P-001") || !strings.Contains(closed, "| P-001 | P2 | ajuste |") || !strings.Contains(closed, "| Ana | Prueba verde |") {
+		t.Fatalf("tablas tras cerrar: %s", before)
+	}
+	stamp := time.Unix(1000000000, 0)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"P-001", "P-999"} {
+		closeID(id, exitError)
+		after, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("cambió el documento al intentar cerrar %s: %v", id, err)
+		}
+		if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(stamp) {
+			t.Fatalf("se reescribió el documento al intentar cerrar %s: %v", id, err)
+		}
+	}
+}
+
+func TestCLIPendingCloseDuringRecord(t *testing.T) {
+	t.Parallel()
+	vault, task := pendingFixture(t)
+	pendingCLI(t, vault, exitOK, "--import", task, "--project", "alfa")
+
+	// Ambos proyectos tienen la misma carpeta de tarea y los mismos IDs de hallazgo.
+	// El cierre de alfa y el alta automática de beta deben conservarse en cualquier orden.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		n, err := orchestrator.RecordPending(vault, "beta", task, "WI-20261213-001.md", time.Now())
+		if err != nil || n != 2 {
+			t.Errorf("alta de beta: %d, %v", n, err)
+		}
+	}()
+	var out, errOut bytes.Buffer
+	args := []string{"pendientes", "--vault", vault, "--close", "P-001", "--by", "Ana", "--evidence", "Verificado"}
+	code := run(t.Context(), args, strings.NewReader(""), &out, &errOut)
+	<-done
+	if code != exitOK {
+		t.Fatalf("cierre de alfa: código %d, %s", code, errOut.String())
+	}
+	for _, project := range []string{"alfa", "beta"} {
+		got := pendingCLI(t, vault, exitOK, "--import", task, "--project", project)
+		if !strings.Contains(got, "pendientes: 0 nota(s)") {
+			t.Fatalf("reimportación de %s: %q", project, got)
+		}
+	}
+	want := "P-002 P3 alfa/ajuste b.go:21 Añadir ejemplo\n" +
+		"P-003 P2 beta/ajuste a.go:8 Validar entrada\n" +
+		"P-004 P3 beta/ajuste b.go:21 Añadir ejemplo\n" +
+		"3 pendiente(s) abierto(s)\n"
+	if got := pendingCLI(t, vault, exitOK); got != want {
+		t.Fatalf("pendientes tras el cierre y el alta concurrentes: %q", got)
+	}
+}
+
+func TestCLIPendingUsage(t *testing.T) {
+	t.Parallel()
+	vault, task := pendingFixture(t)
+	for _, args := range [][]string{
+		{"--close", "P-001", "--evidence", "prueba"},
+		{"--close", "P-001", "--by", "Ana"},
+		{"--close", "P-001", "--by", " ", "--evidence", "prueba"},
+		{"--close", "P-001", "--by", "Ana", "--evidence", ""},
+		{"--close", "P-001", "--by", "Ana", "--evidence", "prueba", "--project", "demo"},
+		{"--import", task, "--project", "demo", "--close", "P-001", "--by", "Ana", "--evidence", "prueba"},
+		{"--import", task, "--project", "demo", "--by", "Ana"},
+		{"--import", task, "--project", "demo", "--close="},
+		{"--close", "P-001", "--by", "Ana", "--evidence", "--import"},
+		{"--import", task, "--project", "--close"},
+		{"--import", task}, {"--import", task, "--project", " "},
+		{"--project", "demo"}, {"--by", "Ana"}, {"--evidence", "prueba"},
+		{"--strict"}, {"--no-retro"}, {"P-001"},
+	} {
+		pendingCLI(t, vault, exitUsage, args...)
+	}
+	if _, err := os.Stat(filepath.Join(vault, orchestrator.PendingDocPath)); !os.IsNotExist(err) {
+		t.Fatalf("un error de uso no debe crear el documento: %v", err)
+	}
+
+	pendingCLI(t, vault, exitOK, "--import="+task, "--project=demo")
+	pendingCLI(t, vault, exitUsage, "--close=P-001", "--by=Ana", "--evidence", "--import")
+	pendingCLI(t, vault, exitOK, "--close=P-001", "--by=Ana", "--evidence=--import verificado")
+	if got := pendingCLI(t, vault, exitOK); !strings.HasSuffix(got, "1 pendiente(s) abierto(s)\n") {
+		t.Fatalf("el cierre con evidencia explícita falló: %q", got)
+	}
+}
+
+func TestCLIPendingAfterPipeline(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, stage                string
+		resume, noRetro, failWrite bool
+	}{
+		{name: "run sin retro", stage: orchestrator.StageIntegrated, noRetro: true},
+		{name: "resume sin retro", stage: orchestrator.StageIntegrated, resume: true, noRetro: true},
+		{name: "resume antes de retro", stage: orchestrator.StageIntegrated, resume: true},
+		{name: "fallo de escritura", stage: orchestrator.StageIntegrated, failWrite: true, noRetro: true},
+		{name: "fallo de escritura antes de retro", stage: orchestrator.StageIntegrated, failWrite: true},
+		{name: "lista sin integrar", stage: orchestrator.StageReady, noRetro: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vault, task := pendingFixture(t)
+			if tc.failWrite {
+				// Impide crear la propuesta incluso si las pruebas se ejecutan con privilegios.
+				dir := filepath.Join(vault, "_proposals")
+				if err := os.Rename(dir, dir+".bak"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dir, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			work := t.TempDir()
+			repo := filepath.Join(work, "Mi App")
+			wi := filepath.Join("/", "Users", "alice", "app.blackfactory", "wi", "WI-20261213-001.md")
+			result := orchestrator.Result{Stage: tc.stage, TaskDir: task, WorkItem: wi}
+			var p pipeline
+			project := "mi-app"
+			args := []string{"run", "--repo", repo, "--vault", vault, "--workdir", work, "--request", "cambio"}
+			if tc.resume {
+				project = "proyecto-guardado"
+				path := filepath.Join(work, "runs", "WI-20261213-001.json")
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				rec, err := json.Marshal(orchestrator.Record{Repo: repo, Project: project, Vault: vault})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, rec, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				args = []string{"resume", path}
+				p.resume = func(context.Context, orchestrator.Options, string) (orchestrator.Result, error) { return result, nil }
+			} else {
+				p.start = func(context.Context, orchestrator.Options) (orchestrator.Result, error) { return result, nil }
+			}
+			args = append(args, "--config", writeStubModelsConfig(t, work, false), "--telemetry", filepath.Join(work, "events.jsonl"), "--allow-user-config")
+			if tc.noRetro {
+				args = append(args, "--no-retro")
+			}
+			var out, errOut bytes.Buffer
+			code := p.run(t.Context(), args, strings.NewReader(""), &out, &errOut)
+			var got orchestrator.Result
+			if code != exitOK || json.Unmarshal(out.Bytes(), &got) != nil || got.Stage != tc.stage {
+				t.Fatalf("cambió el resultado: código %d, salida %q, error %q", code, out.String(), errOut.String())
+			}
+			log := errOut.String()
+			const added = "pendientes: 2 nota(s) P2/P3 añadidas a wiki/bf-pendientes.md"
+			const warning = "aviso: pendientes omitidos: "
+			if strings.Contains(log, warning) != tc.failWrite ||
+				strings.Contains(log, added) != (tc.stage == orchestrator.StageIntegrated && !tc.failWrite) {
+				t.Fatalf("mensaje de pendientes inesperado: %q", log)
+			}
+			message := added
+			if tc.failWrite {
+				message = warning
+			}
+			retro := strings.Index(log, "retro: ")
+			if (tc.noRetro && retro >= 0) || (!tc.noRetro && retro < strings.Index(log, message)) {
+				t.Fatalf("orden de la retro: %q", log)
+			}
+			rows, err := orchestrator.ListOpenPending(vault)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.failWrite || tc.stage == orchestrator.StageReady {
+				if rows != nil {
+					t.Fatalf("no debía crear pendientes: %+v", rows)
+				}
+			} else if len(rows) != 2 || rows[0].WorkItem != filepath.Base(wi) || rows[0].Key != project+"/ajuste/F-003" {
+				t.Fatalf("pendientes de la corrida: %+v", rows)
+			}
+		})
+	}
+}
+
+func TestCLICheckPending(t *testing.T) {
+	t.Parallel()
+	vault, task := pendingFixture(t)
+	dir := t.TempDir()
+	args := []string{"check", "--vault", vault, "--config", writeStubModelsConfig(t, dir, false), "--telemetry", filepath.Join(dir, "events.jsonl")}
+	check := func(want string, extra ...string) (int, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		code := run(t.Context(), append(args, extra...), strings.NewReader(""), &out, &errOut)
+		if !strings.Contains(out.String(), "\n"+want) || (len(extra) == 0 && code != exitOK) {
+			t.Fatalf("check %v: falta %q o código incorrecto (%d): %s %s", extra, want, code, out.String(), errOut.String())
+		}
+		return code, errOut.String()
+	}
+	check("pendientes: 0 abierto(s)\n")
+	pendingCLI(t, vault, exitOK, "--import", task, "--project", "demo")
+	check("pendientes: 2 abierto(s) (wiki/bf-pendientes.md)\n")
+	pendingCLI(t, vault, exitOK, "--close", "P-001", "--by", "Ana", "--evidence", "prueba")
+	check("pendientes: 1 abierto(s) (wiki/bf-pendientes.md)\n")
+	pendingCLI(t, vault, exitOK, "--close", "P-002", "--by", "Ana", "--evidence", "ejemplo")
+	code, msg := check("pendientes: 0 abierto(s) (wiki/bf-pendientes.md)\n", "--strict")
+	if err := os.WriteFile(filepath.Join(vault, orchestrator.PendingDocPath), []byte("sin datos"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check("[aviso] pendientes: ")
+	if got, stderr := check("[aviso] pendientes: ", "--strict"); got != code || stderr != msg {
+		t.Fatalf("el aviso alteró --strict: antes (%d, %q), después (%d, %q)", code, msg, got, stderr)
 	}
 }

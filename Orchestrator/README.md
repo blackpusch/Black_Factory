@@ -258,6 +258,39 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 - `bf resume` desde una parada en la integración no repite los revisores si la
   aprobación del ciclo sigue valiendo para el código actual.
 
+## Pendientes (`bf pendientes`)
+
+Cuando `bf run` o `bf resume` termina en `integrated`, `bf` registra las notas
+P2/P3 de `cycle/decision.json` con veredicto `APPROVE`. Lo hace antes de la
+retro, incluso con `--no-retro`. Si el registro falla, `bf` emite un aviso y
+conserva el código de salida de la integración.
+
+```bash
+Orchestrator/bf pendientes
+Orchestrator/bf pendientes --import /ruta/a/la/tarea --project app
+Orchestrator/bf pendientes --close P-001 --by "Ana" --evidence "Corregido en el commit a1b2c3d"
+```
+
+- Sin banderas, `bf pendientes` lista los abiertos de todos los proyectos con
+  su ID, severidad, proyecto/tarea, archivo y línea, resumen y recuento final.
+  Usa `--vault <dir>` en cualquiera de las tres operaciones para elegir otra
+  bóveda (por defecto, `0_Brain/vault`).
+- Para recuperar notas de una tarea ya integrada, indica su directorio con
+  `--import` y su proyecto original con `--project`. Repetir la importación
+  del mismo proyecto, tarea y hallazgo no duplica ni reabre pendientes.
+- Para cerrar un pendiente, usa el ID del listado (`P-NNN`). El cierre exige
+  una persona (`--by`) y evidencia (`--evidence`). Si el ID no existe o ya
+  está cerrado, el comando falla sin modificar la lista.
+
+`bf` mantiene las tablas de abiertos y cerrados en `wiki/bf-pendientes.md`
+de la bóveda. El bloque JSON `bf-pendientes` de «Datos» es la fuente de
+verdad. Usa la CLI para actualizar la lista y evita editar el documento a mano.
+`bf check` muestra el total de abiertos, o cero si aún no hay documento.
+Si no puede leerlo, emite un aviso que tampoco afecta a `--strict`.
+
+Los pendientes son informativos. Quedan fuera de los prompts y no cambian
+las decisiones del aprobador, del gate ni de la retro.
+
 ## Lecciones aprendidas (`bf retro`)
 
 ```bash
