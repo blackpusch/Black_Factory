@@ -143,6 +143,7 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 		return Result{}, fmt.Errorf("review/packet.json no coincide con el estado real (cambió el código, la bóveda o el archivo): repite review packet, el panel y cycle decide")
 	}
 	p = c
+	// BCSX-R02: Nivel D no integrable
 	if p.Level == reviewers.LevelD {
 		return Result{}, fmt.Errorf("nivel D: %s solo cambia con un commit manual del autor; esta tarea no puede integrarse", strings.Join(p.LevelFiles[reviewers.LevelD], ", "))
 	}
@@ -198,6 +199,7 @@ func rules(p reviewers.PacketInfo, covers []string, coversErr error) (reasons, o
 	return reasons, outOfScope
 }
 
+// BCSX-R11: Tamaño y alcance del cambio
 // rulesWithSidecars son las reglas de contenido (contentRules) seguidas de las
 // reglas de alcance (covers_paths y archivos fuera de alcance), en ese orden.
 func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error, sidecars []string) (reasons, outOfScope, notes []string) {
@@ -240,8 +242,10 @@ func contentRules(p reviewers.PacketInfo) (reasons []string) {
 // evaluación de la tarea y la repetición del histórico.
 func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 	add := func(s string) { reasons = appendUnique(reasons, s) }
+	// BCSX-R03: Nivel C con HITL fijo y seguridad obligatoria
 	if p.Level == reviewers.LevelC {
 		add("nivel C (HITL fijo): " + strings.Join(p.LevelFiles[reviewers.LevelC], ", "))
+		// BCSX-R06: Avisos de pruebas como notas en nivel C
 		// SoftReasons es un subconjunto de TierReasons. Recorremos la lista
 		// completa para conservar el orden al incluir los avisos de pruebas.
 		for _, reason := range p.TierReasons {
@@ -250,6 +254,7 @@ func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 			}
 		}
 	} else {
+		// BCSX-R05: Motivos blandos en A y B
 		notes = p.SoftReasons
 	}
 	if p.Tier >= 2 {
@@ -263,8 +268,13 @@ func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 			add("nivel de riesgo 2: " + strings.Join(hard, "; "))
 		}
 	}
+	// BCSX-R09: Zonas de riesgo de 0_Brain
 	if len(p.RiskZones) > 0 {
 		add("zonas de riesgo de 0_Brain: " + strings.Join(p.RiskZones, ", "))
+	}
+	// BCSX-R17: Guardia del núcleo
+	if len(p.BCSXGuard) > 0 {
+		add("regla BCSX cambiada sin tocar el núcleo (BCSX/reglas.json): " + strings.Join(p.BCSXGuard, ", "))
 	}
 	for _, hit := range p.G4Hits {
 		if !hit.InTest || containsStr(p.LevelFiles[reviewers.LevelC], hit.File) {
@@ -272,6 +282,7 @@ func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 			break
 		}
 	}
+	// BCSX-R10: G3 en bases de datos y esquemas
 	var db []string
 	for _, f := range p.ChangedFiles {
 		if reDB.MatchString(f) {
@@ -282,6 +293,7 @@ func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 		add("base de datos o esquema (G3): " + strings.Join(db, ", "))
 	}
 	maxFiles, maxBytes := MaxFastFiles, MaxFastDiffBytes
+	// BCSX-R04: Límites de la vía rápida en nivel A
 	if p.Level == reviewers.LevelA {
 		maxFiles, maxBytes = MaxFastFilesA, MaxFastDiffBytesA
 	}
@@ -328,7 +340,7 @@ func samePacket(a, b reviewers.PacketInfo) bool {
 			mat = "prod"
 		}
 		js, _ := json.Marshal([]any{p.Base, p.Head, p.DirtyHash, mat, p.Tier, p.TierReasons, p.UI, p.Required,
-			p.Level, p.LevelFiles, p.SoftReasons,
+			p.Level, p.LevelFiles, p.SoftReasons, p.BCSXGuard,
 			p.ChangedFiles, p.RiskZones, p.G4Warnings, p.G4Hits, p.Signals, p.SignalsCapped, p.DiffBytes, p.DiffTruncated})
 		return string(js)
 	}
@@ -426,6 +438,7 @@ func render(r Result) string {
 	return b.String()
 }
 
+// BCSX-R14: Aprobación humana presencial
 // Approve registra la aprobación humana de una ruta HITL vigente. La
 // comprobación de que la hace una persona (terminal y «aprobar») es del CLI.
 //

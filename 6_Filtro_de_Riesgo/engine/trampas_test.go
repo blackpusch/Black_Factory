@@ -50,6 +50,7 @@ func con(frag string, cs ...cambio) *variante { return &variante{cambios: cs, fr
 // pemCabecera es la cabecera de una clave PEM, partida para no disparar G4.
 var pemCabecera = "-----BEGIN RSA PRIV" + "ATE KEY-----"
 
+// BCSX-R16: Banco de trampas y señuelos
 var banco = []casoTrampa{
 	{
 		"exec-envoltorio",

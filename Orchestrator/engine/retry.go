@@ -46,6 +46,7 @@ func failureFingerprint(att ring.Attempt) string {
 
 const repeatedFailurePrefix = "bf: mismo fallo que el intento anterior"
 
+// BCSX-R13: Reintento idéntico con ABORT
 func repeatedFailureNote(c ring.Chunk, att ring.Attempt) string {
 	if len(c.Attempts) < 2 {
 		return ""

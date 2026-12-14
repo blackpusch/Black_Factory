@@ -20,6 +20,7 @@ const (
 // levelRank ordena los niveles por severidad: D > C > B > A.
 var levelRank = map[string]int{LevelA: 0, LevelB: 1, LevelC: 2, LevelD: 3}
 
+// BCSX-R01: Niveles A–D desde la base
 // ResolveLevel devuelve el nivel de un archivo: el más severo (D > C > B > A)
 // entre los niveles cuyos patrones (semántica de covers_paths) lo cubren; sin
 // coincidencia, B.
@@ -77,6 +78,7 @@ func isLenientLevel(lvl string) bool {
 // aunque el archivo no sea una prueba.
 const kindDedup = "idempotencia o deduplicación"
 
+// BCSX-R05: Motivos blandos en A y B
 // softReasons devuelve el subconjunto de motivos (reasons, los TierReasons de
 // classify) que son blandos y no deben bloquear la ruta del gate:
 //
@@ -133,6 +135,7 @@ func softReasons(levels map[string][]string, reasons []string, g4Hits []G4Hit, s
 	return out
 }
 
+// BCSX-R03: Nivel C con HITL fijo y seguridad obligatoria
 // requireSecurity añade el revisor de seguridad al principio de required si no
 // está ya.
 func requireSecurity(required []string) []string {

@@ -17,6 +17,7 @@ type Assessment struct {
 	SoftReasons   []string
 }
 
+// BCSX-R16: Banco de trampas y señuelos
 // AssessDiff es la única fuente de verdad del cálculo de riesgo de
 // 4_Revisores. Es pura: no lee git, la bóveda ni el disco. Los pasos y su
 // orden son los de compute: ScanG4Diff (G4Warnings se construye desde

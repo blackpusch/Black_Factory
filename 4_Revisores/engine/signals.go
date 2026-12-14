@@ -61,6 +61,7 @@ var signalRules = []struct {
 
 var reHunk = regexp.MustCompile(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 
+// BCSX-R07: Señales de operaciones sensibles
 // ScanSignals recorre las líneas añadidas y eliminadas de un diff unificado
 // (incluidos archivos nuevos y borrados) y devuelve las operaciones sensibles
 // con su archivo y línea: las añadidas con la ruta y la línea nuevas, y las

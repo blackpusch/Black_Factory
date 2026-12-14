@@ -167,6 +167,7 @@ func cmdCheck(args []string, e env) int {
 	return exitOK
 }
 
+// BCSX-R14: Aprobación humana presencial
 func cmdApprove(args []string, e env) int {
 	flags, pos := splitArgs(args, map[string]bool{"by": true})
 	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
@@ -448,7 +449,7 @@ func runBench(repo, vault, project, configRef string, maxN int) ([]benchRow, err
 	}
 	rows := []benchRow{}
 	for _, c := range commits {
-		parent, err := parentOf(repo, c.hash)
+		parent, isRoot, err := parentOf(repo, c.hash)
 		if err != nil {
 			return nil, err
 		}
@@ -471,7 +472,14 @@ func runBench(repo, vault, project, configRef string, maxN int) ([]benchRow, err
 		}
 		zones := intake.MatchRiskZones(rz, project, files)
 		a := reviewers.AssessDiff(diff, files, zones, cfg.Levels)
-		route, reasons, notes := riskgate.BenchRoute(riskgate.BenchPacket(a, diff, files, zones))
+		p := riskgate.BenchPacket(a, diff, files, zones)
+		if !isRoot {
+			// BCSX-R17: Guardia del núcleo
+			if err := riskgate.ApplyBenchBCSXGuard(repo, parent, &p); err != nil {
+				return nil, err
+			}
+		}
+		route, reasons, notes := riskgate.BenchRoute(p)
 		rows = append(rows, benchRow{
 			Commit: c.short, WorkItem: c.workItem, Subject: clipRunes(c.subject, benchSubjectMax),
 			Level: a.Level, Route: route, NumReasons: len(reasons), NumNotes: len(notes),
@@ -581,32 +589,35 @@ func sanitizeField(s string) string {
 	}, s))
 }
 
-// parentOf devuelve el primer padre del commit o, si es la raíz, el árbol
-// vacío (calculado sin escribirlo en el repositorio). El resultado siempre es
-// un identificador de objeto completo.
-func parentOf(repo, hash string) (string, error) {
+// parentOf devuelve la base del diff e indica si el commit es la raíz.
+// En la raíz se usa el árbol vacío para el diff y no hay registro padre.
+func parentOf(repo, hash string) (string, bool, error) {
 	if !isObjectID(hash) {
-		return "", fmt.Errorf("commit no válido %q", hash)
+		return "", false, fmt.Errorf("commit no válido %q", hash)
 	}
-	if p, err := gitOut(repo, "rev-parse", "--verify", "-q", hash+"^1"); err == nil && strings.TrimSpace(p) != "" {
-		p = strings.TrimSpace(p)
+	out, err := gitOut(repo, "log", "-1", "--format=%P", hash, "--")
+	if err != nil {
+		return "", false, err
+	}
+	if parents := strings.Fields(out); len(parents) > 0 {
+		p := parents[0]
 		if !isObjectID(p) {
-			return "", fmt.Errorf("padre no válido de %s: %q", hash, p)
+			return "", false, fmt.Errorf("padre no válido de %s: %q", hash, p)
 		}
-		return p, nil
+		return p, false, nil
 	}
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command("git", "-C", repo, "hash-object", "-t", "tree", "--stdin")
 	cmd.Stdin = strings.NewReader("")
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git hash-object (árbol vacío): %v: %s", err, strings.TrimSpace(stderr.String()))
+		return "", false, fmt.Errorf("git hash-object (árbol vacío): %v: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	empty := strings.TrimSpace(stdout.String())
 	if !isObjectID(empty) {
-		return "", fmt.Errorf("árbol vacío no válido: %q", empty)
+		return "", false, fmt.Errorf("árbol vacío no válido: %q", empty)
 	}
-	return empty, nil
+	return empty, true, nil
 }
 
 func gitOut(dir string, args ...string) (string, error) {

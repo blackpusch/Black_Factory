@@ -11,6 +11,9 @@ integración:
 
 **Estado:** v1 operativa (reglas deterministas, evaluación asistida, aprobación humana y estado).
 
+Las reglas del filtro pertenecen a [BCSX](../BCSX/README.md), el núcleo de
+calidad de producto y de producción de Black Factory.
+
 ## Nivel por ruta y límites de la vía rápida
 
 El gate usa el nivel máximo de los archivos cambiados. Los patrones de
@@ -26,6 +29,9 @@ el nivel es B. Si la configuración es ilegible o inválida, la evaluación se d
 
 ## Motivos de revisión humana
 
+- Cambios en archivos de reglas del registro base sin actualizar
+  `BCSX/reglas.json`. Es un motivo duro en todos los niveles. En `gate bench`
+  la guardia consulta el registro del primer padre del commit evaluado.
 - Motivos duros del nivel de riesgo 2 del paquete de `4_Revisores` (autenticación, sesiones,
   cripto, migraciones, dependencias, CI/infraestructura, instrucciones del
   arnés de agentes…), por ruta o por **operaciones sensibles en las líneas

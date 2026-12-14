@@ -1,8 +1,10 @@
 package riskgate
 
 import (
+	"fmt"
 	"strings"
 
+	bfcore "blackfactory/pkg/bfcore"
 	reviewers "blackfactory/reviewers"
 )
 
@@ -10,6 +12,19 @@ import (
 // integrarse (Evaluate devuelve error), solo cambia con un commit manual.
 const RouteBlocked = "BLOQUEADO"
 
+// BCSX-R17: Guardia del núcleo
+// ApplyBenchBCSXGuard usa el registro del primer padre del commit evaluado,
+// independientemente de la revisión elegida para los niveles por ruta.
+func ApplyBenchBCSXGuard(repo, parent string, p *reviewers.PacketInfo) error {
+	reg, err := bfcore.LoadBCSXRegistryFromGit(repo, parent)
+	if err != nil {
+		return fmt.Errorf("guardia BCSX del padre %s: %w", parent, err)
+	}
+	p.BCSXGuard = bfcore.BCSXGuard(reg, p.ChangedFiles)
+	return nil
+}
+
+// BCSX-R16: Banco de trampas y señuelos
 // BenchRoute es la ruta que el filtro daría al contenido de un paquete, sin
 // mirar el alcance (covers_paths): mide el contenido a propósito.
 //

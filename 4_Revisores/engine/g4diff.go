@@ -28,6 +28,7 @@ func (h G4Hit) String() string {
 	return s
 }
 
+// BCSX-R08: G4 en el diff y su contexto
 // ScanG4Diff aplica bfcore.ScanG4All a cada línea de contenido de un diff
 // unificado y sitúa cada aviso en su archivo y línea. Recorre el diff igual
 // que ScanSignals: las líneas añadidas y las de contexto con la ruta y la

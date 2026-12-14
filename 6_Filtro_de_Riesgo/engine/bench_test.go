@@ -9,6 +9,68 @@ import (
 	reviewers "blackfactory/reviewers"
 )
 
+func TestBenchBCSXGuardUsesParentRegistry(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-q")
+	runGit(t, repo, "config", "user.name", "t")
+	runGit(t, repo, "config", "user.email", "t@t")
+	runGit(t, repo, "config", "commit.gpgsign", "false")
+	const path = "BCSX/reglas.json"
+	commitOnTarget(t, repo, map[string]string{path: testBCSXRegistry})
+	parent := head(t, repo)
+	commitOnTarget(t, repo, map[string]string{"src/a.go": "package src\n"})
+	// Un commit posterior cambia las reglas que se verían al consultar HEAD.
+	commitOnTarget(t, repo, map[string]string{path: `{"version":1,"reglas":[]}`})
+	p := reviewers.PacketInfo{Level: reviewers.LevelB, ChangedFiles: []string{"src/a.go"}}
+	if err := ApplyBenchBCSXGuard(repo, parent, &p); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(p.BCSXGuard, []string{"src/a.go"}) {
+		t.Fatalf("guardia según el padre: %q", p.BCSXGuard)
+	}
+	if route, reasons, _ := BenchRoute(p); route != RouteHITL || !containsStr(reasons, "regla BCSX cambiada sin tocar el núcleo (BCSX/reglas.json): src/a.go") {
+		t.Fatalf("ruta %s, motivos %q", route, reasons)
+	}
+	commitOnTarget(t, repo, map[string]string{path: "{"})
+	if err := ApplyBenchBCSXGuard(repo, head(t, repo), &p); err == nil {
+		t.Fatal("el banco aceptó un registro inválido en el padre")
+	}
+}
+
+func TestBenchBCSXGuardFastTrack(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-q")
+	runGit(t, repo, "config", "user.name", "t")
+	runGit(t, repo, "config", "user.email", "t@t")
+	runGit(t, repo, "config", "commit.gpgsign", "false")
+	commitOnTarget(t, repo, map[string]string{"README.md": "app\n"})
+	withoutRegistry := head(t, repo)
+	const registry = "BCSX/reglas.json"
+	commitOnTarget(t, repo, map[string]string{registry: testBCSXRegistry})
+	withRegistry := head(t, repo)
+
+	for _, tc := range []struct {
+		name, parent string
+		files        []string
+	}{
+		{"sin registro en el padre", withoutRegistry, []string{"src/a.go"}},
+		{"regla y registro juntos", withRegistry, []string{"src/a.go", registry}},
+		{"archivo ajeno a las reglas", withRegistry, []string{"src/otro.go"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := BenchPacket(reviewers.AssessDiff("", tc.files, nil, nil), "", tc.files, nil)
+			if err := ApplyBenchBCSXGuard(repo, tc.parent, &p); err != nil {
+				t.Fatal(err)
+			}
+			if route, reasons, _ := BenchRoute(p); route != RouteFast || len(reasons) != 0 {
+				t.Fatalf("ruta %s, motivos %q", route, reasons)
+			}
+		})
+	}
+}
+
 func TestBenchRouteLevelDIsBlocked(t *testing.T) {
 	p := reviewers.PacketInfo{
 		Tier: 2, TierReasons: []string{"instrucciones o configuración del arnés de agentes: .blackfactory.json"},

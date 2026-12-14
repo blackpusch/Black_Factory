@@ -76,6 +76,106 @@ func pipeline(t *testing.T, o opts) (task, wt string) {
 	return b.TaskDir, b.Worktree
 }
 
+const testBCSXRegistry = `{"version":1,"reglas":[{"id":"BCSX-R01","nombre":"Rutas","enunciado":"Revisar rutas.",
+	"origen":"AM7","archivos":["src/z.go","src/a.go"],"pruebas":["TestGateBCSXGuard"]}]}`
+
+func TestGateBCSXGuard(t *testing.T) {
+	t.Parallel()
+	const path = "BCSX/reglas.json"
+	const reason = "regla BCSX cambiada sin tocar el núcleo (BCSX/reglas.json): src/a.go, src/z.go"
+	for _, tc := range []struct {
+		name         string
+		base, update bool
+		route        string
+	}{
+		{"solo archivos de regla", true, false, RouteHITL},
+		{"también el registro", true, true, RouteFast},
+		{"sin registro en la base", false, false, RouteFast},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := map[string]string{"src/a.go": "package src\n"}
+			if tc.base {
+				base[path] = testBCSXRegistry
+			}
+			files := map[string]string{"src/a.go": "package src\nvar A = 1\n", "src/z.go": "package src\n"}
+			covers := []string{"src/"}
+			if tc.update {
+				files[path] = strings.Replace(testBCSXRegistry, "Revisar rutas.", "Revisar ambas rutas.", 1)
+				covers = append(covers, path)
+			}
+			task, _ := pipeline(t, opts{initFiles: base, files: files, covers: covers})
+			r, err := Check(task, nil, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Route != tc.route || containsStr(r.Reasons, reason) != (tc.route == RouteHITL) || len(r.SoftNotes) != 0 {
+				t.Fatalf("ruta %s, motivos %q, notas %q", r.Route, r.Reasons, r.SoftNotes)
+			}
+		})
+	}
+
+	for _, level := range []string{reviewers.LevelA, reviewers.LevelB, reviewers.LevelC, reviewers.LevelD} {
+		p := reviewers.PacketInfo{Level: level, BCSXGuard: []string{"src/a.go", "src/z.go"}}
+		reasons, notes := contentRulesWithNotes(p)
+		if !containsStr(reasons, reason) || len(notes) != 0 {
+			t.Errorf("nivel %s: motivos %q, notas %q", level, reasons, notes)
+		}
+	}
+}
+
+func TestSamePacketIncludesBCSXGuard(t *testing.T) {
+	a := reviewers.PacketInfo{ChangedFiles: []string{"src/a.go"}}
+	b := a
+	b.BCSXGuard = []string{"src/a.go"}
+	if samePacket(a, b) {
+		t.Fatal("samePacket ignoró la guardia BCSX")
+	}
+}
+
+func TestBCSXGateAndBenchWithCanonicalRegistry(t *testing.T) {
+	t.Parallel()
+	const registry = "BCSX/reglas.json"
+	raw, err := os.ReadFile(filepath.Join("../..", registry))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Varias reglas comparten riskgate.go. Su ruta debe aparecer una sola
+	// vez y el archivo ajeno al registro debe quedar fuera del motivo.
+	const shared = "6_Filtro_de_Riesgo/engine/riskgate.go"
+	const core = "pkg/bfcore/bcsx.go"
+	task, wt := pipeline(t, opts{
+		initFiles: map[string]string{registry: string(raw)},
+		files:     map[string]string{shared: "package riskgate\n", core: "package bfcore\n", "otro.go": "package otro\n"},
+		covers:    []string{shared, core, "otro.go"},
+	})
+	result, err := Check(task, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "regla BCSX cambiada sin tocar el núcleo (BCSX/reglas.json): " + shared + ", " + core
+	if result.Route != RouteHITL || len(result.Reasons) != 1 || result.Reasons[0] != want {
+		t.Fatalf("gate: ruta %s, motivos %q", result.Route, result.Reasons)
+	}
+
+	// Reconstruir el paquete del banco sin reutilizar la guardia de la revisión.
+	files, err := gitFiles(wt, "diff", "--name-only", "-z", "HEAD^", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	diff, err := gitC(wt, "diff", "HEAD^", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := BenchPacket(reviewers.AssessDiff(diff, files, nil, nil), diff, files, nil)
+	if err := ApplyBenchBCSXGuard(wt, "HEAD^", &p); err != nil {
+		t.Fatal(err)
+	}
+	if route, reasons, _ := BenchRoute(p); route != result.Route || len(reasons) != 1 || reasons[0] != want {
+		t.Fatalf("banco: ruta %s, motivos %q", route, reasons)
+	}
+}
+
 func TestRoutes(t *testing.T) {
 	t.Parallel()
 	src := []string{"src/"}

@@ -1,0 +1,264 @@
+{
+  "version": 1,
+  "reglas": [
+    {
+      "id": "BCSX-R01",
+      "nombre": "Niveles A–D desde la base",
+      "enunciado": "Se aplica el nivel más severo por ruta según .blackfactory.json del commit base, con B por defecto. Si la configuración existe y es ilegible o inválida, se detiene la revisión.",
+      "origen": "AM7",
+      "archivos": [
+        "pkg/bfcore/project_config.go",
+        "4_Revisores/engine/levels.go"
+      ],
+      "pruebas": [
+        "TestParseProjectConfig_LevelsRejected",
+        "TestLevelsFromBaseCommitInTempRepo",
+        "TestResolveLevelPrecedence",
+        "TestResolveLevelsMaxAndFiles",
+        "TestPacketMalformedBaseConfigFailsClosed"
+      ]
+    },
+    {
+      "id": "BCSX-R02",
+      "nombre": "Nivel D no integrable",
+      "enunciado": "Si el cambio toca un archivo de nivel D, el gate impide integrar la tarea. Solo el autor puede modificarlo mediante un commit manual.",
+      "origen": "AM7",
+      "archivos": [
+        "6_Filtro_de_Riesgo/engine/riskgate.go"
+      ],
+      "pruebas": [
+        "TestRoutesByLevel",
+        "TestBenchRouteLevelDIsBlocked"
+      ]
+    },
+    {
+      "id": "BCSX-R03",
+      "nombre": "Nivel C con HITL fijo y seguridad obligatoria",
+      "enunciado": "El nivel C exige revisión humana (HITL) y un revisor de seguridad incluso si no se detectan señales.",
+      "origen": "AM7",
+      "archivos": [
+        "4_Revisores/engine/levels.go",
+        "6_Filtro_de_Riesgo/engine/riskgate.go"
+      ],
+      "pruebas": [
+        "TestPacketLevelCRequiresSecurity",
+        "TestRoutesByLevel"
+      ]
+    },
+    {
+      "id": "BCSX-R04",
+      "nombre": "Límites de la vía rápida en nivel A",
+      "enunciado": "El nivel A admite hasta 40 archivos y 200 KiB de diff en la vía rápida si ninguna otra regla exige HITL.",
+      "origen": "AM7",
+      "archivos": [
+        "6_Filtro_de_Riesgo/engine/riskgate.go"
+      ],
+      "pruebas": [
+        "TestLevelASizeLimits",
+        "TestRoutesByLevel"
+      ]
+    },
+    {
+      "id": "BCSX-R05",
+      "nombre": "Motivos blandos en A y B",
+      "enunciado": "En archivos A o B se muestran como notas las señales añadidas en pruebas y las de idempotencia o deduplicación añadidas en cualquier archivo. El recuento G4 solo es blando si todos sus avisos están en pruebas A o B.",
+      "origen": "AM7",
+      "archivos": [
+        "4_Revisores/engine/levels.go",
+        "6_Filtro_de_Riesgo/engine/riskgate.go"
+      ],
+      "pruebas": [
+        "TestSoftReasonsSignals",
+        "TestSoftReasonsG4",
+        "TestRoutesByLevel",
+        "TestSoftNotePreservesScopeCheck"
+      ]
+    },
+    {
+      "id": "BCSX-R06",
+      "nombre": "Avisos de pruebas como notas en nivel C",
+      "enunciado": "En nivel C, los motivos de nivel 2 que terminan en « [prueba]» se muestran como notas sin duplicarlos. El HITL sigue siendo obligatorio y los avisos G4 en archivos C siguen siendo motivos duros.",
+      "origen": "AM10",
+      "archivos": [
+        "6_Filtro_de_Riesgo/engine/riskgate.go"
+      ],
+      "pruebas": [
+        "TestSoftNotesLevelCOnlyInTests",
+        "TestSoftNotesLevelCKeepsExecInCode",
+        "TestBenchRouteLevelCNotesInOrderWithoutDuplicates",
+        "TestRoutesByLevel"
+      ]
+    },
+    {
+      "id": "BCSX-R07",
+      "nombre": "Señales de operaciones sensibles",
+      "enunciado": "Se detectan operaciones sensibles en líneas añadidas y eliminadas fuera de la documentación. Las señales identifican el archivo, la línea y si la operación se eliminó.",
+      "origen": "Revisores v1 y AM6c",
+      "archivos": [
+        "4_Revisores/engine/signals.go"
+      ],
+      "pruebas": [
+        "TestSignalsFromAddedLines",
+        "TestSignalsIgnoreDocsButCountRemovedLines",
+        "TestSignalsCommandExecution"
+      ]
+    },
+    {
+      "id": "BCSX-R08",
+      "nombre": "G4 en el diff y su contexto",
+      "enunciado": "G4 busca datos sensibles en líneas añadidas, eliminadas y de contexto, incluida la documentación. El detector de correos excluye los dominios de ejemplo previstos por G4.",
+      "origen": "AM6c",
+      "archivos": [
+        "pkg/bfcore/g4.go",
+        "4_Revisores/engine/g4diff.go"
+      ],
+      "pruebas": [
+        "TestG4EmailExampleDomainsExcluded",
+        "TestScanG4DiffAttributesFileLineAndInTest",
+        "TestScanG4DiffSkipsHeadersAndScansDocs",
+        "TestScanG4DiffDeletedFileUsesOldPath"
+      ]
+    },
+    {
+      "id": "BCSX-R09",
+      "nombre": "Zonas de riesgo de 0_Brain",
+      "enunciado": "Tocar una zona de riesgo de 0_Brain aplicable al proyecto exige HITL.",
+      "origen": "Gate v1",
+      "archivos": [
+        "6_Filtro_de_Riesgo/engine/riskgate.go"
+      ],
+      "pruebas": [
+        "TestRoutes",
+        "TestBenchRouteContentReasonsGiveHITL",
+        "TestPacketTamperAndNewZones"
+      ]
+    },
+    {
+      "id": "BCSX-R10",
+      "nombre": "G3 en bases de datos y esquemas",
+      "enunciado": "Los cambios en archivos o rutas de bases de datos o esquemas exigen HITL.",
+      "origen": "Gate v1",
+      "archivos": [
+        "6_Filtro_de_Riesgo/engine/riskgate.go"
+      ],
+      "pruebas": [
+        "TestRoutes",
+        "TestBenchRouteContentReasonsGiveHITL"
+      ]
+    },
+    {
+      "id": "BCSX-R11",
+      "nombre": "Tamaño y alcance del cambio",
+      "enunciado": "Superar el límite de archivos o bytes del nivel o truncar el diff exige HITL. También lo exige un alcance covers_paths ampliado, sin acotar o imposible de comprobar, o cualquier archivo fuera del alcance.",
+      "origen": "Gate v1 y AM7",
+      "archivos": [
+        "6_Filtro_de_Riesgo/engine/riskgate.go"
+      ],
+      "pruebas": [
+        "TestRulesExtensiveChange",
+        "TestRulesScopeAndDocType",
+        "TestWidenedCoversForcesHITL",
+        "TestNarrowedCoversCountsCurrentScope",
+        "TestRoutes"
+      ]
+    },
+    {
+      "id": "BCSX-R12",
+      "nombre": "Arnés de agentes en nivel de riesgo 2",
+      "enunciado": "Cambiar las instrucciones o la configuración del arnés de agentes eleva el riesgo a nivel 2, incluso si el archivo es Markdown.",
+      "origen": "Revisores v1",
+      "archivos": [
+        "4_Revisores/engine/packet.go"
+      ],
+      "pruebas": [
+        "TestClassifyPathsGaps",
+        "TestBlackfactoryJSONTriggersHarnessTier2",
+        "TestBlackfactoryJSONForcesHITL"
+      ]
+    },
+    {
+      "id": "BCSX-R13",
+      "nombre": "Reintento idéntico con ABORT",
+      "enunciado": "Con --auto-decide, dos intentos consecutivos del mismo chunk con la misma huella de fallo no vacía terminan en ABORT.",
+      "origen": "AM8",
+      "archivos": [
+        "Orchestrator/engine/retry.go"
+      ],
+      "pruebas": [
+        "TestFailureFingerprint",
+        "TestDecideAutoRetry"
+      ]
+    },
+    {
+      "id": "BCSX-R14",
+      "nombre": "Aprobación humana presencial",
+      "enunciado": "gate approve exige una terminal interactiva (TTY), confirmación y una firma real, y rechaza firmas de ejemplo. Con --resume valida run_record y localiza bf antes de registrar la aprobación.",
+      "origen": "Gate v1, AM8 y AM10",
+      "archivos": [
+        "6_Filtro_de_Riesgo/engine/riskgate.go",
+        "6_Filtro_de_Riesgo/engine/cmd/gate/main.go"
+      ],
+      "pruebas": [
+        "TestApproveRejectsExampleSignatures",
+        "TestApproveBindsToShownState",
+        "TestApproveResumeWithoutTTY",
+        "TestApproveResumeRejectsInvalidInput",
+        "TestApproveResume"
+      ]
+    },
+    {
+      "id": "BCSX-R15",
+      "nombre": "Familias distintas para constructor y revisores",
+      "enunciado": "Cuando se exige independencia, cada revisor debe usar una familia de modelos distinta de las que construyeron el cambio.",
+      "origen": "Orchestrator M1",
+      "archivos": [
+        "Orchestrator/engine/config.go"
+      ],
+      "pruebas": [
+        "TestReviewerMustBeAnotherFamily",
+        "TestFamilyFollowsModel",
+        "TestChefFallbackRotatesCollidingReviewersAndGuardsMixedFamilies"
+      ]
+    },
+    {
+      "id": "BCSX-R16",
+      "nombre": "Banco de trampas y señuelos",
+      "enunciado": "Cada regla del gate debe contrastarse con una trampa que exija HITL o bloqueo y un señuelo que admita la vía rápida. El banco y gate bench usan el mismo cálculo de riesgo que la revisión.",
+      "origen": "AM9",
+      "archivos": [
+        "4_Revisores/engine/assess.go",
+        "6_Filtro_de_Riesgo/engine/trampas_test.go",
+        "6_Filtro_de_Riesgo/engine/bench.go"
+      ],
+      "pruebas": [
+        "TestBancoValido",
+        "TestBancoDeTrampas",
+        "TestAssessDiffMatchesCompute",
+        "TestBenchRouteContentReasonsGiveHITL",
+        "TestBenchRouteOnlyNotesIsFastTrack"
+      ]
+    },
+    {
+      "id": "BCSX-R17",
+      "nombre": "Guardia del núcleo",
+      "enunciado": "Si el cambio toca un archivo de regla registrado en el commit base sin tocar BCSX/reglas.json, el gate añade un motivo duro de HITL en cualquier nivel. gate bench consulta el registro del primer padre de cada commit.",
+      "origen": "AM11c",
+      "archivos": [
+        "pkg/bfcore/bcsx.go",
+        "4_Revisores/engine/packet.go",
+        "6_Filtro_de_Riesgo/engine/riskgate.go",
+        "6_Filtro_de_Riesgo/engine/bench.go",
+        "6_Filtro_de_Riesgo/engine/cmd/gate/main.go"
+      ],
+      "pruebas": [
+        "TestParseBCSXRegistry",
+        "TestLoadBCSXRegistryFromGit",
+        "TestBCSXGuard",
+        "TestPacketBCSXGuard",
+        "TestGateBCSXGuard",
+        "TestSamePacketIncludesBCSXGuard",
+        "TestBenchBCSXGuardUsesParentRegistry"
+      ]
+    }
+  ]
+}

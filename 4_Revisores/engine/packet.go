@@ -85,6 +85,8 @@ type PacketInfo struct {
 	// SoftReasons es el subconjunto de TierReasons que no bloquea la ruta del
 	// gate (ver softReasons). Tier, TierReasons y Required no cambian por él.
 	SoftReasons []string `json:"soft_reasons,omitempty"`
+	// BCSXGuard lista los archivos de reglas cambiados sin actualizar el registro.
+	BCSXGuard []string `json:"bcsx_guard,omitempty"`
 }
 
 func git(dir string, args ...string) (string, error) {
@@ -309,6 +311,7 @@ func filterStatusIgnored(statusRaw string, igScope ring.Scope) string {
 	return strings.Join(kept, "\x00") + "\x00"
 }
 
+// BCSX-R12: Arnés de agentes en nivel de riesgo 2
 // IsHarnessPath indica si una ruta relativa corresponde a archivos o directorios
 // del arnés de agentes (nivel 2).
 func IsHarnessPath(p string) bool {
@@ -457,6 +460,11 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 	if err != nil {
 		return PacketInfo{}, "", fmt.Errorf("niveles de riesgo: .blackfactory.json de la base %s: %w", short(s.base), err)
 	}
+	// BCSX-R17: Guardia del núcleo
+	reg, err := bfcore.LoadBCSXRegistryFromGit(man.Worktree, s.base)
+	if err != nil {
+		return PacketInfo{}, "", fmt.Errorf("guardia BCSX de la base %s: %w", short(s.base), err)
+	}
 	// G4, señales, tier, niveles y motivos blandos: una sola fuente de verdad.
 	a := AssessDiff(s.diff, s.files, zones, cfg.Levels)
 	maturity := strings.TrimSpace(man.Maturity)
@@ -485,6 +493,7 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 		Tier: a.Tier, TierReasons: a.TierReasons, UI: a.UI, Required: a.Required, ChangedFiles: s.files, RiskZones: zones, G4Warnings: a.G4Warnings, G4Hits: a.G4Hits, Signals: a.Signals, SignalsCapped: a.SignalsCapped,
 		DiffBytes: len(s.diff), DiffTruncated: len(s.diff) > MaxDiffBytes, CreatedAt: now.Format(time.RFC3339),
 		Level: a.Level, LevelFiles: a.LevelFiles, SoftReasons: a.SoftReasons,
+		BCSXGuard: bfcore.BCSXGuard(reg, s.files),
 	}
 	return info, s.diff, nil
 }

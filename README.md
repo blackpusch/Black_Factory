@@ -6,6 +6,14 @@ Repositorio oficial: `https://github.com/blackpusch/Black_Factory`
 
 **Black Factory** es una factoría de software repetible, auditable y paralelizable que combina la metodología de arnés de **`ericrisco/rsc-harness`** (*Open Knowledge Format*, `constitution.md`, `AGENTS.md`, `SKILL.md` progresivos y carriles `ASDD`/`SDD`, `FTD`, `TDD`) con el motor determinista de **`GengiSWAP` (`gengis`)** (*las reglas las hace cumplir el motor, no la buena voluntad de ningún modelo*).
 
+## Núcleos (CORE)
+
+- [GengiSWAP](GengiSWAP/README.md) (activo) es el primer núcleo, del que nació Black Factory. Ejecuta los chunks de forma determinista.
+- [BCSX](BCSX/README.md) (activo) define la ley de calidad de producto y de producción.
+- **IRIS CORE** (próximo) será el ojo de Black Factory para la interfaz y la experiencia de usuario (UI/UX).
+- **Security CORE** está previsto después de IRIS CORE.
+- **Quality** es una idea en definición.
+
 ## Subdirectories & System Boundaries
 
 - `0_Brain`: [./0_Brain/README.md](./0_Brain/README.md) — Memoria persistente (*The Brain*): estándar OKF/RSC + motor Go `brain.exe` con índice SQLite FTS5, validación `G4`/enlaces, detección de *drift* Git y gobernanza criptográfica Ed25519.

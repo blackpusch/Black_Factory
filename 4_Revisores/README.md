@@ -5,6 +5,11 @@ sin contexto previo**. Cada uno es un subagente nuevo que solo recibe el
 paquete de revisión y su prompt. Los revisores obligatorios dependen del
 **nivel de riesgo** del diff, al estilo `rsc-harness`.
 
+Las reglas de clasificación del riesgo y de selección de revisores pertenecen
+a [BCSX](../BCSX/README.md). El paquete incluye en `bcsx_guard` los archivos
+de regla modificados sin actualizar el registro del núcleo. La guardia usa
+el registro del commit base de la tarea.
+
 **Estado:** v1 operativa (paquete, nivel de riesgo, validación de informes y
 estado del panel).
 
