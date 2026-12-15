@@ -174,6 +174,8 @@ func BuildAgents(c Config) (map[string]Agent, error) {
 	return agents, nil
 }
 
+// BCSX-R15: Familias distintas para constructor y revisores
+
 // CheckDistinctFamilies exige que ningún revisor sea de la familia del
 // constructor (chef): un revisor del mismo modelo comparte sus puntos ciegos.
 func CheckDistinctFamilies(agents map[string]Agent) error {

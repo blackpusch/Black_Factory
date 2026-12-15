@@ -521,6 +521,100 @@ func TestMaturityBetaAndImmutability(t *testing.T) {
 	}
 }
 
+// gitHead devuelve el sha de HEAD en dir.
+func gitHead(t *testing.T, dir string) string {
+	t.Helper()
+	out, err := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD: %v", err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// TestDeltaGateMergeInRange: con un merge de la rama destino entre prevHead y
+// HEAD, DiffRanges devuelve ErrMergeInRange y applyDeltaGate no degrada
+// ningún hallazgo; sin merge, un P1 nuevo fuera de los rangos se degrada.
+func TestDeltaGateMergeInRange(t *testing.T) {
+	t.Parallel()
+	wt := t.TempDir()
+	g := func(args ...string) {
+		t.Helper()
+		runGit(t, wt, append([]string{"-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, args...)...)
+	}
+	write := func(rel string, lines []string) {
+		t.Helper()
+		p := filepath.Join(wt, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var aLines, bLines []string
+	for i := 1; i <= 40; i++ {
+		aLines = append(aLines, fmt.Sprintf("// a %d", i))
+	}
+	for i := 1; i <= 100; i++ {
+		bLines = append(bLines, fmt.Sprintf("// b %d", i))
+	}
+
+	g("init", "-q")
+	write("src/a.go", aLines)
+	write("src/b.go", bLines)
+	g("add", "-A")
+	g("commit", "-q", "-m", "base")
+	g("branch", "dest")
+	g("checkout", "-q", "-b", "task")
+	aLines[9] = "// a 10 ciclo 1"
+	write("src/a.go", aLines)
+	g("commit", "-q", "-am", "ciclo 1")
+	prevHead := gitHead(t, wt)
+	aLines[14] = "// a 15 fixed"
+	write("src/a.go", aLines)
+	g("commit", "-q", "-am", "rework")
+
+	newP1 := func() *Decision {
+		return &Decision{Cycle: 2, Blocking: []Item{{
+			ID: "F-003", Severity: "P1", File: "src/b.go", Line: 80,
+			Summary: "hallazgo nuevo fuera de delta", Details: []string{"hallazgo nuevo fuera de delta — escenario (quality)"},
+		}}}
+	}
+	p := reviewers.PacketInfo{Worktree: wt, PrevCycleHead: prevHead}
+	tag := "[fuera-de-delta-ciclo-2]"
+
+	// Sin merge: el P1 nuevo fuera de los rangos se degrada a nota como hoy.
+	if _, _, err := reviewers.DiffRanges(wt, prevHead); err != nil {
+		t.Fatalf("sin merge DiffRanges no debe fallar: %v", err)
+	}
+	d := newP1()
+	applyDeltaGate(d, Ledger{}, nil, p)
+	if len(d.Blocking) != 0 || len(d.Notes) != 1 || !strings.Contains(d.Notes[0].Summary, tag) {
+		t.Fatalf("sin merge el P1 nuevo fuera de delta debe degradarse a nota con %s: blocking=%+v notes=%+v", tag, d.Blocking, d.Notes)
+	}
+
+	// La rama destino avanza con otro archivo y se fusiona en la rama de la tarea.
+	g("checkout", "-q", "dest")
+	write("src/c.go", []string{"// c ajeno"})
+	g("add", "-A")
+	g("commit", "-q", "-m", "destino avanza")
+	g("checkout", "-q", "task")
+	g("merge", "-q", "--no-ff", "--no-edit", "dest")
+
+	// Con merge: ErrMergeInRange y el P1 sigue bloqueando sin etiqueta.
+	if _, _, err := reviewers.DiffRanges(wt, prevHead); !errors.Is(err, reviewers.ErrMergeInRange) {
+		t.Fatalf("con merge DiffRanges debe devolver ErrMergeInRange: %v", err)
+	}
+	d = newP1()
+	applyDeltaGate(d, Ledger{}, nil, p)
+	if len(d.Blocking) != 1 || len(d.Notes) != 0 {
+		t.Fatalf("con merge en el ciclo el P1 nuevo debe seguir en Blocking: blocking=%+v notes=%+v", d.Blocking, d.Notes)
+	}
+	if strings.Contains(d.Blocking[0].Summary, tag) || contains(d.Blocking[0].Details, tag) {
+		t.Fatalf("con merge el P1 no debe llevar %s: %+v", tag, d.Blocking[0])
+	}
+}
+
 func TestDeltaGateAntiSpiralCycle2(t *testing.T) {
 	t.Parallel()
 	var aLines, bLines []string

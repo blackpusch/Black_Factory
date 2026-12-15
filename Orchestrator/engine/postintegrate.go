@@ -76,9 +76,12 @@ type gitCommit struct {
 	files                        []string
 }
 
-// repoCommits lee el historial de todas las ramas con sus archivos.
+// repoCommits lee el historial de todas las ramas con sus archivos. Excluye las
+// referencias internas refs/blackfactory/* (intentos de integración detenidos
+// por 6_Filtro_de_Riesgo), cuyos commits repiten el trailer Work-Item del commit
+// integrado de verdad; el resto de ramas y referencias se sigue leyendo.
 func repoCommits(repo string) ([]gitCommit, error) {
-	cmd := exec.Command("git", "-C", repo, "log", "--all",
+	cmd := exec.Command("git", "-C", repo, "log", "--exclude=refs/blackfactory/*", "--all",
 		"--format=%x1e%H%x1f%P%x1f%ct%x1f%s%x1f%(trailers:key=Work-Item,valueonly,separator=%x2C)%x1f%b%x1d", "--name-only")
 	out, err := cmd.Output()
 	if err != nil {
@@ -143,29 +146,32 @@ func PostIntegrationDefects(repos []string, windowDays int, now time.Time) Defec
 				fixes = append(fixes, c)
 			}
 		}
-		for _, c := range commits {
-			id, legacy := c.workItem, false
-			if id == "" && strings.Contains(c.body, legacyBFMarker) {
-				if m := reLegacyTarea.FindStringSubmatch(c.body); m != nil {
-					id, legacy = "tarea:"+m[1], true
+		for _, g := range groupTaskCommits(commits) {
+			c := g.oldest
+			var files []string
+			touched := map[string]bool{}
+			own := map[string]bool{}
+			mine := map[string]bool{}
+			for _, gc := range g.commits {
+				mine[gc.sha] = true
+				gf := gc.files
+				if len(gc.parents) > 1 {
+					gf = mergeFiles(repo, gc)
+				}
+				for _, f := range gf {
+					if !touched[f] {
+						touched[f] = true
+						files = append(files, f)
+					}
+				}
+				for s := range taskCommits(repo, gc) {
+					own[s] = true
 				}
 			}
-			if id == "" {
-				continue
-			}
-			files := c.files
-			if len(c.parents) > 1 {
-				files = mergeFiles(repo, c)
-			}
-			touched := map[string]bool{}
-			for _, f := range files {
-				touched[f] = true
-			}
-			t := IntegratedTask{Repo: repo, WorkItem: id, Legacy: legacy, Commit: c.sha, Integrated: c.at, Files: files,
+			t := IntegratedTask{Repo: repo, WorkItem: g.id, Legacy: g.legacy, Commit: c.sha, Integrated: c.at, Files: files,
 				WindowOpen: now.Sub(c.at) < window}
-			own := taskCommits(repo, c)
 			for _, fx := range fixes {
-				if fx.sha == c.sha || !fx.at.After(c.at) || fx.at.Sub(c.at) > window {
+				if mine[fx.sha] || !fx.at.After(c.at) || fx.at.Sub(c.at) > window {
 					continue
 				}
 				var shared []string
@@ -213,6 +219,49 @@ func PostIntegrationDefects(repos []string, windowDays int, now time.Time) Defec
 		}
 	}
 	return rep
+}
+
+// taskGroup son los commits de un repo que cuentan como una sola tarea.
+type taskGroup struct {
+	id      string
+	legacy  bool
+	oldest  gitCommit
+	commits []gitCommit
+}
+
+// groupTaskCommits agrupa los commits integrados de un repo por Work-Item: si
+// varios commits llevan el mismo trailer, son una sola tarea cuya fecha de
+// integración es la del commit más antiguo; todos siguen sirviendo para
+// atribuir líneas. Los commits de legado (sin trailer) cuentan uno a uno, como
+// antes. Conserva el orden de la primera aparición.
+func groupTaskCommits(commits []gitCommit) []*taskGroup {
+	var groups []*taskGroup
+	byID := map[string]*taskGroup{}
+	for _, c := range commits {
+		id, legacy := c.workItem, false
+		if id == "" && strings.Contains(c.body, legacyBFMarker) {
+			if m := reLegacyTarea.FindStringSubmatch(c.body); m != nil {
+				id, legacy = "tarea:"+m[1], true
+			}
+		}
+		if id == "" {
+			continue
+		}
+		if g := byID[id]; g != nil && !legacy {
+			g.commits = append(g.commits, c)
+			// git log lista primero lo más reciente: ante empate, gana el posterior.
+			if !c.at.After(g.oldest.at) {
+				g.oldest = c
+			}
+			continue
+		}
+		g := &taskGroup{id: id, legacy: legacy, oldest: c, commits: []gitCommit{c}}
+		if !legacy {
+			byID[id] = g
+		}
+		groups = append(groups, g)
+	}
+	return groups
 }
 
 // taskCommits: commits cuyas líneas son de la tarea. Un squash es él mismo; un
@@ -317,6 +366,32 @@ func ReposFromWorkdirs(workdirs []string) []string {
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// DedupRepos normaliza cada ruta (filepath.Abs, filepath.Clean y, si la ruta
+// existe, filepath.EvalSymlinks) y quita duplicados conservando el orden de la
+// primera aparición. Así un repo escrito con barra final, relativo o a través de
+// un enlace simbólico se analiza una sola vez. Las rutas vacías se descartan.
+func DedupRepos(repos []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range repos {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		p := filepath.Clean(r)
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			p = filepath.Clean(resolved)
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
 	return out
 }
 

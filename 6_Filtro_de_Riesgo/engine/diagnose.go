@@ -98,7 +98,15 @@ func runInCleanWorktree(repo, commit string, project, extra []builder.CheckResul
 func diagnoseFailures(repo, mergeCommit, targetCommit string, checks []builder.CheckResult) error {
 	var project, failedChunks []builder.CheckResult
 	failing, failingProject := false, false
-	for _, c := range checks {
+	// Integrate coloca primero las pruebas del proyecto. Si un chunk repite
+	// una de ellas, comparte también la comparación con la base.
+	first := make(map[string]int)
+	for i, c := range checks {
+		key := strings.TrimSpace(c.Command)
+		if _, ok := first[key]; ok {
+			continue
+		}
+		first[key] = i
 		if c.Chunk == "proyecto" {
 			project = append(project, builder.CheckResult{Chunk: c.Chunk, Command: c.Command})
 		}
@@ -126,6 +134,11 @@ func diagnoseFailures(repo, mergeCommit, targetCommit string, checks []builder.C
 	}
 	for i, c := range checks {
 		if c.ExitCode == 0 {
+			continue
+		}
+		if j := first[strings.TrimSpace(c.Command)]; j != i {
+			checks[i].Diagnosis = checks[j].Diagnosis
+			checks[i].DiagnosisNote = checks[j].DiagnosisNote
 			continue
 		}
 		k := c.Chunk + "\x00" + c.Command

@@ -1,0 +1,7 @@
+{
+  "levels": {
+    "A": ["Docs/"],
+    "C": ["4_Revisores/", "5_Cycle_Approver/", "6_Filtro_de_Riesgo/", "BCSX/"],
+    "D": ["0_Brain/vault/wiki/risk_zones.md", ".blackfactory.json"]
+  }
+}

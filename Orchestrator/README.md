@@ -18,12 +18,12 @@ paquete con ID, ciclos, filtro de riesgo).
 
 | Segmento | Modelo | Respaldo si se agota la cuota |
 | :--- | :--- | :--- |
-| `intake` (triaje) | Claude Sonnet 5.5 | Gemini 3.8 Flash (agy) |
-| `spec` (FTD, spec, plan) | Claude Opus 5.5 | gpt-6.2-astra, razonamiento `high` (codex) |
-| `prep` (verificación y comprobación roja) | Claude Opus 5.5 | gpt-6.2-astra, razonamiento `high` (codex) |
-| `chef` (código) | gpt-6.2-astra, razonamiento `high` (codex) | Claude Opus 5.5 → Gemini 3.8 Flash High (agy) |
-| `reviewer:security` / `reviewer:ui` | Claude Opus 5.5 | Gemini 3.8 Flash (agy) → gpt-6.2-astra (codex) |
-| `reviewer:quality` / `reviewer:ux` | Gemini 3.8 Flash High (agy) | Claude Sonnet 5.5 → gpt-6.2-astra (codex) |
+| `intake` (triaje) | Claude Sonnet 5.5 | Gemini 4 Hydrogen High (agy) |
+| `spec` (FTD, spec, plan) | Claude Opus 5.5 | gpt-6.3-astra, razonamiento `high` (codex) |
+| `prep` (verificación y comprobación roja) | Claude Opus 5.5 | gpt-6.3-astra, razonamiento `high` (codex) |
+| `chef` (código) | gpt-6.3-astra, razonamiento `high` (codex) | Claude Opus 5.5 → Gemini 4 Hydrogen High (agy) |
+| `reviewer:security` / `reviewer:ui` | Claude Opus 5.5 | Gemini 4 Hydrogen High (agy) → gpt-6.3-astra (codex) |
+| `reviewer:quality` / `reviewer:ux` | Gemini 4 Hydrogen High (agy) | Claude Sonnet 5.5 → gpt-6.3-astra (codex) |
 
 - **La familia la da el modelo, no la CLI**: `agy` también sirve modelos Claude;
   `claude-*` es Anthropic, `gpt-*` OpenAI y `gemini-*` Google. Con
@@ -45,9 +45,29 @@ paquete con ID, ciclos, filtro de riesgo).
   del sistema operativo (`agyMaxPrompt`), `CLIAgent.Run` lo vuelca a un archivo
   temporal `.bf-prompt-*.tmp` dentro del directorio de trabajo y lo limpia al
   terminar la invocación.
+- **Cuentas distinguibles**: el nombre de un agente (el que aparece en los
+  registros `[bf]`, en el actor de la telemetría y en la salida de `bf check`)
+  es `<provider>:<model>` (o `<provider>`). Si `binary` no está vacío y su base
+  (`filepath.Base`) es distinta del proveedor, por ejemplo un ejecutable
+  envoltorio de una segunda cuenta con otro `HOME`, el nombre incluye la cuenta:
+  `<provider>[<base>]:<model>` (o `<provider>[<base>]` sin modelo). Ejemplo:
+  `"provider":"agy","binary":"/x/agy-cuenta2","model":"gemini-4-hydrogen-high"`
+  se muestra como `agy[agy-cuenta2]:gemini-4-hydrogen-high`. Un binario cuya base
+  es el proveedor (`/usr/bin/agy`) no cambia el nombre.
+- **Catálogo de modelos de cada cuenta agy**: `bf check` ejecuta
+  `<binary> models` (no gasta tokens; tiempo límite de 30 s) una sola vez por
+  binario distinto y comprueba que el modelo de cada agente `agy` con `model`
+  está en el catálogo de su cuenta. Revisa los primarios, todas las cadenas de
+  respaldo y la retro, sin repetir agentes con el mismo nombre. Un modelo que la
+  cuenta no ofrece da un `[riesgo] <provider>[<base>]:<model> · catalogo` con la
+  lista de modelos ofrecidos; si el catálogo no se puede leer, da un `[aviso]`
+  con el error. Estos hallazgos se suman a los de la auditoría del entorno y de
+  la configuración de usuario, así que `bf check --strict` sale con error ante un
+  modelo fuera de catálogo. No se comprueban los catálogos de claude ni codex, y
+  `bf run` no cambia.
 - `effort` (codex, agy) fija el nivel de razonamiento.
 
-## Consumo, cuota y timeouts
+## Consumo, cuota, timeouts y caídas de red
 
 - Cada invocación usa el modo JSON de su CLI y registra en la telemetría de la
   factoría los tokens (entrada, salida, caché, razonamiento) y el coste en USD
@@ -60,6 +80,22 @@ paquete con ID, ciclos, filtro de riesgo).
   ese punto. Los motores no avanzan con una respuesta incompleta: un paso a medias
   se repite (el trabajo sin commit del chef queda en el worktree y gengis lo
   verifica en el siguiente `check`).
+- **Caída de red.** `bf` clasifica como `ErrNetwork` los errores del proveedor
+  que contienen `waiting for network`, `Can't reach the API server`,
+  `ENOTFOUND`, `ECONNRESET`, `ECONNREFUSED`, `EAI_AGAIN`, `Connection failed`,
+  `connection reset`, `request timed out`, `network is unreachable` o
+  `no such host`, sin distinguir mayúsculas. Si el mensaje también indica
+  cuota agotada, prevalece `ErrQuota`.
+  - Se reintenta con el **mismo agente**, sin pasar al respaldo. Las cinco
+    esperas son de 30, 60, 120, 240 y 480 segundos. Cancelar la ejecución
+    interrumpe la espera. Antes de cada reintento del chef se limpian los
+    cambios fuera de alcance y se conserva el trabajo permitido.
+  - Cada fallo de red registra `outcome: "network"` en la telemetría. El log
+    anuncia cada reintento con una línea como
+    `chef: red caída en codex; reintento 1 de 5 en 30s`.
+  - Si también falla el quinto reintento, la ejecución queda en `StagePaused`
+    (`paused-quota`) sin error. El mensaje indica cómo continuar desde la etapa
+    guardada con `cuando vuelva la red: bf resume <registro>`.
 - **Auto-formateo mecánico:** inmediatamente después de cada entrega del `chef` y
   antes de `gengis check`, `bf` ejecuta las reglas `formatters` congeladas en
   `build.json` sin shell y **solo** sobre archivos modificados o nuevos
@@ -68,6 +104,17 @@ paquete con ID, ciclos, filtro de riesgo).
 - Al cerrar el anillo, `bf` ejecuta `build reverify`: si alguna verificación de
   un chunk ya no se cumple sobre el HEAD final, se detiene antes de gastar
   revisores.
+
+El chunk de integración (el que `3_Builder` crea con un ID terminado en
+`_integracion`) incluye en su verificación las pruebas del proyecto que llegan
+por `--test`. Tras la respuesta del Preparador, `bf` las añade de forma
+determinista (sin depender del modelo) y sin duplicar las que ya estén. Así una
+regresión en otro paquete aparece dentro del anillo como feedback de QA y el
+Chef la corrige en un reintento, en vez de descubrirse al final. Coste: esas
+pruebas se ejecutan tres veces, en el QA de ese chunk, en `build reverify` y en
+`gate integrate`. Una prueba que contiene un acento grave no se puede incrustar
+en el chunk: se omite con un aviso en el registro y sigue ejecutándose en
+`gate integrate`. Sin `--test`, los chunks no cambian.
 
 ## Uso
 
@@ -86,6 +133,11 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   con `maturity` (`"beta"` | `"prod"`, por defecto `"prod"`), `formatters`
   (`[{"extensions": [".go"], "command": ["gofmt", "-w"]}]`, sin intérpretes de
   shell), `sidecars` (`[".uid", ".import"]`) e `ignore_generated` (`[".godot/**"]`).
+- `levels` asigna niveles A, C y D por ruta. Las rutas sin patrón son B. El gate
+  usa los niveles del commit base y detiene la tarea si la configuración es
+  ilegible o inválida. A amplía la vía rápida a 40 archivos y 200 KiB, B conserva
+  los límites de 20 archivos y 100 KiB, C exige revisión humana y D detiene la
+  tarea con un error que indica los archivos reservados al commit manual del autor.
 - **Inmutabilidad:** `bf` y `3_Builder` leen `.blackfactory.json` desde Git (`HEAD`
   en triaje y `BaseCommit` al construir la tarea), nunca desde el worktree
   mutable del `chef`, y lo congelan en `build.json`.
@@ -96,17 +148,44 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 
 - **Decisiones del Autor en GengiSWAP** (aprobar el plan, GO_NEXT/RETRY/ABORT):
   por defecto las toma una persona en la terminal. Con `--auto-decide` las
-  toma una política determinista: QA PASS sin violaciones de alcance → GO_NEXT;
-  si no, reintento con feedback; agotados, ABORT.
+  toma una política determinista. QA PASS sin violaciones de alcance da `GO_NEXT`.
+  Si dos intentos consecutivos de un chunk repiten el **mismo fallo**, la tarea
+  termina en `ABORT` y el mensaje final indica el motivo. La política compara
+  las rutas fuera de alcance, los comandos fallidos, sus códigos de salida y
+  sus líneas de fallo, ignorando las duraciones finales. Un comando entra en
+  la huella de R13 si `ExitCode != 0 && !TimedOut`. El texto de `TimeoutMarker`
+  en la salida no afecta a la comparación. Si una evidencia antigua carece
+  de `timed_out`, se considera que `TimedOut` es `false`. Si la huella cambia
+  o está vacía, se reintenta con el feedback de QA mientras queden intentos.
+  Al agotar los intentos, la tarea termina en `ABORT`.
 - **Paradas para una persona** (código de salida 3): spec ASDD pendiente de
   `spec approve`, ruta HITL pendiente de `gate approve`, escalada de
   5_Cycle_Approver, construcción incompleta o petición que hay que aclarar.
   Tras la acción humana, `bf resume <registro>` continúa.
+  En una parada HITL puedes aprobar y reanudar en tu terminal con un solo
+  comando, sustituyendo el directorio y el nombre por los tuyos.
+
+  ```bash
+  6_Filtro_de_Riesgo/gate approve <dir-tarea> --by "Ana" --resume
+  ```
+
+  Antes de pedirte que escribas «aprobar», `gate` comprueba que el registro
+  corresponde a la tarea y que puede ejecutar `Orchestrator/bf`. Si falla
+  alguna comprobación, la tarea queda sin aprobar. Tras guardar la aprobación,
+  `gate` ejecuta `bf resume` y devuelve su código de salida.
 - **REWORK**: entra al anillo como chunk propio (`build rework`), el Chef lo
   corrige, se registra la evidencia y vuelve a revisar el panel completo.
 - **Integración**: solo por la vía rápida. Sin `--target`, la ejecución
   termina en `ready`; con `--target` hace falta al menos un `--test` (si no,
   termina en `needs-action`, código 3).
+  Si la fusión de prueba termina sin conflicto, hay solapamiento con archivos
+  revisados y pasan las comprobaciones, `bf` intenta la sincronización
+  automática una sola vez por ejecución. Fusiona la rama destino en el worktree
+  de la tarea y, si tiene éxito, repite `build reverify`, la revisión y el gate.
+  Si la fusión de prueba detecta un conflicto o vuelve a haber solapamiento
+  tras la sincronización, la tarea queda en `needs-action`. Si falla el merge
+  automático, `bf` lo aborta y deja la tarea en `needs-action` con la salida
+  de Git y las acciones originales del gate.
 
 ## Identidad del proyecto (`--project`)
 
@@ -123,6 +202,9 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 
 - `wi/`, `gengis/gengis_task/`, `worktrees/`: artefactos de los motores.
 - `runs/<WI>.json`: registro de la ejecución (para `bf resume`).
+- En cada parada HITL, `bf` crea o reescribe `<dir-tarea>/gate/run_record`
+  con la ruta absoluta de ese registro y un salto de línea. Así
+  `gate approve` con `--resume` localiza la ejecución.
 - `retro.json`: contabilidad de `bf retro` (qué observaciones de este repositorio
   ya se procesaron). Las lecciones no viven aquí: están en la bóveda (ver abajo),
   así que borrar el workdir no las pierde.
@@ -132,6 +214,9 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 - Un único `events.jsonl` para toda la factoría, ignorado por git: un evento
   por etapa y por invocación de agente (proyecto, rol, agente, resultado,
   duración, tokens), la base para medir intervenciones, ciclos y lead time.
+- El evento `gate` registra la ruta, el nivel máximo de los archivos cambiados (`level`),
+  los motivos de revisión humana (`reasons`) y las notas informativas del filtro
+  (`soft_notes`) tanto en vía rápida como en HITL.
 - Vive fuera de los workdirs, que se borran al terminar con un repositorio. No
   es conocimiento, así que tampoco va a la bóveda.
 - El `events.jsonl` de un workdir de versiones anteriores se migra solo en la
@@ -191,6 +276,39 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   no es suyo. Cada comprobación fallida conserva sus líneas de fallo.
 - `bf resume` desde una parada en la integración no repite los revisores si la
   aprobación del ciclo sigue valiendo para el código actual.
+
+## Pendientes (`bf pendientes`)
+
+Cuando `bf run` o `bf resume` termina en `integrated`, `bf` registra las notas
+P2/P3 de `cycle/decision.json` con veredicto `APPROVE`. Lo hace antes de la
+retro, incluso con `--no-retro`. Si el registro falla, `bf` emite un aviso y
+conserva el código de salida de la integración.
+
+```bash
+Orchestrator/bf pendientes
+Orchestrator/bf pendientes --import /ruta/a/la/tarea --project app
+Orchestrator/bf pendientes --close P-001 --by "Ana" --evidence "Corregido en el commit a1b2c3d"
+```
+
+- Sin banderas, `bf pendientes` lista los abiertos de todos los proyectos con
+  su ID, severidad, proyecto/tarea, archivo y línea, resumen y recuento final.
+  Usa `--vault <dir>` en cualquiera de las tres operaciones para elegir otra
+  bóveda (por defecto, `0_Brain/vault`).
+- Para recuperar notas de una tarea ya integrada, indica su directorio con
+  `--import` y su proyecto original con `--project`. Repetir la importación
+  del mismo proyecto, tarea y hallazgo no duplica ni reabre pendientes.
+- Para cerrar un pendiente, usa el ID del listado (`P-NNN`). El cierre exige
+  una persona (`--by`) y evidencia (`--evidence`). Si el ID no existe o ya
+  está cerrado, el comando falla sin modificar la lista.
+
+`bf` mantiene las tablas de abiertos y cerrados en `wiki/bf-pendientes.md`
+de la bóveda. El bloque JSON `bf-pendientes` de «Datos» es la fuente de
+verdad. Usa la CLI para actualizar la lista y evita editar el documento a mano.
+`bf check` muestra el total de abiertos, o cero si aún no hay documento.
+Si no puede leerlo, emite un aviso que tampoco afecta a `--strict`.
+
+Los pendientes son informativos. Quedan fuera de los prompts y no cambian
+las decisiones del aprobador, del gate ni de la retro.
 
 ## Lecciones aprendidas (`bf retro`)
 

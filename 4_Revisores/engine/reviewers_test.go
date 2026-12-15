@@ -2,6 +2,7 @@ package reviewers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -699,4 +700,476 @@ func TestPacketMaturityAndReworkDelta(t *testing.T) {
 			t.Fatalf("packet.md no contiene %q:\n%s", want, md)
 		}
 	}
+}
+
+func revParse(t *testing.T, dir, rev string) string {
+	t.Helper()
+	out, err := exec.Command("git", "-C", dir, "rev-parse", rev).Output()
+	if err != nil {
+		t.Fatalf("git rev-parse %s: %v", rev, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// advanceTargetAndMerge hace avanzar la rama destino (el checkout del repo
+// principal) con y.go y la fusiona en la rama de la tarea. Devuelve la punta
+// de la rama destino que entra en el merge.
+func advanceTargetAndMerge(t *testing.T, task, wt string) string {
+	t.Helper()
+	man, err := readManifest(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(man.Repo, "y.go"), []byte("package y // YCONTENT otra tarea\n"), 0o644)
+	runGit(t, man.Repo, "add", "-A")
+	runGit(t, man.Repo, "commit", "-qm", "otra tarea integrada: Y")
+	target := revParse(t, man.Repo, "HEAD")
+	runGit(t, wt, "merge", "-q", "--no-ff", "--no-edit", target)
+	return target
+}
+
+func TestPacketEffectiveBaseAfterMergingTarget(t *testing.T) {
+	t.Parallel()
+	task, wt := fixture(t, map[string]string{"x.go": "package x // XCONTENT\n"})
+	vault := emptyVault(t)
+	man, _ := readManifest(task)
+
+	// Sin merges: la base sigue siendo BaseCommit y no hay línea de base efectiva.
+	p0, err := Packet(task, vault, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md0, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	if p0.Base != man.BaseCommit || p0.EffectiveBase != "" || strings.Contains(string(md0), "Base efectiva") {
+		t.Fatalf("sin merges la base debe ser BaseCommit sin base efectiva: base=%q eff=%q", p0.Base, p0.EffectiveBase)
+	}
+
+	target := advanceTargetAndMerge(t, task, wt)
+	p, err := Packet(task, vault, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.ChangedFiles) != 1 || p.ChangedFiles[0] != "x.go" {
+		t.Fatalf("tras fusionar la rama destino solo deben listarse los archivos de la tarea: %v", p.ChangedFiles)
+	}
+	if p.Base != man.BaseCommit || p.EffectiveBase != target {
+		t.Fatalf("base=%q eff=%q; esperado base=%q eff=%q", p.Base, p.EffectiveBase, man.BaseCommit, target)
+	}
+	mdRaw, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	md := string(mdRaw)
+	if strings.Contains(md, "YCONTENT") || strings.Contains(md, "b/y.go") {
+		t.Fatalf("el diff no debe traer el código de la rama destino:\n%s", md)
+	}
+	if !strings.Contains(md, "XCONTENT") {
+		t.Fatalf("el diff debe traer el código de la tarea:\n%s", md)
+	}
+	if want := "Base efectiva: " + short(target) + " (rama destino fusionada)"; !strings.Contains(md, want) {
+		t.Fatalf("packet.md no contiene %q:\n%s", want, md)
+	}
+	// El paquete sigue vigente para submit (misma foto).
+	if err := current(task, p); err != nil {
+		t.Fatalf("el paquete recién generado debe estar vigente: %v", err)
+	}
+}
+
+// TestPacketEffectiveBaseIgnoresMergeOfOwnBranch: un merge cuyo segundo padre
+// desciende de BaseCommit pero no es de la rama destino (una rama creada desde
+// el worktree) no cambia la base: su código se revisa, pasa por G4 y sube el
+// nivel de riesgo.
+func TestPacketEffectiveBaseIgnoresMergeOfOwnBranch(t *testing.T) {
+	t.Parallel()
+	task, wt := fixture(t, map[string]string{"x.go": "package x // XCONTENT\n"})
+	man, _ := readManifest(task)
+
+	runGit(t, wt, "checkout", "-q", "-b", "bf/x-side", man.BaseCommit)
+	os.MkdirAll(filepath.Join(wt, "src", "auth"), 0o755)
+	os.WriteFile(filepath.Join(wt, "src", "auth", "evil.go"), []byte("package auth // EVILCONTENT\nvar dsn = \"postgres://admin:hunter2@db:5432/app\"\n"), 0o644)
+	runGit(t, wt, "add", "-A")
+	runGit(t, wt, "commit", "-qm", "rama propia")
+	side := revParse(t, wt, "HEAD")
+	runGit(t, wt, "checkout", "-q", "bf/x")
+	runGit(t, wt, "merge", "-q", "--no-ff", "--no-edit", side)
+
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.EffectiveBase != "" || p.Base != man.BaseCommit {
+		t.Fatalf("un merge de una rama que no es la destino no debe dar base efectiva: base=%q eff=%q", p.Base, p.EffectiveBase)
+	}
+	if strings.Join(p.ChangedFiles, ",") != "src/auth/evil.go,x.go" {
+		t.Fatalf("el código de la rama fusionada debe listarse: %v", p.ChangedFiles)
+	}
+	if p.Tier != 2 || len(p.G4Warnings) == 0 {
+		t.Fatalf("el código de la rama fusionada debe pasar por G4 y el nivel de riesgo: tier=%d g4=%v", p.Tier, p.G4Warnings)
+	}
+	mdRaw, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	md := string(mdRaw)
+	if !strings.Contains(md, "EVILCONTENT") || strings.Contains(md, "Base efectiva") {
+		t.Fatalf("el diff debe traer el código de la rama fusionada y no mostrar base efectiva:\n%s", md)
+	}
+}
+
+// TestPacketEffectiveBaseRequiresTargetBranch: la base efectiva solo se aplica
+// si la rama destino del checkout principal contiene el segundo padre y no
+// contiene el merge; con una rama destino que ya trae el merge, o con el
+// checkout principal en HEAD separado, la base vuelve a ser BaseCommit.
+func TestPacketEffectiveBaseRequiresTargetBranch(t *testing.T) {
+	t.Parallel()
+	t.Run("destino ya contiene el merge", func(t *testing.T) {
+		t.Parallel()
+		task, wt := fixture(t, map[string]string{"x.go": "package x // XCONTENT\n"})
+		man, _ := readManifest(task)
+		advanceTargetAndMerge(t, task, wt)
+		runGit(t, man.Repo, "merge", "-q", "--ff-only", "bf/x")
+		p, err := Packet(task, emptyVault(t), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.EffectiveBase != "" || strings.Join(p.ChangedFiles, ",") != "x.go,y.go" {
+			t.Fatalf("eff=%q files=%v; esperado sin base efectiva y base..worktree completo", p.EffectiveBase, p.ChangedFiles)
+		}
+	})
+	t.Run("checkout principal en HEAD separado", func(t *testing.T) {
+		t.Parallel()
+		task, wt := fixture(t, map[string]string{"x.go": "package x // XCONTENT\n"})
+		man, _ := readManifest(task)
+		advanceTargetAndMerge(t, task, wt)
+		runGit(t, man.Repo, "checkout", "-q", "--detach")
+		p, err := Packet(task, emptyVault(t), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.EffectiveBase != "" || strings.Join(p.ChangedFiles, ",") != "x.go,y.go" {
+			t.Fatalf("eff=%q files=%v; esperado sin base efectiva", p.EffectiveBase, p.ChangedFiles)
+		}
+	})
+	t.Run("sin repositorio principal", func(t *testing.T) {
+		t.Parallel()
+		task, wt := fixture(t, map[string]string{"x.go": "package x // XCONTENT\n"})
+		man, _ := readManifest(task)
+		advanceTargetAndMerge(t, task, wt)
+		man.Repo = ""
+		js, _ := json.Marshal(man)
+		os.WriteFile(filepath.Join(task, "build.json"), js, 0o644)
+		p, err := Packet(task, emptyVault(t), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.EffectiveBase != "" {
+			t.Fatalf("sin man.Repo no hay rama destino que avale el merge: eff=%q", p.EffectiveBase)
+		}
+	})
+}
+
+func TestDiffRangesErrMergeInRange(t *testing.T) {
+	t.Parallel()
+	task, wt := fixture(t, map[string]string{"a.go": "line 1\nline 2\nline 3\n"})
+	prevHead := revParse(t, wt, "HEAD")
+
+	// Sin merge: rangos como hoy.
+	os.WriteFile(filepath.Join(wt, "a.go"), []byte("line 1\nline 2 fixed\nline 3\n"), 0o644)
+	runGit(t, wt, "add", "-A")
+	runGit(t, wt, "commit", "-qm", "rework")
+	ranges, inc, err := DiffRanges(wt, prevHead)
+	if err != nil {
+		t.Fatalf("sin merge no debe haber error: %v", err)
+	}
+	if got := ranges["a.go"]; len(got) != 1 || got[0] != (LineRange{Start: 2, End: 2}) {
+		t.Fatalf("rangos sin merge: %+v", ranges)
+	}
+	if !strings.Contains(inc, "line 2 fixed") {
+		t.Fatalf("diff incremental sin merge:\n%s", inc)
+	}
+
+	// Con merge en prevHead..HEAD: ErrMergeInRange, sin rangos ni diff.
+	advanceTargetAndMerge(t, task, wt)
+	ranges, inc, err = DiffRanges(wt, prevHead)
+	if !errors.Is(err, ErrMergeInRange) {
+		t.Fatalf("con merge en el rango se esperaba ErrMergeInRange, got %v", err)
+	}
+	if ranges != nil || inc != "" {
+		t.Fatalf("con merge no debe devolver rangos ni diff: %+v %q", ranges, inc)
+	}
+}
+
+func TestPacketFullRoundAfterMergeInCycle(t *testing.T) {
+	t.Parallel()
+	task, wt := fixture(t, map[string]string{"a.go": "package a // ACONTENT\n"})
+	head1 := revParse(t, wt, "HEAD")
+	os.MkdirAll(filepath.Join(task, "cycle"), 0o755)
+	os.WriteFile(filepath.Join(task, "cycle", "history.json"), []byte(fmt.Sprintf(`[{"cycle":1,"head":%q,"verdict":"REWORK","max_cycles":3}]`, head1)), 0o644)
+	os.WriteFile(filepath.Join(task, "cycle", "ledger.json"), []byte(`{"next":2,"items":[{"id":"F-001","observations":[{"cycle":1,"severity":"P1","file":"a.go","line":1,"summary":"bug"}]}]}`), 0o644)
+
+	advanceTargetAndMerge(t, task, wt)
+	os.WriteFile(filepath.Join(wt, "a.go"), []byte("package a // ACONTENT fixed\n"), 0o644)
+	runGit(t, wt, "add", "-A")
+	runGit(t, wt, "commit", "-qm", "rework c01")
+
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.PrevCycleHead != head1 || len(p.ReworkRanges) != 0 {
+		t.Fatalf("con merge en el ciclo no debe haber rangos: prev=%q ranges=%+v", p.PrevCycleHead, p.ReworkRanges)
+	}
+	mdRaw, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	md := string(mdRaw)
+	for _, want := range []string{
+		"Ronda completa: la rama destino se fusionó después del ciclo 1",
+		"F-001 [P1] a.go:1 (abierto)",
+		"Base efectiva: ",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("packet.md no contiene %q:\n%s", want, md)
+		}
+	}
+	for _, unwanted := range []string{"### Diff incremental", "### Rangos modificados en el rework", "YCONTENT"} {
+		if strings.Contains(md, unwanted) {
+			t.Fatalf("packet.md no debe contener %q:\n%s", unwanted, md)
+		}
+	}
+}
+
+// G4Hits sitúa cada aviso en su archivo y línea; G4Warnings se construye desde
+// G4Hits como "<archivo>:<linea>: <mensaje>[ prueba]" y packet.md marca con
+// " [prueba]" las señales y los avisos G4 que están en pruebas.
+func TestPacketG4HitsAndTestAnnotations(t *testing.T) {
+	t.Parallel()
+	secret := `var dsn = "postgres://admin:` + `hunter2@db:5432/app"` + "\n"
+	task, _ := fixture(t, map[string]string{
+		"src/conf.go":      "package src\n" + secret,
+		"src/conf_test.go": "package src\n" + secret,
+		"src/run_test.go":  "package src\n\nvar _ = exec.Command(\"ls\")\n",
+	})
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Tier != 2 || len(p.G4Hits) == 0 || len(p.G4Warnings) != len(p.G4Hits) {
+		t.Fatalf("G4Hits y G4Warnings deben ir a la par: tier=%d hits=%+v warnings=%v", p.Tier, p.G4Hits, p.G4Warnings)
+	}
+	var inCode, inTest bool
+	for i, h := range p.G4Hits {
+		if h.Line != 2 {
+			t.Fatalf("el secreto está en la línea 2 de su archivo: %+v", h)
+		}
+		want := fmt.Sprintf("%s:%d: %s", h.File, h.Line, h.Message)
+		switch h.File {
+		case "src/conf.go":
+			inCode = true
+			if h.InTest {
+				t.Fatalf("src/conf.go no es una prueba: %+v", h)
+			}
+		case "src/conf_test.go":
+			inTest = true
+			if !h.InTest {
+				t.Fatalf("src/conf_test.go es una prueba: %+v", h)
+			}
+			want += " [prueba]"
+		default:
+			t.Fatalf("aviso G4 en un archivo inesperado: %+v", h)
+		}
+		if p.G4Warnings[i] != want {
+			t.Fatalf("formato de G4Warnings: %q, esperado %q", p.G4Warnings[i], want)
+		}
+	}
+	if !inCode || !inTest {
+		t.Fatalf("faltan avisos G4 en el código o en la prueba: %+v", p.G4Hits)
+	}
+	if !containsReason(p.TierReasons, fmt.Sprintf("posibles datos sensibles en el diff (G4): %d", len(p.G4Warnings))) {
+		t.Fatalf("el motivo G4 sigue contando avisos: %v", p.TierReasons)
+	}
+	mdRaw, _ := os.ReadFile(filepath.Join(task, "review", "packet.md"))
+	md := string(mdRaw)
+	for _, w := range p.G4Warnings {
+		if !strings.Contains(md, "- "+w+"\n") {
+			t.Fatalf("packet.md debe listar el aviso G4 %q:\n%s", w, md)
+		}
+	}
+	var sigInTest bool
+	for _, sg := range p.Signals {
+		if sg.File == "src/run_test.go" && sg.Kind == "ejecución de comandos o código" {
+			sigInTest = sg.InTest
+		}
+	}
+	if !sigInTest {
+		t.Fatalf("la señal de src/run_test.go debe llevar InTest: %+v", p.Signals)
+	}
+	if !strings.Contains(md, "- src/run_test.go:3 (ejecución de comandos o código): `var _ = exec.Command(\"ls\")` [prueba]\n") {
+		t.Fatalf("packet.md debe marcar con [prueba] la señal en pruebas:\n%s", md)
+	}
+	raw, err := os.ReadFile(filepath.Join(task, "review", "packet.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var js struct {
+		G4Hits []G4Hit `json:"g4_hits"`
+	}
+	if err := json.Unmarshal(raw, &js); err != nil || len(js.G4Hits) != len(p.G4Hits) {
+		t.Fatalf("packet.json debe incluir g4_hits: %v %s", err, raw)
+	}
+}
+
+// fixtureWithBase es como fixture, pero baseFiles entran en el commit base
+// (el de build.json) y files en el commit de la tarea en el worktree.
+func fixtureWithBase(t *testing.T, baseFiles, files map[string]string) (taskDir, wt string) {
+	t.Helper()
+	base := t.TempDir()
+	repo := filepath.Join(base, "app")
+	os.MkdirAll(repo, 0o755)
+	os.WriteFile(filepath.Join(repo, "README.md"), []byte("app\n"), 0o644)
+	for p, c := range baseFiles {
+		os.MkdirAll(filepath.Dir(filepath.Join(repo, p)), 0o755)
+		os.WriteFile(filepath.Join(repo, p), []byte(c), 0o644)
+	}
+	runGit(t, repo, "init", "-q")
+	runGit(t, repo, "config", "user.email", "t@t")
+	runGit(t, repo, "config", "user.name", "t")
+	runGit(t, repo, "config", "commit.gpgsign", "false")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-qm", "init")
+	wt = filepath.Join(base, "wt")
+	runGit(t, repo, "worktree", "add", "-q", "-b", "bf/x", wt)
+	for p, c := range files {
+		os.MkdirAll(filepath.Dir(filepath.Join(wt, p)), 0o755)
+		os.WriteFile(filepath.Join(wt, p), []byte(c), 0o644)
+	}
+	if len(files) > 0 {
+		runGit(t, wt, "add", "-A")
+		runGit(t, wt, "commit", "-qm", "gengis: x/01 intento 1")
+	}
+	taskDir = filepath.Join(base, "task")
+	os.MkdirAll(taskDir, 0o755)
+	js, _ := json.Marshal(builder.Manifest{Doc: "/vault/projects/p/ftd/x.md", DocType: "ftd", Repo: repo, Worktree: wt, Branch: "bf/x", BaseCommit: revParse(t, repo, "HEAD")})
+	os.WriteFile(filepath.Join(taskDir, "build.json"), js, 0o644)
+	return taskDir, wt
+}
+
+// Fallo cerrado: un .blackfactory.json ilegible o inválido en el commit base
+// detiene compute (y Packet no escribe nada).
+func TestPacketMalformedBaseConfigFailsClosed(t *testing.T) {
+	t.Parallel()
+	for name, cfg := range map[string]string{
+		"json roto":       `{"levels":`,
+		"clave no valida": `{"levels":{"X":["src/**"]}}`,
+		"A con todo":      `{"levels":{"A":["**"]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			task, _ := fixtureWithBase(t, map[string]string{".blackfactory.json": cfg + "\n"}, map[string]string{"src/a.go": "package src\n"})
+			if _, err := Compute(task, emptyVault(t), now); err == nil || !strings.Contains(err.Error(), "niveles de riesgo") {
+				t.Fatalf("un .blackfactory.json malformado en la base debe hacer fallar compute: %v", err)
+			}
+			if _, err := Packet(task, emptyVault(t), now); err == nil {
+				t.Fatal("Packet también debe fallar")
+			}
+			if _, err := os.Stat(filepath.Join(task, "review", "packet.json")); err == nil {
+				t.Fatal("con la configuración inválida no se escribe packet.json")
+			}
+		})
+	}
+	// Un .blackfactory.json malformado solo en el worktree no afecta: se lee la base.
+	task, wt := fixtureWithBase(t, nil, map[string]string{"src/a.go": "package src\n"})
+	os.WriteFile(filepath.Join(wt, ".blackfactory.json"), []byte(`{"levels":`), 0o644)
+	p, err := Compute(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatalf("sin .blackfactory.json en la base todo es B: %v", err)
+	}
+	if p.Level != "B" || p.LevelFiles != nil {
+		t.Fatalf("sin archivo en la base el nivel es B: %q %v", p.Level, p.LevelFiles)
+	}
+}
+
+// Nivel C: security es obligatorio aunque classify dé tier 1 (classify no cambia).
+func TestPacketLevelCRequiresSecurity(t *testing.T) {
+	t.Parallel()
+	task, _ := fixtureWithBase(t,
+		map[string]string{".blackfactory.json": `{"levels":{"C":["core/**"]}}` + "\n"},
+		map[string]string{"core/engine.go": "package core\n", "web/components/Boton.tsx": "export {}\n"})
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Tier != 1 || strings.Join(p.TierReasons, ",") != "código ordinario" {
+		t.Fatalf("classify no cambia: tier %d %v", p.Tier, p.TierReasons)
+	}
+	if p.Level != "C" || strings.Join(p.LevelFiles["C"], ",") != "core/engine.go" {
+		t.Fatalf("nivel C: %q %v", p.Level, p.LevelFiles)
+	}
+	if strings.Join(p.Required, ",") != "security,quality,ux,ui" {
+		t.Fatalf("nivel C añade security a Required: %v", p.Required)
+	}
+	// El mismo cambio sin niveles en la base: sin security.
+	task2, _ := fixtureWithBase(t, nil, map[string]string{"core/engine.go": "package core\n", "web/components/Boton.tsx": "export {}\n"})
+	p2, err := Compute(task2, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p2.Level != "B" || strings.Join(p2.Required, ",") != "quality,ux,ui" {
+		t.Fatalf("en nivel B Required no cambia: %q %v", p2.Level, p2.Required)
+	}
+	raw, _ := os.ReadFile(filepath.Join(task, "review", "packet.json"))
+	var js struct {
+		Level      string              `json:"level"`
+		LevelFiles map[string][]string `json:"level_files"`
+	}
+	if err := json.Unmarshal(raw, &js); err != nil || js.Level != "C" || len(js.LevelFiles["C"]) != 1 {
+		t.Fatalf("packet.json debe incluir level y level_files: %v %s", err, raw)
+	}
+}
+
+// SoftReasons: dedup en x_test.go de nivel B es blando; una señal Removed no.
+// Tier, TierReasons y Required no cambian.
+func TestPacketSoftReasons(t *testing.T) {
+	t.Parallel()
+	task, _ := fixtureWithBase(t,
+		map[string]string{"lib/y_test.go": "package lib\n\nfunc dedupe() {}\n"},
+		map[string]string{
+			"x_test.go":     "package x\n\nfunc dedupe(k string) bool { return true }\n",
+			"lib/y_test.go": "package lib\n",
+		})
+	p, err := Packet(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var added, removed string
+	for _, r := range p.TierReasons {
+		switch {
+		case strings.Contains(r, "añadido (idempotencia o deduplicación): x_test.go:3"):
+			added = r
+		case strings.Contains(r, "ELIMINADA del código (idempotencia o deduplicación): lib/y_test.go:3"):
+			removed = r
+		}
+	}
+	if added == "" || removed == "" {
+		t.Fatalf("faltan los motivos de señal en TierReasons: %v", p.TierReasons)
+	}
+	if p.Tier != 2 || strings.Join(p.Required, ",") != "security,quality" {
+		t.Fatalf("el panel conserva su rigor: tier %d %v", p.Tier, p.Required)
+	}
+	if !containsReason(p.SoftReasons, added) {
+		t.Fatalf("dedup en x_test.go de nivel B debe ser blando: %v", p.SoftReasons)
+	}
+	if containsReason(p.SoftReasons, removed) {
+		t.Fatalf("una señal Removed nunca es blanda: %v", p.SoftReasons)
+	}
+	if p.Level != "B" || p.LevelFiles != nil {
+		t.Fatalf("sin .blackfactory.json todo es B: %q %v", p.Level, p.LevelFiles)
+	}
+	raw, _ := os.ReadFile(filepath.Join(task, "review", "packet.json"))
+	var js struct {
+		SoftReasons []string `json:"soft_reasons"`
+	}
+	if err := json.Unmarshal(raw, &js); err != nil || !containsReason(js.SoftReasons, added) {
+		t.Fatalf("packet.json debe incluir soft_reasons: %v %s", err, raw)
+	}
+}
+
+func containsReason(reasons []string, want string) bool {
+	for _, r := range reasons {
+		if r == want {
+			return true
+		}
+	}
+	return false
 }

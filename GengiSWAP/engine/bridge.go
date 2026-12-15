@@ -1289,7 +1289,7 @@ func (c CLIConfig) runtimeDeps(targetRepo string) (Workspace, CommandRunner) {
 				dir = repo
 			}
 		}
-		runner = ShellRunner{Dir: dir, Timeout: 5 * time.Minute}
+		runner = ShellRunner{Dir: dir, Timeout: QATimeout}
 	}
 	return ws, runner
 }

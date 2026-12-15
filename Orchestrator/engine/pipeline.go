@@ -44,7 +44,7 @@ const (
 	StageBuilding     = "building"      // tarea creada: construcción en curso
 	StageIntake       = "intake"        // WorkItem creado, triaje pendiente
 	StageDocDraft     = "doc-draft"     // documento creado, contenido pendiente
-	StagePaused       = "paused-quota"  // un proveedor agotó su cuota: bf resume continúa
+	StagePaused       = "paused-quota"  // pausa reanudable por cuota, tiempo límite o red
 )
 
 // Options configura una ejecución de bf.
@@ -76,6 +76,8 @@ type Options struct {
 	Fallbacks map[string]Agent
 	// FallbackChains: cadena ordenada de agentes de respaldo por rol si el principal agota cuota o supera timeout.
 	FallbackChains map[string][]Agent
+	// NetworkAfter permite simular la espera entre reintentos de red. nil usa time.After.
+	NetworkAfter func(time.Duration) <-chan time.Time
 	// Ask hace una pregunta a una persona (aprobación del plan o decisiones del
 	// Autor cuando no hay AutoDecide). nil = no hay persona disponible.
 	Ask func(question string) (string, error)
@@ -92,13 +94,14 @@ type Result struct {
 	Cycles   int      `json:"cycles"`
 	Message  string   `json:"message"`
 	Missing  []string `json:"missing,omitempty"`
-	// ResumeStage es la etapa desde la que continuar tras una pausa por cuota.
+	// ResumeStage es la etapa desde la que continuar tras una pausa.
 	ResumeStage string `json:"resume_stage,omitempty"`
 }
 
 type run struct {
 	o            Options
 	res          Result
+	autoSyncs    int
 	mu           sync.Mutex // eventos desde revisores en paralelo y familias del chef
 	chefFamilies map[string]bool
 }
@@ -143,7 +146,11 @@ func (o *Options) defaults() error {
 	return nil
 }
 
-func (r *run) logf(format string, a ...any) { fmt.Fprintf(r.o.Log, "[bf] "+format+"\n", a...) }
+func (r *run) logf(format string, a ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	fmt.Fprintf(r.o.Log, "[bf] "+format+"\n", a...)
+}
 
 // event añade un evento a la telemetría de la factoría (por etapa y por agente).
 func (r *run) event(stage, actor, outcome string, d time.Duration, extra map[string]any) {
@@ -325,25 +332,9 @@ func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string,
 			r.logf("%s: %s en %s; uso el respaldo %s", role, lastReason, prevName, cand.Name())
 		}
 
-		var beforeFP string
-		if role == "chef" {
-			beforeFP = worktreeFingerprint(req.WorkDir)
-		}
-		out, err := r.invoke(ctx, role, cand, req)
+		out, err := r.invokeWithNetworkRetry(ctx, role, cand, req)
 		isQuota := errors.Is(err, ErrQuota)
 		isTimeout := errors.Is(err, ErrTimeout)
-		if role == "chef" {
-			if isTimeout {
-				r.cleanOutOfScopeOnTimeout(req.WorkDir)
-			}
-			afterFP := worktreeFingerprint(req.WorkDir)
-			if err == nil || (beforeFP != "" && afterFP != "" && beforeFP != afterFP) {
-				r.recordChefFamily(cand.Family())
-				if strings.TrimSpace(r.res.WorkItem) != "" {
-					_ = r.save()
-				}
-			}
-		}
 		if err == nil {
 			return out, nil
 		}
@@ -365,6 +356,49 @@ func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string,
 	return "", fmt.Errorf("%s: ningún agente disponible fuera de las familias que construyeron el código (%s)", role, sortedFamilyKeys(usedChef))
 }
 
+// Los respaldos comparten la red. Cada intento conserva su telemetría y
+// registra los cambios del chef antes de una posible espera.
+func (r *run) invokeWithNetworkRetry(ctx context.Context, role string, a Agent, req AgentRequest) (string, error) {
+	delays := [...]time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute}
+	after := r.o.NetworkAfter
+	if after == nil {
+		after = time.After
+	}
+	for attempt := 0; ; attempt++ {
+		var beforeFP string
+		if role == "chef" {
+			beforeFP = worktreeFingerprint(req.WorkDir)
+		}
+		out, err := r.invoke(ctx, role, a, req)
+		retry := errors.Is(err, ErrNetwork) && !errors.Is(err, ErrQuota) && attempt < len(delays)
+		if role == "chef" {
+			if errors.Is(err, ErrTimeout) || retry {
+				r.cleanOutOfScopeOnTimeout(req.WorkDir)
+			}
+			afterFP := worktreeFingerprint(req.WorkDir)
+			if err == nil || (beforeFP != "" && afterFP != "" && beforeFP != afterFP) {
+				r.recordChefFamily(a.Family())
+				if strings.TrimSpace(r.res.WorkItem) != "" {
+					_ = r.save()
+				}
+			}
+		}
+		if !retry {
+			return out, err
+		}
+		delay := delays[attempt]
+		r.logf("%s: red caída en %s; reintento %d de %d en %s", role, a.Name(), attempt+1, len(delays), delay)
+		select {
+		case <-ctx.Done():
+		case <-after(delay):
+		}
+		// Si ambos canales estaban listos, prevalece la cancelación.
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+	}
+}
+
 func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest) (string, error) {
 	r.logf("%s → %s", role, a.Name())
 	res, err := a.Run(ctx, req)
@@ -374,6 +408,8 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 		outcome = "quota"
 	case errors.Is(err, ErrTimeout):
 		outcome = "timeout"
+	case errors.Is(err, ErrNetwork):
+		outcome = "network"
 	case err != nil:
 		outcome = "error"
 	}
@@ -388,17 +424,23 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 	return res.Output, err
 }
 
-// finish convierte una cuota agotada o timeout en una pausa reanudable.
+// finish convierte los fallos de cuota, tiempo límite o red en pausas reanudables.
 func (r *run) finish(err error) (Result, error) {
-	if errors.Is(err, ErrQuota) || errors.Is(err, ErrTimeout) {
-		if r.res.Stage != StagePaused {
-			r.res.ResumeStage = r.res.Stage
-		}
-		r.res.Stage = StagePaused
-		r.res.Message = err.Error() + " — cuando se restablezca la cuota o quieras reintentar (o con un fallback en models.json): bf resume " + r.recordPath()
-		return r.res, r.save()
+	var when string
+	switch {
+	case errors.Is(err, ErrQuota), errors.Is(err, ErrTimeout):
+		when = "cuando se restablezca la cuota o quieras reintentar (o con un fallback en models.json)"
+	case errors.Is(err, ErrNetwork):
+		when = "cuando vuelva la red"
+	default:
+		return r.res, err
 	}
-	return r.res, err
+	if r.res.Stage != StagePaused {
+		r.res.ResumeStage = r.res.Stage
+	}
+	r.res.Stage = StagePaused
+	r.res.Message = err.Error() + " — " + when + ": bf resume " + r.recordPath()
+	return r.res, r.save()
 }
 
 func (r *run) skill(rel string) string {
@@ -605,6 +647,14 @@ func (r *run) ringLoop(ctx context.Context) error {
 			return nil
 		case st.Status == "ABORTED":
 			r.res.Stage, r.res.Message = StageAborted, "GengiSWAP abortó la tarea"
+			if st.Index >= 0 && st.Index < len(st.Chunks) {
+				attempts := st.Chunks[st.Index].Attempts
+				if n := len(attempts); n > 0 {
+					if v := attempts[n-1].Verdict; v != nil && strings.HasPrefix(v.Comment, repeatedFailurePrefix) {
+						r.res.Message += ": " + v.Comment
+					}
+				}
+			}
 			return errStop
 		case st.Index >= len(st.Chunks):
 			return nil
@@ -668,12 +718,14 @@ func (r *run) decide(c ring.Chunk, att ring.Attempt, maxRetries int) (string, er
 		}
 		return "", errors.New("decisión del Autor no válida tras 3 intentos")
 	}
-	// Política determinista (opt-in): QA PASS y sin violaciones de alcance →
-	// GO_NEXT; si no, reintento con feedback mientras queden; si no, ABORT.
+	// Política determinista (opt-in).
 	switch {
 	case att.QAPassed && len(att.ScopeViolations) == 0:
 		return "GO_NEXT\nbf: QA PASS sin violaciones de alcance (política)\n", nil
 	case att.N < maxRetries:
+		if note := repeatedFailureNote(c, att); note != "" {
+			return "ABORT\n" + note + "\n", nil
+		}
 		return "RETRY_CHUNK\nn\nbf: QA FAIL (" + oneLineNotes(att.QANotes) + "); reintento por política\n", nil
 	default:
 		return "ABORT\nbf: reintentos agotados (política)\n", nil
@@ -853,13 +905,33 @@ func (r *run) gate(ctx context.Context) (Result, error) {
 	if err != nil {
 		return r.res, fmt.Errorf("gate check: %w", err)
 	}
-	r.event("6_Filtro_de_Riesgo", "gate", g.Route, 0, map[string]any{"reasons": g.Reasons})
+	r.event("6_Filtro_de_Riesgo", "gate", g.Route, 0, map[string]any{
+		"reasons": g.Reasons, "soft_notes": g.SoftNotes, "level": g.Level,
+	})
 	if g.Route == riskgate.RouteHITL {
-		r.res.Stage = StageHITL
-		r.res.Message = "revisión humana obligatoria: " + strings.Join(g.Reasons, "; ") + ". Una persona ejecuta 6_Filtro_de_Riesgo/gate approve " + r.res.TaskDir + " --by \"…\" en su terminal y después bf resume " + r.recordPath()
-		return r.res, r.save()
+		return r.stopForHITL(g.Reasons)
 	}
 	return r.integrate(ctx)
+}
+
+func (r *run) stopForHITL(reasons []string) (Result, error) {
+	r.res.Stage = StageHITL
+	approve := "6_Filtro_de_Riesgo/gate approve " + r.res.TaskDir + ` --by "…"`
+	record := r.recordPath()
+	r.res.Message = "revisión humana obligatoria: " + strings.Join(reasons, "; ") + ". Una persona ejecuta " + approve +
+		" en su terminal y después bf resume " + record + " — o en un solo paso: " + approve + " --resume"
+	if err := r.save(); err != nil {
+		return r.res, err
+	}
+	dir := filepath.Join(r.res.TaskDir, "gate")
+	err := os.MkdirAll(dir, 0o755)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(dir, "run_record"), []byte(record+"\n"), 0o644)
+	}
+	if err != nil {
+		r.res.Message += fmt.Sprintf(" (aviso: no se pudo escribir gate/run_record: %v; usa bf resume %s tras aprobar)", err, record)
+	}
+	return r.res, nil
 }
 
 func (r *run) integrate(ctx context.Context) (Result, error) {
@@ -876,8 +948,48 @@ func (r *run) integrate(ctx context.Context) (Result, error) {
 		return r.res, fmt.Errorf("gate integrate: %w", err)
 	default:
 		r.res.Stage, r.res.Message = StageNeedsAction, "gate integrate requiere acción: "+strings.Join(in.Actions, "; ")
+		merged, err := r.autoSync(ctx, in)
+		if err != nil {
+			return r.res, err
+		}
+		if merged {
+			r.res.Stage, r.res.Message = StageBuilding, ""
+			if err := r.save(); err != nil {
+				return r.res, err
+			}
+			return r.afterPlan(ctx)
+		}
 	}
 	return r.res, r.save()
+}
+
+func (r *run) autoSync(ctx context.Context, in riskgate.Integration) (bool, error) {
+	if r.autoSyncs > 0 || in.Conflict != "" || len(in.Overlap) == 0 || !in.ChecksPassed {
+		return false, nil
+	}
+	man, err := readManifest(r.res.TaskDir)
+	if err != nil {
+		return false, err
+	}
+	r.autoSyncs++
+	start := time.Now()
+	out, err := exec.CommandContext(ctx, "git", "-C", man.Worktree, "merge", "--no-ff", "--no-edit", "--", r.o.Target).CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		r.res.Message += fmt.Sprintf("; sincronizacion automatica con %s fallo: %s", r.o.Target, detail)
+		// Hay que limpiar la fusión incluso si se canceló el contexto.
+		if abortOut, abortErr := exec.Command("git", "-C", man.Worktree, "merge", "--abort").CombinedOutput(); abortErr != nil {
+			r.res.Message += fmt.Sprintf("; git merge --abort: %v: %s", abortErr, strings.TrimSpace(string(abortOut)))
+		}
+		r.event("6_Filtro_de_Riesgo", "auto-sync", "failed", time.Since(start), map[string]any{"overlap": in.Overlap})
+		return false, nil
+	}
+	r.logf("sincronizacion automatica: %s fusionado en la rama de la tarea; se repiten verificacion, revision y gate", r.o.Target)
+	r.event("6_Filtro_de_Riesgo", "auto-sync", "merged", time.Since(start), map[string]any{"overlap": in.Overlap})
+	return true, nil
 }
 
 // ---------------------------------------------------------------- registro y reanudación

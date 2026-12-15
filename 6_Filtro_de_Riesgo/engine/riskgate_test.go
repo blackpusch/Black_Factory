@@ -26,18 +26,19 @@ func runGit(t *testing.T, dir string, args ...string) {
 }
 
 type opts struct {
-	files   map[string]string // los escribe el chunk de gengis
-	covers  []string
-	extra   map[string]string // commit manual posterior al anillo (p. ej. fuera de alcance)
-	zones   string            // filas extra de risk_zones.md
-	reports map[string]string
+	initFiles map[string]string // contenido del commit base
+	files     map[string]string // los escribe el chunk de gengis
+	covers    []string
+	extra     map[string]string // commit manual posterior al anillo (p. ej. fuera de alcance)
+	zones     string            // filas extra de risk_zones.md
+	reports   map[string]string
 }
 
 // pipeline construye una tarea real (3_Builder + gengis + evidencia), genera
 // el paquete, entrega los informes y deja la decisión de 5_Cycle_Approver.
 func pipeline(t *testing.T, o opts) (task, wt string) {
 	t.Helper()
-	b := buildtest.Built(t, buildtest.Options{Files: o.files, Covers: o.covers})
+	b := buildtest.Built(t, buildtest.Options{InitFiles: o.initFiles, Files: o.files, Covers: o.covers})
 	for p, c := range o.extra {
 		os.MkdirAll(filepath.Dir(filepath.Join(b.Worktree, p)), 0o755)
 		os.WriteFile(filepath.Join(b.Worktree, p), []byte(c), 0o644)
@@ -75,6 +76,110 @@ func pipeline(t *testing.T, o opts) (task, wt string) {
 	return b.TaskDir, b.Worktree
 }
 
+const testBCSXRegistry = `{"version":1,"reglas":[{"id":"BCSX-R01","nombre":"Rutas","enunciado":"Revisar rutas.",
+	"origen":"AM7","archivos":["src/z.go","src/a.go"],"pruebas":["TestGateBCSXGuard"]}]}`
+
+func TestGateBCSXGuard(t *testing.T) {
+	t.Parallel()
+	const path = "BCSX/reglas.json"
+	const reason = "regla BCSX cambiada sin tocar el núcleo (BCSX/reglas.json): src/a.go, src/z.go"
+	for _, tc := range []struct {
+		name         string
+		base, update bool
+		route        string
+	}{
+		{"solo archivos de regla", true, false, RouteHITL},
+		{"también el registro", true, true, RouteFast},
+		{"sin registro en la base", false, false, RouteFast},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := map[string]string{"src/a.go": "package src\n"}
+			if tc.base {
+				base[path] = testBCSXRegistry
+			}
+			files := map[string]string{"src/a.go": "package src\nvar A = 1\n", "src/z.go": "package src\n"}
+			covers := []string{"src/"}
+			if tc.update {
+				files[path] = strings.Replace(testBCSXRegistry, "Revisar rutas.", "Revisar ambas rutas.", 1)
+				covers = append(covers, path)
+			}
+			task, _ := pipeline(t, opts{initFiles: base, files: files, covers: covers})
+			r, err := Check(task, nil, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Route != tc.route || containsStr(r.Reasons, reason) != (tc.route == RouteHITL) || len(r.SoftNotes) != 0 {
+				t.Fatalf("ruta %s, motivos %q, notas %q", r.Route, r.Reasons, r.SoftNotes)
+			}
+		})
+	}
+
+	for _, level := range []string{reviewers.LevelA, reviewers.LevelB, reviewers.LevelC, reviewers.LevelD} {
+		p := reviewers.PacketInfo{Level: level, BCSXGuard: []string{"src/a.go", "src/z.go"}}
+		reasons, notes := contentRulesWithNotes(p)
+		if !containsStr(reasons, reason) || len(notes) != 0 {
+			t.Errorf("nivel %s: motivos %q, notas %q", level, reasons, notes)
+		}
+	}
+}
+
+func TestSamePacketIncludesBCSXGuard(t *testing.T) {
+	a := reviewers.PacketInfo{ChangedFiles: []string{"src/a.go"}}
+	b := a
+	b.BCSXGuard = []string{"src/a.go"}
+	if samePacket(a, b) {
+		t.Fatal("samePacket ignoró la guardia BCSX")
+	}
+}
+
+func TestBCSXGateAndBenchWithCanonicalRegistry(t *testing.T) {
+	t.Parallel()
+	const registry = "BCSX/reglas.json"
+	// Varias reglas comparten riskgate.go. Su ruta debe aparecer una sola
+	// vez y el archivo ajeno al registro debe quedar fuera del motivo.
+	const shared = "6_Filtro_de_Riesgo/engine/riskgate.go"
+	const core = "pkg/bfcore/bcsx.go"
+	const raw = `{"version":1,"reglas":[
+		{"id":"BCSX-R01","nombre":"Filtro","enunciado":"Revisar el filtro.","origen":"test",
+		 "archivos":["` + shared + `"],"pruebas":["TestFiltro"]},
+		{"id":"BCSX-R02","nombre":"Rutas","enunciado":"Revisar las rutas.","origen":"test",
+		 "archivos":["` + shared + `"],"pruebas":["TestRutas"]},
+		{"id":"BCSX-R03","nombre":"Guardia","enunciado":"Revisar la guardia.","origen":"test",
+		 "archivos":["` + core + `"],"pruebas":["TestGuardia"]}
+	]}`
+	task, wt := pipeline(t, opts{
+		initFiles: map[string]string{registry: raw},
+		files:     map[string]string{shared: "package riskgate\n", core: "package bfcore\n", "otro.go": "package otro\n"},
+		covers:    []string{shared, core, "otro.go"},
+	})
+	result, err := Check(task, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "regla BCSX cambiada sin tocar el núcleo (BCSX/reglas.json): " + shared + ", " + core
+	if result.Route != RouteHITL || len(result.Reasons) != 1 || result.Reasons[0] != want {
+		t.Fatalf("gate: ruta %s, motivos %q", result.Route, result.Reasons)
+	}
+
+	// Reconstruir el paquete del banco sin reutilizar la guardia de la revisión.
+	files, err := gitFiles(wt, "diff", "--name-only", "-z", "HEAD^", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	diff, err := gitC(wt, "diff", "HEAD^", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := BenchPacket(reviewers.AssessDiff(diff, files, nil, nil), diff, files, nil)
+	if err := ApplyBenchBCSXGuard(wt, "HEAD^", &p); err != nil {
+		t.Fatal(err)
+	}
+	if route, reasons, _ := BenchRoute(p); route != result.Route || len(reasons) != 1 || reasons[0] != want {
+		t.Fatalf("banco: ruta %s, motivos %q", route, reasons)
+	}
+}
+
 func TestRoutes(t *testing.T) {
 	t.Parallel()
 	src := []string{"src/"}
@@ -109,6 +214,207 @@ func TestRoutes(t *testing.T) {
 				t.Fatalf("estado: %+v %v", st, err)
 			}
 		})
+	}
+}
+
+func TestRoutesByLevel(t *testing.T) {
+	t.Parallel()
+	const prod, test = "src/x.go", "src/x_test.go"
+	const plain = "package x\n"
+	const dedup = plain + "func deduplicate() {}\n"
+	const command = plain + "var run = exec.Command\n"
+	const g4 = plain + `var dsn = "postgres://admin:` + `sample@db:5432/app"` + "\n"
+	// buildtest ejecuta su comprobación roja con las pruebas ya presentes.
+	// Incluye un archivo de código nuevo para que esa comprobación pueda fallar.
+	withTest := func(content string) map[string]string {
+		return map[string]string{test: content, "src/z.go": plain}
+	}
+	many := map[string]string{}
+	for i := range 30 {
+		many[fmt.Sprintf("src/x%02d.go", i)] = plain
+	}
+
+	for _, tc := range []struct {
+		name, level         string
+		files               map[string]string
+		route, reason, note string
+	}{
+		{"dedup en prueba", "B", withTest(dedup), RouteFast, "", "deduplicación"},
+		{"exec en prueba", "B", withTest(command), RouteFast, "", "ejecución de comandos"},
+		{"dedup en código", "B", map[string]string{prod: dedup}, RouteFast, "", "deduplicación"},
+		{"exec en código", "B", map[string]string{prod: command}, RouteHITL, "ejecución de comandos", ""},
+		{"motivos mixtos", "B", map[string]string{test: dedup, prod: command}, RouteHITL, "ejecución de comandos", "deduplicación"},
+		{"C con dedup", "C", withTest(dedup), RouteHITL, "nivel C (HITL fijo): " + test + ", src/z.go", "deduplicación"},
+		{"C sin señales", "C", map[string]string{prod: plain}, RouteHITL, "nivel C (HITL fijo): " + prod, ""},
+		{"D", "D", map[string]string{prod: plain}, "", "", ""},
+		{"30 archivos A", "A", many, RouteFast, "", ""},
+		{"30 archivos B", "B", many, RouteHITL, "cambio extenso", ""},
+		{"G4 en prueba", "B", withTest(g4), RouteFast, "", "(G4): 1"},
+		{"G4 en código", "B", map[string]string{prod: g4}, RouteHITL, "posibles datos sensibles en el diff (G4)", ""},
+		{"G4 en prueba C", "C", withTest(g4), RouteHITL, "posibles datos sensibles en el diff (G4)", ""},
+		{"señal eliminada", "B", map[string]string{test: plain, prod: plain}, RouteHITL, "ELIMINADA", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := map[string]string{}
+			if tc.level != "B" {
+				base[".blackfactory.json"] = fmt.Sprintf(`{"levels":{"%s":["src/"]}}`, tc.level)
+			}
+			if tc.reason == "ELIMINADA" {
+				base[test] = dedup
+			}
+			task, _ := pipeline(t, opts{initFiles: base, files: tc.files, covers: []string{"src/"}})
+			if tc.level == "D" {
+				want := "nivel D: src/x.go solo cambia con un commit manual del autor; esta tarea no puede integrarse"
+				if _, err := Evaluate(task, nil); err == nil || err.Error() != want {
+					t.Fatalf("Evaluate: %v, esperado %q", err, want)
+				}
+				if _, err := Check(task, nil, now); err == nil || err.Error() != want {
+					t.Fatalf("Check: %v, esperado %q", err, want)
+				}
+				if _, err := os.Stat(filepath.Join(task, "gate", "gate.json")); !os.IsNotExist(err) {
+					t.Fatalf("gate.json debe estar ausente: %v", err)
+				}
+				return
+			}
+			r, err := Check(task, nil, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reasons := strings.Join(r.Reasons, "\n")
+			if r.Level != tc.level || r.Route != tc.route || !strings.Contains(reasons, tc.reason) {
+				t.Fatalf("nivel %s, ruta %s, motivos %v", r.Level, r.Route, r.Reasons)
+			}
+			if strings.HasPrefix(tc.name, "G4") && tc.route == RouteHITL && !containsStr(r.Reasons, tc.reason) {
+				t.Errorf("falta el motivo independiente de G4: %v", r.Reasons)
+			}
+			if tc.note == "" {
+				if len(r.SoftNotes) != 0 {
+					t.Errorf("notas inesperadas: %v", r.SoftNotes)
+				}
+				return
+			}
+			if len(r.SoftNotes) != 1 || !strings.Contains(r.SoftNotes[0], tc.note) || strings.Contains(reasons, tc.note) {
+				t.Fatalf("nota esperada %q, notas %v, motivos %v", tc.note, r.SoftNotes, r.Reasons)
+			}
+			report, err := os.ReadFile(filepath.Join(task, "gate", "gate.md"))
+			if err != nil || !strings.Contains(string(report), "Notas del filtro (no bloquean)\n\n- "+r.SoftNotes[0]) {
+				t.Fatalf("gate.md: %v\n%s", err, report)
+			}
+		})
+	}
+}
+
+func TestSoftNotesLevelCOnlyInTests(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ line, note string }{
+		{"func deduplicate() {}", "deduplicación"},
+		{"var run = exec.Command", "ejecución de comandos"},
+	} {
+		t.Run(tc.note, func(t *testing.T) {
+			t.Parallel()
+			task, _ := pipeline(t, opts{
+				initFiles: map[string]string{".blackfactory.json": `{"levels":{"C":["src/"]}}`},
+				covers:    []string{"src/"},
+				files: map[string]string{
+					"src/x.go":      "package x\n",
+					"src/x_test.go": "package x\n" + tc.line + "\n",
+				},
+			})
+			r, err := Check(task, nil, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Route != RouteHITL || len(r.Reasons) != 1 || !strings.HasPrefix(r.Reasons[0], "nivel C (HITL fijo): ") ||
+				strings.Contains(r.Reasons[0], tc.note) {
+				t.Errorf("se esperaba solo HITL fijo de nivel C, ruta %q, motivos %q", r.Route, r.Reasons)
+			}
+			if len(r.SoftNotes) != 1 || !strings.Contains(r.SoftNotes[0], tc.note) || !strings.HasSuffix(r.SoftNotes[0], " [prueba]") {
+				t.Errorf("se esperaba la nota de %s en pruebas, notas %q", tc.note, r.SoftNotes)
+			}
+		})
+	}
+}
+
+func TestSoftNotesLevelCKeepsExecInCode(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, opts{
+		initFiles: map[string]string{".blackfactory.json": `{"levels":{"C":["src/"]}}`},
+		covers:    []string{"src/"},
+		files:     map[string]string{"src/x.go": "package x\nvar run = exec.Command\n"},
+	})
+	r, err := Evaluate(task, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Route != RouteHITL || len(r.SoftNotes) != 0 || len(r.Reasons) != 2 ||
+		!strings.HasPrefix(r.Reasons[0], "nivel C (HITL fijo): ") ||
+		!strings.HasPrefix(r.Reasons[1], "nivel de riesgo 2: ") || !strings.Contains(r.Reasons[1], "ejecución de comandos") {
+		t.Fatalf("exec en código debe seguir como motivo duro, ruta %q, motivos %q, notas %q", r.Route, r.Reasons, r.SoftNotes)
+	}
+}
+
+func TestSoftNotePreservesScopeCheck(t *testing.T) {
+	t.Parallel()
+	const outside = "tools/helper.go"
+	task, _ := pipeline(t, opts{
+		initFiles: map[string]string{".blackfactory.json": `{"levels":{"A":["src/","tools/"]}}`},
+		covers:    []string{"src/"},
+		files:     map[string]string{"src/x.go": "package x\nfunc deduplicate() {}\n"},
+		extra:     map[string]string{outside: "package tools\n"},
+	})
+	r, err := Check(task, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Level != "A" || r.Route != RouteHITL {
+		t.Fatalf("nivel %q, ruta %q, motivos %v", r.Level, r.Route, r.Reasons)
+	}
+	if len(r.OutOfScope) != 1 || r.OutOfScope[0] != outside ||
+		len(r.Reasons) != 1 || !strings.Contains(r.Reasons[0], outside) {
+		t.Errorf("fuera de alcance %v, motivos %v", r.OutOfScope, r.Reasons)
+	}
+	if len(r.SoftNotes) != 1 || !strings.Contains(r.SoftNotes[0], "deduplicación") {
+		t.Errorf("falta la nota de deduplicación en %v", r.SoftNotes)
+	}
+}
+
+func TestLevelASizeLimits(t *testing.T) {
+	files := make([]string, 41)
+	for i := range files {
+		files[i] = fmt.Sprintf("src/f%d.go", i)
+	}
+	for _, tc := range []struct {
+		count, bytes int
+		reason       string
+	}{
+		{40, 200 * 1024, ""},
+		{41, 200 * 1024, "cambio extenso"},
+		{40, 200*1024 + 1, "diff grande"},
+	} {
+		p := reviewers.PacketInfo{Level: "A", ChangedFiles: files[:tc.count], DiffBytes: tc.bytes}
+		reasons, _ := rules(p, []string{"src/"}, nil)
+		if tc.reason == "" && len(reasons) != 0 || tc.reason != "" && (len(reasons) != 1 || !strings.Contains(reasons[0], tc.reason)) {
+			t.Errorf("%d archivos, %d bytes: motivos %v, esperado %q", tc.count, tc.bytes, reasons, tc.reason)
+		}
+	}
+}
+
+func TestSamePacketIncludesLevelAndSoftReasons(t *testing.T) {
+	base := reviewers.PacketInfo{Level: "C", LevelFiles: map[string][]string{"C": {"src/x.go"}}, SoftReasons: []string{"nota"}}
+	for _, change := range []struct {
+		name string
+		edit func(*reviewers.PacketInfo)
+	}{
+		{"Level", func(p *reviewers.PacketInfo) { p.Level = "A" }},
+		{"LevelFiles", func(p *reviewers.PacketInfo) { p.LevelFiles = map[string][]string{"C": {"src/y.go"}} }},
+		{"SoftReasons", func(p *reviewers.PacketInfo) { p.SoftReasons = nil }},
+	} {
+		other := base
+		change.edit(&other)
+		if samePacket(base, other) {
+			t.Errorf("samePacket ignora %s", change.name)
+		}
 	}
 }
 
@@ -273,6 +579,29 @@ func shown(t *testing.T, task string) Result {
 	return st.Result
 }
 
+func TestApproveRejectsExampleSignatures(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
+	seen, err := Check(task, []string{"requiere revisión humana"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, by := range []string{"<nombre>", " <tu nombre> ", "<revisor>", "...", "…", "NOMBRE", "Tu Nombre", "Persona"} {
+		want := fmt.Sprintf("firma de ejemplo %q: usa tu nombre real", strings.TrimSpace(by))
+		if _, err := Approve(task, by, seen, now); err == nil || err.Error() != want {
+			t.Errorf("Approve(%q): error %v, se esperaba %q", by, err, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(task, "gate", "approval.json")); !os.IsNotExist(err) {
+		t.Fatalf("las firmas de ejemplo deben dejar la tarea sin aprobación: %v", err)
+	}
+	for _, by := range []string{"Ana", "Black"} {
+		if a, err := Approve(task, by, seen, now); err != nil || a.By != by {
+			t.Errorf("Approve(%q): firma %q, error %v", by, a.By, err)
+		}
+	}
+}
+
 func TestApproveBindsToShownState(t *testing.T) {
 	t.Parallel()
 	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}})
@@ -419,5 +748,46 @@ func TestBlackfactoryJSONForcesHITL(t *testing.T) {
 	}
 	if r.Route != RouteHITL || r.Tier != 2 {
 		t.Fatalf("modificar .blackfactory.json debe forzar Tier 2 y HITL: %+v", r)
+	}
+}
+
+// Dos paquetes que solo difieren en G4Hits no son el mismo: alterar los avisos
+// G4 por archivo en packet.json debe notarse.
+func TestSamePacketIncludesG4Hits(t *testing.T) {
+	t.Parallel()
+	base := reviewers.PacketInfo{}
+	base.Base = "abc"
+	base.Head = "def"
+	base.DirtyHash = "h"
+	base.Tier = 2
+	base.TierReasons = []string{"posibles datos sensibles en el diff (G4): 1"}
+	base.ChangedFiles = []string{"src/a.go"}
+	base.G4Warnings = []string{"src/a.go:3: aviso"}
+	base.G4Hits = []reviewers.G4Hit{{File: "src/a.go", Line: 3, Message: "aviso"}}
+	same := base
+	same.G4Hits = append([]reviewers.G4Hit(nil), base.G4Hits...)
+	if !samePacket(base, same) {
+		t.Fatal("dos paquetes idénticos deben ser iguales para samePacket")
+	}
+	variants := []struct {
+		name   string
+		mutate func(p *reviewers.PacketInfo)
+	}{
+		{"in_test", func(p *reviewers.PacketInfo) { p.G4Hits[0].InTest = true }},
+		{"line", func(p *reviewers.PacketInfo) { p.G4Hits[0].Line = 4 }},
+		{"file", func(p *reviewers.PacketInfo) { p.G4Hits[0].File = "src/b.go" }},
+		{"message", func(p *reviewers.PacketInfo) { p.G4Hits[0].Message = "otro" }},
+		{"nil", func(p *reviewers.PacketInfo) { p.G4Hits = nil }},
+		{"extra", func(p *reviewers.PacketInfo) {
+			p.G4Hits = append(p.G4Hits, reviewers.G4Hit{File: "src/c.go", Line: 1, Message: "aviso"})
+		}},
+	}
+	for _, v := range variants {
+		other := base
+		other.G4Hits = append([]reviewers.G4Hit(nil), base.G4Hits...)
+		v.mutate(&other)
+		if samePacket(base, other) {
+			t.Errorf("%s: dos paquetes que solo difieren en G4Hits no deben ser iguales para samePacket", v.name)
+		}
 	}
 }

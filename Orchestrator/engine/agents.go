@@ -61,6 +61,9 @@ type AgentResult struct {
 // ErrQuota indica que el proveedor rechazó la petición por cuota o límite de uso.
 var ErrQuota = errors.New("cuota o límite de uso agotado")
 
+// ErrNetwork indica que el proveedor informó de un fallo de conexión.
+var ErrNetwork = errors.New("red caída")
+
 // ErrTimeout indica que la invocación del agente superó el tiempo límite configurado.
 var ErrTimeout = errors.New("tiempo límite de agente agotado")
 
@@ -73,6 +76,19 @@ var reQuota = regexp.MustCompile(`(?i)(quota|rate.?limit|usage limit|limit reach
 func quotaErr(name, role, msg string) error {
 	if reQuota.MatchString(msg) {
 		return fmt.Errorf("%s (%s): %w: %s", name, role, ErrQuota, strings.TrimSpace(msg))
+	}
+	return nil
+}
+
+var reNetwork = regexp.MustCompile(`(?i)(waiting for network|can't reach the api server|enotfound|econnreset|econnrefused|eai_again|connection failed|connection reset|request timed out|network is unreachable|no such host)`)
+
+// providerErr da prioridad a la cuota si el mensaje también menciona la red.
+func providerErr(name, role, msg string) error {
+	if err := quotaErr(name, role, msg); err != nil {
+		return err
+	}
+	if reNetwork.MatchString(msg) {
+		return fmt.Errorf("%s (%s): %w: %s", name, role, ErrNetwork, strings.TrimSpace(msg))
 	}
 	return nil
 }
@@ -120,10 +136,18 @@ func (a CLIAgent) Family() string {
 
 // Name identifica al agente en los registros.
 func (a CLIAgent) Name() string {
-	if a.Model != "" {
-		return a.Provider + ":" + a.Model
+	name := a.Provider
+	// La cuenta (un envoltorio del binario con otro HOME, por ejemplo) se
+	// distingue por la base del binario cuando no coincide con el proveedor.
+	if a.Binary != "" {
+		if base := filepath.Base(a.Binary); base != "" && base != a.Provider {
+			name += "[" + base + "]"
+		}
 	}
-	return a.Provider
+	if a.Model != "" {
+		return name + ":" + a.Model
+	}
+	return name
 }
 
 // command construye la invocación no interactiva de cada CLI. El prompt va
@@ -297,20 +321,20 @@ func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error
 	}
 	stderr := tailStr(strings.TrimSpace(errOut.String()), 2000)
 	if provErr != "" {
-		if q := quotaErr(a.Name(), req.Role, provErr); q != nil {
-			return res, q
+		if err := providerErr(a.Name(), req.Role, provErr); err != nil {
+			return res, err
 		}
 		return res, fmt.Errorf("%s (%s): %s", a.Name(), req.Role, provErr)
 	}
 	if runErr != nil {
-		if q := quotaErr(a.Name(), req.Role, stderr+" "+tailStr(out.String(), 1000)); q != nil {
-			return res, q
+		if err := providerErr(a.Name(), req.Role, stderr+" "+tailStr(out.String(), 1000)); err != nil {
+			return res, err
 		}
 		return res, fmt.Errorf("%s (%s): %w: %s", a.Name(), req.Role, runErr, stderr)
 	}
 	if strings.TrimSpace(res.Output) == "" && !req.Edit {
-		if q := quotaErr(a.Name(), req.Role, stderr); q != nil {
-			return res, q
+		if err := providerErr(a.Name(), req.Role, stderr); err != nil {
+			return res, err
 		}
 		return res, fmt.Errorf("%s (%s): respuesta vacía: %s", a.Name(), req.Role, tailStr(stderr, 500))
 	}

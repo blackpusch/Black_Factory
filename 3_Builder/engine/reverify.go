@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,6 +24,8 @@ type CheckResult struct {
 	Chunk    string `json:"chunk"`
 	Command  string `json:"command"`
 	ExitCode int    `json:"exit_code"`
+	// Reused indica que el resultado procede de una entrada anterior del mismo comando.
+	Reused bool `json:"reused,omitempty"`
 	// Failures son las líneas de fallo de la salida (qué prueba falló), si las hay.
 	Failures []string `json:"failures,omitempty"`
 	// FailuresTruncated: hubo más líneas de fallo que las conservadas.
@@ -66,13 +69,25 @@ func VerifyCommands(taskDir string) ([]CheckResult, error) {
 	return out, nil
 }
 
-// RunChecks ejecuta los comandos en dir con el mismo intérprete que gengis
-// (sh -c, o cmd.exe en Windows). Devuelve también la salida de cada uno.
+// RunChecks ejecuta en dir cada comando distinto una vez, en orden de aparición,
+// con el mismo intérprete que gengis (sh -c, o cmd.exe en Windows). Devuelve
+// un resultado y una salida por entrada, incluidas las repeticiones.
 func RunChecks(dir string, checks []CheckResult) ([]CheckResult, []string, error) {
 	runner := ring.ShellRunner{Dir: dir, Timeout: ReverifyTimeout}
 	out := make([]CheckResult, len(checks))
 	outputs := make([]string, len(checks))
+	first := make(map[string]int)
 	for i, c := range checks {
+		key := strings.TrimSpace(c.Command)
+		if j, ok := first[key]; ok {
+			out[i] = out[j]
+			out[i].Chunk, out[i].Command = c.Chunk, c.Command
+			out[i].Failures = slices.Clone(out[j].Failures)
+			out[i].Reused = true
+			outputs[i] = outputs[j]
+			continue
+		}
+		first[key] = i
 		ev, err := runner.Run(context.Background(), c.Command)
 		if err != nil {
 			return nil, nil, fmt.Errorf("no se pudo ejecutar %q: %w", c.Command, err)

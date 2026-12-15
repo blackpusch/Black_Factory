@@ -6,6 +6,14 @@ Repositorio oficial: `https://github.com/blackpusch/Black_Factory`
 
 **Black Factory** es una factoría de software repetible, auditable y paralelizable que combina la metodología de arnés de **`ericrisco/rsc-harness`** (*Open Knowledge Format*, `constitution.md`, `AGENTS.md`, `SKILL.md` progresivos y carriles `ASDD`/`SDD`, `FTD`, `TDD`) con el motor determinista de **`GengiSWAP` (`gengis`)** (*las reglas las hace cumplir el motor, no la buena voluntad de ningún modelo*).
 
+## Núcleos (CORE)
+
+- [GengiSWAP](GengiSWAP/README.md) (activo) es el primer núcleo, del que nació Black Factory. Ejecuta los chunks de forma determinista.
+- [BCSX](BCSX/README.md) (activo) define la ley de calidad de producto y de producción.
+- **IRIS CORE** (próximo) será el ojo de Black Factory para la interfaz y la experiencia de usuario (UI/UX).
+- **Security CORE** está previsto después de IRIS CORE.
+- **Quality** es una idea en definición.
+
 ## Subdirectories & System Boundaries
 
 - `0_Brain`: [./0_Brain/README.md](./0_Brain/README.md) — Memoria persistente (*The Brain*): estándar OKF/RSC + motor Go `brain.exe` con índice SQLite FTS5, validación `G4`/enlaces, detección de *drift* Git y gobernanza criptográfica Ed25519.
@@ -115,6 +123,7 @@ go build -o ../brain ./cmd/brain
 - **Trailer `Work-Item`**: cada commit integrado lleva `Work-Item: WI-…` y enlaza el código con su tarea.
 - **Corridas abandonadas**: `bf check` y `bf stats` marcan como `abandoned` las corridas sin actividad durante `stale_after_days` (3 por defecto). `bf resume` las recupera.
 - **Defectos post-integración**: `bf stats --post-integrate [--by-file]` cuenta los `fix:`/`hotfix:`/`revert:` que tocan las líneas de una tarea (±3) en los 14 días siguientes.
+- **[Pendientes](Orchestrator/README.md)** — Al integrar una tarea aprobada, `bf` guarda las notas P2/P3 en la bóveda. `bf pendientes` lista las abiertas y `bf check` muestra el total.
 - **Retro automática**: tras integrar, `bf` extrae lecciones a `0_Brain/vault/wiki/bf-lecciones.md` (`--no-retro` la omite).
 
 Detalle en [`Orchestrator/README.md`](Orchestrator/README.md).

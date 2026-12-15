@@ -11,16 +11,19 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	approver "blackfactory/approver"
 	brain "blackfactory/brain"
 	builder "blackfactory/builder"
 	bfcore "blackfactory/pkg/bfcore"
+	"blackfactory/riskgate"
 	specwriter "blackfactory/specwriter"
 	ring "gengiswap/ring"
 )
@@ -171,8 +174,27 @@ func TestRunEndToEndWithRework(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(work, "runs", filepath.Base(strings.TrimSuffix(res.WorkItem, ".md"))+".json")); err != nil {
 		t.Fatal("debe quedar el registro de la ejecución")
 	}
-	// Una sola línea task_closed, la última, con el resumen de toda la tarea.
 	lines := strings.Split(strings.TrimSpace(string(ev)), "\n")
+	foundGate := false
+	for _, line := range lines {
+		var event map[string]any
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event["stage"] != "6_Filtro_de_Riesgo" || event["actor"] != "gate" {
+			continue
+		}
+		foundGate = true
+		for _, key := range []string{"level", "soft_notes"} {
+			if _, ok := event[key]; !ok {
+				t.Errorf("falta %q en el evento del gate: %s", key, line)
+			}
+		}
+	}
+	if !foundGate {
+		t.Fatal("falta el evento del gate en events.jsonl")
+	}
+	// Una sola línea task_closed, la última, con el resumen de toda la tarea.
 	if n := strings.Count(string(ev), `"event":"task_closed"`); n != 1 || !strings.Contains(lines[len(lines)-1], `"event":"task_closed"`) {
 		t.Fatalf("esperaba un único task_closed al final (hay %d):\n%s", n, ev)
 	}
@@ -183,6 +205,252 @@ func TestRunEndToEndWithRework(t *testing.T) {
 	if tc.FinalStage != StageIntegrated || tc.WorkItemID != strings.TrimSuffix(filepath.Base(res.WorkItem), ".md") || tc.TargetRepo != "demo" ||
 		tc.GateRoute != GateRouteFast || tc.ReviewCycles != 2 || !tc.HadRework || tc.QAAttempts < 1 {
 		t.Fatalf("task_closed incoherente: %+v", tc)
+	}
+}
+
+func TestHITLRunRecord(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(`{"levels":{"C":["src/"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", ".blackfactory.json")
+	git(t, repo, "commit", "-qm", "nivel C en src")
+	agents, _ := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+	if err != nil || res.Stage != StageHITL {
+		t.Fatalf("esperaba HITL: %+v %v\n%s", res, err, log.String())
+	}
+	record := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	got, err := os.ReadFile(filepath.Join(res.TaskDir, "gate", "run_record"))
+	if err != nil || !filepath.IsAbs(record) || string(got) != record+"\n" {
+		t.Fatalf("run_record = %q, %v, quiero %q", got, err, record+"\n")
+	}
+	if rec, err := ReadRecord(record); err != nil || rec.TaskDir != res.TaskDir || rec.Stage != StageHITL {
+		t.Fatalf("registro HITL: %+v, %v", rec, err)
+	}
+	want := "bf resume " + record + " — o en un solo paso: 6_Filtro_de_Riesgo/gate approve " + res.TaskDir + ` --by "…" --resume`
+	if !strings.HasSuffix(res.Message, want) {
+		t.Fatalf("faltan las opciones de reanudación en %q", res.Message)
+	}
+}
+
+func TestHITLRewritesRunRecord(t *testing.T) {
+	work, task := t.TempDir(), t.TempDir()
+	for _, id := range []string{"WI-1", "WI-2"} {
+		r := run{o: Options{WorkDir: work}, res: Result{TaskDir: task, WorkItem: id + ".md"}}
+		res, err := r.stopForHITL([]string{"nivel C"})
+		if err != nil || res.Stage != StageHITL {
+			t.Fatalf("%s: esperaba HITL, obtuve %+v, %v", id, res, err)
+		}
+		want := filepath.Join(work, "runs", id+".json") + "\n"
+		got, err := os.ReadFile(filepath.Join(task, "gate", "run_record"))
+		if err != nil || string(got) != want {
+			t.Fatalf("run_record = %q, %v, quiero %q", got, err, want)
+		}
+	}
+}
+
+func TestHITLRunRecordWarning(t *testing.T) {
+	for _, op := range []string{"MkdirAll", "WriteFile"} {
+		t.Run(op, func(t *testing.T) {
+			r := run{o: Options{WorkDir: t.TempDir()}, res: Result{TaskDir: t.TempDir(), WorkItem: "WI-1.md"}}
+			dir := filepath.Join(r.res.TaskDir, "gate")
+			if op == "MkdirAll" {
+				if err := os.WriteFile(dir, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Ocupa el destino si los permisos de solo lectura no impiden escribir.
+				if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+					dir = filepath.Join(dir, "run_record")
+				}
+				if err := os.MkdirAll(dir, 0o555); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := r.stopForHITL([]string{"nivel C"})
+			if err != nil || res.Stage != StageHITL {
+				t.Fatalf("esperaba HITL sin error, obtuve %+v, %v", res, err)
+			}
+			record := r.recordPath()
+			rec, err := ReadRecord(record)
+			if err != nil || rec.Stage != StageHITL || rec.TaskDir != res.TaskDir {
+				t.Fatalf("registro HITL: %+v, %v", rec, err)
+			}
+			msg, warning, ok := strings.Cut(res.Message, " (aviso: no se pudo escribir gate/run_record: ")
+			if !ok || !strings.HasPrefix(msg, "revisión humana obligatoria: nivel C.") || !strings.HasSuffix(msg, " --resume") ||
+				!strings.Contains(warning, dir) || !strings.HasSuffix(warning, "; usa bf resume "+record+" tras aprobar)") {
+				t.Fatalf("mensaje HITL con aviso inesperado: %q", res.Message)
+			}
+		})
+	}
+}
+
+func TestLevelCNotesAndResumeAfterApproval(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(`{"levels":{"C":["src/"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", ".blackfactory.json")
+	git(t, repo, "commit", "-qm", "nivel C en src")
+	agents, _ := mockFactory(t, "FTD", false)
+	chef := agents["chef"].(MockAgent)
+	agents["chef"] = MockAgent{ID: chef.ID, Fam: chef.Fam, Fn: func(req AgentRequest) (string, error) {
+		if err := os.WriteFile(filepath.Join(req.WorkDir, "src", "a_test.go"), []byte("package app\nfunc deduplicate() {}\n"), 0o644); err != nil {
+			return "", err
+		}
+		return chef.Fn(req)
+	}}
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	res, err := Run(t.Context(), o)
+	if err != nil || res.Stage != StageHITL {
+		t.Fatalf("esperaba HITL: %+v %v\n%s", res, err, log.String())
+	}
+	st, err := riskgate.GetStatus(res.TaskDir)
+	if err != nil || st.Cleared {
+		t.Fatalf("esperaba aprobación pendiente: %+v %v", st, err)
+	}
+	g := st.Result
+	if len(g.Reasons) != 1 || !strings.HasPrefix(g.Reasons[0], "nivel C (HITL fijo)") ||
+		len(g.SoftNotes) != 1 || !strings.Contains(g.SoftNotes[0], "deduplicación") || !strings.HasSuffix(g.SoftNotes[0], " [prueba]") {
+		t.Fatalf("motivos %q, notas %q", g.Reasons, g.SoftNotes)
+	}
+	if !strings.Contains(res.Message, g.Reasons[0]) || strings.Contains(res.Message, "deduplicación") || !strings.Contains(res.Message, "--resume") {
+		t.Fatalf("mensaje HITL: %s", res.Message)
+	}
+	events, err := os.ReadFile(o.Telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundGate := false
+	for _, line := range bytes.Split(bytes.TrimSpace(events), []byte("\n")) {
+		var event struct {
+			Actor     string   `json:"actor"`
+			Reasons   []string `json:"reasons"`
+			SoftNotes []string `json:"soft_notes"`
+		}
+		if err := json.Unmarshal(line, &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Actor != "gate" {
+			continue
+		}
+		foundGate = true
+		if !slices.Equal(event.Reasons, g.Reasons) || !slices.Equal(event.SoftNotes, g.SoftNotes) {
+			t.Fatalf("evento del gate incoherente con la decisión: %+v", event)
+		}
+	}
+	if !foundGate {
+		t.Fatal("falta el evento del gate")
+	}
+	link, err := os.ReadFile(filepath.Join(res.TaskDir, "gate", "run_record"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := strings.TrimSpace(string(link))
+	if _, err := Resume(t.Context(), o, record); err == nil || !strings.Contains(err.Error(), "aprobación humana vigente") {
+		t.Fatalf("esperaba rechazo por falta de aprobación, recibí %v", err)
+	}
+	if _, err := riskgate.Approve(res.TaskDir, "Ana", g, fixedNow); err != nil {
+		t.Fatal(err)
+	}
+	if resumed, err := Resume(t.Context(), o, record); err != nil || resumed.Stage != StageIntegrated {
+		t.Fatalf("reanudación tras aprobar: %+v %v\n%s", resumed, err, log.String())
+	}
+}
+
+func TestRunAbortsOnRepeatedFailure(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	calls := 0
+	agents["chef"] = MockAgent{ID: "chef", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		calls++
+		return "entrega", os.WriteFile(filepath.Join(req.WorkDir, "src", "a.txt"), []byte("uno\ntres\n"), 0o644)
+	}}
+	var log bytes.Buffer
+	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	st, err := loadState(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := st.Chunks[0].Attempts
+	if calls != 2 || len(attempts) != 2 || res.Stage != StageAborted {
+		t.Fatalf("llamadas al chef = %d, intentos = %d, etapa = %s", calls, len(attempts), res.Stage)
+	}
+	verdict := attempts[1].Verdict
+	if verdict == nil || !strings.Contains(verdict.Comment, "mismo fallo") || !strings.Contains(res.Message, verdict.Comment) {
+		t.Fatalf("veredicto = %+v, mensaje final = %q", verdict, res.Message)
+	}
+}
+
+func TestRunProjectTestsInIntegrationChunk(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	const simple = "test -s src/a.txt"
+	const loop = `for line in uno dos; do grep -qx "$line" src/a.txt || exit 1; done`
+	const skipped = "test -n `pwd`"
+	const taskChunk = "# Chunk 01: Añadir la línea dos\n\n" +
+		"- *Descripción:* Añadir la línea dos\n" +
+		"- *Criterio de aceptación:* el archivo contiene dos\n" +
+		"- *Verificación:* `grep -q dos src/a.txt`\n" +
+		"- *Comprobación roja:* `grep -q dos src/a.txt`\n" +
+		"- *Prueba de que puede fallar:* sin la línea, grep sale con 1\n"
+	const integrationChunk = "# Chunk 02: Integración: suite completa y revisión del alcance\n\n" +
+		"- *Descripción:* Integración: suite completa y revisión del alcance\n" +
+		"- *Criterio de aceptación:* Suite completa en verde y solo archivos de «Puede modificar» cambiados respecto a la rama base\n" +
+		"- *Verificación:* `test -f src/a.txt`%s\n" +
+		"- *Prueba de que puede fallar:* sin el archivo, test sale con 1\n"
+	for _, tc := range []struct {
+		name, extra string
+		tests       []string
+	}{
+		{name: "sin --test"},
+		{name: "con --test", tests: []string{simple, loop, skipped}, extra: " ; `" + simple + "` ; `" + loop + "`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, vault, work := setup(t)
+			agents, _ := mockFactory(t, "FTD", false)
+			var log bytes.Buffer
+			o := opts(repo, vault, work, agents, &log)
+			o.Target = ""
+			o.Tests = tc.tests
+			res, err := Run(context.Background(), o)
+			if err != nil || res.Stage != StageReady {
+				t.Fatalf("%+v %v\n%s", res, err, log.String())
+			}
+			for id, want := range map[string]string{"01_anadir-la-linea-dos": taskChunk, "02_integracion": fmt.Sprintf(integrationChunk, tc.extra)} {
+				got, err := os.ReadFile(filepath.Join(res.TaskDir, "chunks", id+".md"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != want {
+					t.Errorf("%s.md:\n%s\nesperado:\n%s", id, got, want)
+				}
+			}
+			warning := fmt.Sprintf("aviso: la prueba del proyecto %q tiene acentos graves y no entra en el chunk de integracion; se sigue ejecutando en gate integrate", skipped)
+			if strings.Contains(log.String(), warning) != (len(tc.tests) > 0) {
+				t.Errorf("aviso inesperado o ausente:\n%s", log.String())
+			}
+		})
 	}
 }
 
@@ -251,6 +519,38 @@ func TestCLIAgentCommands(t *testing.T) {
 	}
 	if _, _, err := (CLIAgent{Provider: "otro"}).command(ctx, AgentRequest{}); err == nil {
 		t.Fatal("proveedor desconocido")
+	}
+}
+
+func TestDefaultModelChains(t *testing.T) {
+	cfg, err := LoadConfig(filepath.Join("..", "workflows", "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		sonnet = "claude:claude-sonnet-5-5"
+		opus   = "claude:claude-opus-5-5"
+		gemini = "agy:gemini-4-hydrogen-high"
+		astra  = "codex:gpt-6.3-astra"
+	)
+	for role, want := range map[string][]string{
+		"intake":            {sonnet, gemini},
+		"spec":              {opus, astra},
+		"prep":              {opus, astra},
+		"chef":              {astra, opus, gemini},
+		"reviewer:security": {opus, gemini, astra},
+		"reviewer:quality":  {gemini, sonnet, astra},
+		"reviewer:ux":       {gemini, sonnet, astra},
+		"reviewer:ui":       {opus, gemini, astra},
+	} {
+		rc := cfg.Roles[role]
+		got := []string{rc.Provider + ":" + rc.Model}
+		for _, fb := range rc.AllFallbacks() {
+			got = append(got, fb.Provider+":"+fb.Model)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: modelos %v, esperaba %v", role, got, want)
+		}
 	}
 }
 
@@ -461,6 +761,141 @@ func TestAgyRejectsOversizedPrompt(t *testing.T) {
 	}
 }
 
+func TestNetworkRetriesSameAgent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		fails int
+		stage string
+		waits []time.Duration
+	}{
+		{"recupera", 2, StageConsulta, []time.Duration{30 * time.Second, time.Minute}},
+		{"pausa", 6, StagePaused, []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, vault, work := setup(t)
+			agents, _ := mockFactory(t, "CONSULTA", false)
+			intake := agents["intake"].(MockAgent)
+			calls := 0
+			agents["intake"] = MockAgent{ID: "principal", Fn: func(req AgentRequest) (string, error) {
+				calls++
+				if tc.stage == StagePaused || calls <= tc.fails {
+					return "", fmt.Errorf("proveedor: %w", ErrNetwork)
+				}
+				return intake.Fn(req)
+			}}
+			var log bytes.Buffer
+			o := opts(repo, vault, work, agents, &log)
+			o.Fallbacks = map[string]Agent{"intake": MockAgent{ID: "respaldo", Fn: func(AgentRequest) (string, error) {
+				t.Fatal("una caída de red no debe activar el respaldo")
+				return "", nil
+			}}}
+			var waits []time.Duration
+			ready := make(chan time.Time)
+			close(ready)
+			o.NetworkAfter = func(d time.Duration) <-chan time.Time {
+				waits = append(waits, d)
+				return ready
+			}
+			res, err := Run(context.Background(), o)
+			if err != nil || res.Stage != tc.stage || calls != len(tc.waits)+1 || !slices.Equal(waits, tc.waits) {
+				t.Fatalf("resultado=%+v error=%v llamadas=%d esperas=%v\n%s", res, err, calls, waits, log.String())
+			}
+			var retries []string
+			for _, line := range strings.Split(log.String(), "\n") {
+				if strings.Contains(line, "reintento") {
+					retries = append(retries, line)
+				}
+			}
+			if len(retries) != len(tc.waits) {
+				t.Fatalf("líneas de reintento inesperadas:\n%s", log.String())
+			}
+			for i, d := range tc.waits {
+				want := fmt.Sprintf("[bf] intake: red caída en mock:principal; reintento %d de 5 en %s", i+1, d)
+				if retries[i] != want {
+					t.Errorf("esperaba %q, recibí %q", want, retries[i])
+				}
+			}
+			events, err := os.ReadFile(o.Telemetry)
+			if err != nil || strings.Count(string(events), `"outcome":"network"`) != tc.fails {
+				t.Fatalf("telemetría de red incorrecta: %v\n%s", err, events)
+			}
+			if tc.stage == StagePaused {
+				path := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+				if res.ResumeStage != StageIntake || !strings.HasSuffix(res.Message, "cuando vuelva la red: bf resume "+path) {
+					t.Fatalf("pausa incorrecta: %+v", res)
+				}
+				agents["intake"] = intake
+				if resumed, err := Resume(context.Background(), o, path); err != nil || resumed.Stage != StageConsulta {
+					t.Fatalf("no se pudo reanudar: %+v %v", resumed, err)
+				}
+			}
+		})
+	}
+}
+
+func TestNetworkWaitCancellation(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var log bytes.Buffer
+		calls := 0
+		agent := MockAgent{ID: "sin-red", Fn: func(AgentRequest) (string, error) {
+			calls++
+			return "", ErrNetwork
+		}}
+		r := run{o: Options{Agents: map[string]Agent{"spec": agent}, Now: time.Now, Log: &log}}
+		start := time.Now()
+		time.AfterFunc(time.Second, cancel)
+		_, err := r.agent(ctx, "spec", AgentRequest{})
+		if !errors.Is(err, context.Canceled) || calls != 1 || time.Since(start) != time.Second {
+			t.Fatalf("cancelación: %v, llamadas=%d, duración=%s", err, calls, time.Since(start))
+		}
+	})
+}
+
+func TestNetworkRetryCleansChefWorktree(t *testing.T) {
+	t.Parallel()
+	repo, _, task := setup(t)
+	store := ring.FileStore{Path: filepath.Join(task, ".ring", "state.json")}
+	state := ring.State{Scope: ring.Scope{CanModify: []string{"src/a.txt"}}, Chunks: []ring.Chunk{{ID: "01"}}}
+	if err := store.Save(&state); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(repo, "src", "a.txt")
+	outside := filepath.Join(repo, "fuera.txt")
+	calls := 0
+	chef := MockAgent{ID: "chef", Fn: func(AgentRequest) (string, error) {
+		calls++
+		if calls > 1 {
+			if _, err := os.Stat(outside); !os.IsNotExist(err) {
+				t.Fatalf("intento %d: quedó un archivo fuera de alcance", calls)
+			}
+			if got, err := os.ReadFile(inside); err != nil || string(got) != "parcial" {
+				t.Fatalf("intento %d: se perdió el trabajo permitido: %q %v", calls, got, err)
+			}
+		}
+		if calls == 3 {
+			return "hecho", nil
+		}
+		for _, path := range []string{inside, outside} {
+			if err := os.WriteFile(path, []byte("parcial"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return "", ErrNetwork
+	}}
+	var log bytes.Buffer
+	r := run{res: Result{TaskDir: task}, o: Options{
+		Agents: map[string]Agent{"chef": chef}, Now: time.Now, Log: &log,
+		NetworkAfter: func(time.Duration) <-chan time.Time { return time.After(0) },
+	}}
+	if out, err := r.agent(context.Background(), "chef", AgentRequest{WorkDir: repo, Edit: true}); err != nil || out != "hecho" {
+		t.Fatalf("chef: %q %v", out, err)
+	}
+}
+
 func TestQuotaPausesAndFallbackResumes(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -509,6 +944,10 @@ func TestFamilyFollowsModel(t *testing.T) {
 	}
 }
 
+// Los acentos graves reservan esta prueba para gate integrate. Pasa en la base
+// y falla al añadir «dos», una vez que el panel ya ha aprobado el cambio.
+const failingGateTest = "test \"`cat src/a.txt`\" = uno"
+
 // bf resume desde una parada en la integración no repite los revisores si la
 // aprobación del ciclo sigue valiendo para el código actual.
 func TestResumeFromIntegrationSkipsReviewersWhileApprovalHolds(t *testing.T) {
@@ -536,7 +975,7 @@ func TestResumeFromIntegrationSkipsReviewersWhileApprovalHolds(t *testing.T) {
 	}
 	var log bytes.Buffer
 	o := opts(repo, vault, work, agents, &log)
-	o.Tests = []string{"false"} // la prueba del proyecto falla: parada en la integración
+	o.Tests = []string{failingGateTest}
 	res, err := Run(context.Background(), o)
 	if err != nil || res.Stage != StageNeedsAction {
 		t.Fatalf("%+v %v\n%s", res, err, log.String())
@@ -586,7 +1025,7 @@ func TestResumeReviewsAgainWhenCodeChangedAfterApproval(t *testing.T) {
 	}
 	var log bytes.Buffer
 	o := opts(repo, vault, work, agents, &log)
-	o.Tests = []string{"false"}
+	o.Tests = []string{failingGateTest}
 	res, err := Run(context.Background(), o)
 	if err != nil || res.Stage != StageNeedsAction {
 		t.Fatalf("%+v %v\n%s", res, err, log.String())
@@ -614,6 +1053,225 @@ func TestResumeReviewsAgainWhenCodeChangedAfterApproval(t *testing.T) {
 	raw, _ := os.ReadFile(filepath.Join(res.TaskDir, "review", "packet.json"))
 	if json.Unmarshal(raw, &pk); pk.Project != "demo" {
 		t.Fatalf("al reanudar, el paquete sigue siendo del proyecto demo: %q", pk.Project)
+	}
+}
+
+// La tarea añade «dos» al final del archivo. Una vez aprobada, main añade
+// una línea al principio: se solapan los archivos, pero la fusión es limpia.
+func runWithReviewedOverlap(t *testing.T, prefix string, advanceAgain bool, wantStage string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	repo, vault, work := setup(t)
+	agents, rounds := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Target = ""
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageReady || res.Cycles != 1 {
+		t.Fatalf("aprobación inicial: %+v %v\n%s", res, err, log.String())
+	}
+	advance := func(content string) error {
+		if err := os.WriteFile(filepath.Join(repo, "src", "a.txt"), []byte(content), 0o644); err != nil {
+			return err
+		}
+		_, err := gitLines(repo, "commit", "-qam", "actualizar el archivo revisado")
+		return err
+	}
+	if err := advance(prefix + "\nuno\n"); err != nil {
+		t.Fatal(err)
+	}
+	targetCommit := git(t, repo, "rev-parse", "main")
+	if advanceAgain {
+		quality := agents["reviewer:quality"].(MockAgent)
+		review := quality.Fn
+		quality.Fn = func(req AgentRequest) (string, error) {
+			if atomic.LoadInt32(rounds) == 1 {
+				if err := advance("otro avance\n" + prefix + "\nuno\n"); err != nil {
+					return "", err
+				}
+			}
+			return review(req)
+		}
+		agents["reviewer:quality"] = quality
+	}
+	o.Target = "main"
+	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	res, err = Resume(context.Background(), o, rec)
+	if err != nil || res.Stage != wantStage || res.Cycles != 2 || *rounds != 2 {
+		t.Fatalf("esperaba %s en dos rondas: %+v, rondas=%d, err=%v\n%s", wantStage, res, *rounds, err, log.String())
+	}
+	man, err := readManifest(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := git(t, man.Worktree, "rev-parse", "HEAD^2"); got != targetCommit {
+		t.Fatalf("la tarea debe haber fusionado el primer avance de main: %s", got)
+	}
+	raw, err := os.ReadFile(o.Telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var merges, reverifies int
+	for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+		var ev struct {
+			Stage, Actor, Outcome string
+			Overlap               []string
+		}
+		if err := json.Unmarshal(line, &ev); err != nil {
+			t.Fatal(err)
+		}
+		switch ev.Actor {
+		case "auto-sync":
+			if ev.Stage != "6_Filtro_de_Riesgo" || ev.Outcome != "merged" || strings.Join(ev.Overlap, ",") != "src/a.txt" {
+				t.Fatalf("evento de sincronización inesperado: %s", line)
+			}
+			merges++
+		case "reverify":
+			if ev.Outcome == "passed=true" {
+				reverifies++
+			}
+		}
+	}
+	if merges != 1 || reverifies != 2 {
+		t.Fatalf("sincronizaciones=%d, reverificaciones superadas=%d", merges, reverifies)
+	}
+	return git(t, repo, "show", "main:src/a.txt")
+}
+
+func TestAutoSyncIntegratesAfterReview(t *testing.T) {
+	t.Parallel()
+	if got := runWithReviewedOverlap(t, "cero", false, StageIntegrated); got != "cero\nuno\ndos" {
+		t.Fatalf("main debe contener los dos cambios: %q", got)
+	}
+}
+
+func TestAutoSyncStopsOnFailedProjectCheck(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	repo, vault, work := setup(t)
+	agents, rounds := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Target = ""
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageReady {
+		t.Fatalf("aprobación inicial: %+v %v\n%s", res, err, log.String())
+	}
+	man, err := readManifest(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewed := git(t, man.Worktree, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(repo, "src", "a.txt"), []byte("cero\nuno\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "commit", "-qam", "avance sin conflicto")
+	o.Target = "main"
+	// La prueba pasa sobre main, pero falla sobre la fusión con la tarea.
+	o.Tests = []string{"! grep -qx dos src/a.txt"}
+	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	res, err = Resume(context.Background(), o, rec)
+	if err != nil || res.Stage != StageNeedsAction || !strings.Contains(res.Message, "fusiona main en la rama de la tarea") ||
+		!strings.Contains(res.Message, "falla sobre el resultado de la fusión") {
+		t.Fatalf("esperaba needs-action por solapamiento y comprobación fallida: %+v %v\n%s", res, err, log.String())
+	}
+	if git(t, man.Worktree, "rev-parse", "HEAD") != reviewed || *rounds != 1 {
+		t.Fatalf("debe conservarse el commit revisado sin otra ronda: %s", log.String())
+	}
+}
+
+func TestAutoSyncStopsOnSecondOverlap(t *testing.T) {
+	t.Parallel()
+	if got := runWithReviewedOverlap(t, "cero", true, StageNeedsAction); got != "otro avance\ncero\nuno" {
+		t.Fatalf("main debe conservar su segundo avance: %q", got)
+	}
+}
+
+func TestAutoSyncStopsForHITL(t *testing.T) {
+	t.Parallel()
+	// Este encabezado sin clave aparece en el contexto del diff tras el merge
+	// y activa la regla G4 del filtro en la segunda revisión.
+	header := "-----BEGIN RSA " + "PRIVATE KEY-----"
+	if got := runWithReviewedOverlap(t, header, false, StageHITL); got != header+"\nuno" {
+		t.Fatalf("la tarea requiere aprobación humana antes de integrar: %q", got)
+	}
+}
+
+func TestAutoSyncConflict(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Target = ""
+	res, err := Run(context.Background(), o)
+	if err != nil || res.Stage != StageReady {
+		t.Fatalf("aprobación inicial: %+v %v\n%s", res, err, log.String())
+	}
+	man, err := readManifest(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := git(t, man.Worktree, "rev-parse", "HEAD")
+	// El gate prueba una fusión limpia. Durante sus comprobaciones, main
+	// recibe otro commit que choca con «dos» al final del archivo.
+	file := filepath.Join(repo, "src", "a.txt")
+	if err := os.WriteFile(file, []byte("cero\nuno\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "commit", "-qam", "solapamiento sin conflicto")
+	if err := os.WriteFile(file, []byte("cero\nuno\notro\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "config", "test.destino", repo)
+	t.Setenv("LC_ALL", "C")
+	o.Tests = []string{`git -C "$(git config test.destino)" commit -qam concurrente`}
+	o.Target = "main"
+	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	res, err = Resume(context.Background(), o, rec)
+	if err != nil || res.Stage != StageNeedsAction {
+		t.Fatalf("esperaba needs-action: %+v %v\n%s", res, err, log.String())
+	}
+	reason := "sincronizacion automatica con main fallo: Auto-merging src/a.txt"
+	if !strings.Contains(res.Message, reason) || !strings.Contains(res.Message, "CONFLICT") ||
+		!strings.Contains(res.Message, "fusiona main en la rama de la tarea") {
+		t.Fatalf("faltan la salida del merge o las acciones del gate: %s", res.Message)
+	}
+	mergeHead := git(t, man.Worktree, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD")
+	if _, err := os.Stat(mergeHead); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("MERGE_HEAD debe desaparecer al abortar: %v", err)
+	}
+	if git(t, man.Worktree, "rev-parse", "HEAD") != head || git(t, man.Worktree, "status", "--porcelain") != "" {
+		t.Fatal("la tarea debe conservar el commit revisado y su worktree limpio")
+	}
+	raw, err := os.ReadFile(o.Telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failures int
+	for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+		var ev struct {
+			Stage, Actor, Outcome string
+			Overlap               []string
+		}
+		if err := json.Unmarshal(line, &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Actor == "auto-sync" {
+			if ev.Stage != "6_Filtro_de_Riesgo" || ev.Outcome != "failed" || strings.Join(ev.Overlap, ",") != "src/a.txt" {
+				t.Fatalf("evento de sincronización inesperado: %s", line)
+			}
+			failures++
+		}
+	}
+	if failures != 1 {
+		t.Fatalf("esperaba un evento de sincronización fallida, se registraron %d", failures)
 	}
 }
 
@@ -1234,6 +1892,26 @@ printf '{"status":"OK","response":"leidos:%s","model":"gemini-3.8-flash-high","u
 	matches, _ := filepath.Glob(filepath.Join(work, ".bf-prompt-*.tmp"))
 	if len(matches) != 0 {
 		t.Fatalf("el archivo temporal de prompt debía limpiarse: %v", matches)
+	}
+}
+
+func TestCLIAgentNameIncludesAccount(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		desc  string
+		agent CLIAgent
+		want  string
+	}{
+		{"sin binario", CLIAgent{Provider: "agy", Model: "gemini-4-hydrogen-high"}, "agy:gemini-4-hydrogen-high"},
+		{"binario igual al proveedor", CLIAgent{Provider: "agy", Binary: "agy", Model: "gemini-4-hydrogen-high"}, "agy:gemini-4-hydrogen-high"},
+		{"ruta cuya base es el proveedor", CLIAgent{Provider: "agy", Binary: "/usr/bin/agy", Model: "gemini-4-hydrogen-high"}, "agy:gemini-4-hydrogen-high"},
+		{"binario envoltorio", CLIAgent{Provider: "agy", Binary: "/x/agy-cuenta2", Model: "gemini-4-hydrogen-high"}, "agy[agy-cuenta2]:gemini-4-hydrogen-high"},
+		{"envoltorio sin modelo", CLIAgent{Provider: "agy", Binary: "/x/agy-cuenta2"}, "agy[agy-cuenta2]"},
+	}
+	for _, c := range cases {
+		if got := c.agent.Name(); got != c.want {
+			t.Errorf("%s: Name() = %q, se esperaba %q", c.desc, got, c.want)
+		}
 	}
 }
 

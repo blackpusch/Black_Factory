@@ -34,8 +34,10 @@ const (
 // Límites de la vía rápida: el tamaño del cambio lo mide el diff final, no
 // el carril del triaje (FTD o ASDD).
 const (
-	MaxFastDiffBytes = 100 * 1024
-	MaxFastFiles     = 20
+	MaxFastDiffBytes  = 100 * 1024
+	MaxFastFiles      = 20
+	MaxFastDiffBytesA = 200 * 1024
+	MaxFastFilesA     = 40
 )
 
 // reDB detecta archivos de base de datos o esquemas (G3).
@@ -45,8 +47,10 @@ var reDB = regexp.MustCompile(`(?i)(\.(sql|sqlite3?|db|mdb|accdb|ddl)$|(^|/)(mig
 type Result struct {
 	Route      string   `json:"route"`
 	Reasons    []string `json:"reasons"` // motivos de HITL (vacío en vía rápida)
+	SoftNotes  []string `json:"soft_notes,omitempty"`
 	Forced     []string `json:"forced,omitempty"`
 	Tier       int      `json:"tier"`
+	Level      string   `json:"level"` // nivel máximo por ruta del paquete verificado
 	DocType    string   `json:"doc_type"`
 	Doc        string   `json:"doc"`
 	Branch     string   `json:"branch"`
@@ -139,11 +143,15 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 		return Result{}, fmt.Errorf("review/packet.json no coincide con el estado real (cambió el código, la bóveda o el archivo): repite review packet, el panel y cycle decide")
 	}
 	p = c
+	// BCSX-R02: Nivel D no integrable
+	if p.Level == reviewers.LevelD {
+		return Result{}, fmt.Errorf("nivel D: %s solo cambia con un commit manual del autor; esta tarea no puede integrarse", strings.Join(p.LevelFiles[reviewers.LevelD], ", "))
+	}
 	var man builder.Manifest
 	if err := readJSON(filepath.Join(taskDir, "build.json"), &man); err != nil {
 		return Result{}, fmt.Errorf("build.json ilegible: %w", err)
 	}
-	r := Result{Tier: p.Tier, DocType: man.DocType, Doc: man.Doc, Branch: man.Branch,
+	r := Result{Tier: p.Tier, Level: p.Level, DocType: man.DocType, Doc: man.Doc, Branch: man.Branch,
 		Base: d.Base, Head: d.Head, Dirty: d.Dirty, Cycle: d.Cycle, Notes: len(d.Notes)}
 
 	covers, cerr := docCovers(man.Doc)
@@ -154,7 +162,7 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 		widened = coversWidened(man.CoversPaths, covers)
 		covers = man.CoversPaths
 	}
-	r.Reasons, r.OutOfScope = rulesWithSidecars(p, covers, cerr, man.Sidecars)
+	r.Reasons, r.OutOfScope, r.SoftNotes = rulesWithSidecars(p, covers, cerr, man.Sidecars)
 	if len(widened) > 0 {
 		r.Reasons = appendUnique(r.Reasons, "covers_paths ampliado tras build task: "+strings.Join(widened, ", "))
 	}
@@ -187,35 +195,17 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 // rules aplica las reglas deterministas: devuelve los motivos de HITL y los
 // archivos fuera del alcance del documento.
 func rules(p reviewers.PacketInfo, covers []string, coversErr error) (reasons, outOfScope []string) {
-	return rulesWithSidecars(p, covers, coversErr, nil)
+	reasons, outOfScope, _ = rulesWithSidecars(p, covers, coversErr, nil)
+	return reasons, outOfScope
 }
 
-func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error, sidecars []string) (reasons, outOfScope []string) {
+// BCSX-R11: Tamaño y alcance del cambio
+
+// rulesWithSidecars son las reglas de contenido (contentRules) seguidas de las
+// reglas de alcance (covers_paths y archivos fuera de alcance), en ese orden.
+func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error, sidecars []string) (reasons, outOfScope, notes []string) {
+	reasons, notes = contentRulesWithNotes(p)
 	add := func(s string) { reasons = appendUnique(reasons, s) }
-	if p.Tier >= 2 {
-		add("nivel de riesgo 2: " + strings.Join(p.TierReasons, "; "))
-	}
-	if len(p.RiskZones) > 0 {
-		add("zonas de riesgo de 0_Brain: " + strings.Join(p.RiskZones, ", "))
-	}
-	if len(p.G4Warnings) > 0 {
-		add("posibles datos sensibles en el diff (G4)")
-	}
-	var db []string
-	for _, f := range p.ChangedFiles {
-		if reDB.MatchString(f) {
-			db = append(db, f)
-		}
-	}
-	if len(db) > 0 {
-		add("base de datos o esquema (G3): " + strings.Join(db, ", "))
-	}
-	if n := len(p.ChangedFiles); n > MaxFastFiles {
-		add(fmt.Sprintf("cambio extenso (%d archivos; máximo de la vía rápida %d)", n, MaxFastFiles))
-	}
-	if p.DiffTruncated || p.DiffBytes > MaxFastDiffBytes {
-		add(fmt.Sprintf("diff grande (%d bytes; máximo de la vía rápida %d)", p.DiffBytes, MaxFastDiffBytes))
-	}
 	if coversErr != nil {
 		add("alcance no comprobable: " + coversErr.Error())
 	} else {
@@ -238,7 +228,84 @@ func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error,
 			}
 		}
 	}
-	return reasons, outOfScope
+	return reasons, outOfScope, notes
+}
+
+// contentRules devuelve los motivos de HITL que dependen solo del contenido
+// del cambio: nivel C, nivel de riesgo 2 sin motivos blandos, zonas de riesgo,
+// G4, G3 y tamaño según el nivel. No mira el alcance (covers_paths).
+func contentRules(p reviewers.PacketInfo) (reasons []string) {
+	reasons, _ = contentRulesWithNotes(p)
+	return reasons
+}
+
+// contentRulesWithNotes separa los motivos de HITL de las notas para la
+// evaluación de la tarea y la repetición del histórico.
+func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
+	add := func(s string) { reasons = appendUnique(reasons, s) }
+	// BCSX-R03: Nivel C con HITL fijo y seguridad obligatoria
+	if p.Level == reviewers.LevelC {
+		add("nivel C (HITL fijo): " + strings.Join(p.LevelFiles[reviewers.LevelC], ", "))
+		// BCSX-R06: Avisos de pruebas como notas en nivel C
+
+		// SoftReasons es un subconjunto de TierReasons. Recorremos la lista
+		// completa para conservar el orden al incluir los avisos de pruebas.
+		for _, reason := range p.TierReasons {
+			if strings.HasSuffix(reason, " [prueba]") || containsStr(p.SoftReasons, reason) {
+				notes = appendUnique(notes, reason)
+			}
+		}
+	} else {
+		// BCSX-R05: Motivos blandos en A y B
+		notes = p.SoftReasons
+	}
+	if p.Tier >= 2 {
+		var hard []string
+		for _, reason := range p.TierReasons {
+			if !containsStr(notes, reason) {
+				hard = append(hard, reason)
+			}
+		}
+		if len(hard) > 0 {
+			add("nivel de riesgo 2: " + strings.Join(hard, "; "))
+		}
+	}
+	// BCSX-R09: Zonas de riesgo de 0_Brain
+	if len(p.RiskZones) > 0 {
+		add("zonas de riesgo de 0_Brain: " + strings.Join(p.RiskZones, ", "))
+	}
+	// BCSX-R17: Guardia del núcleo
+	if len(p.BCSXGuard) > 0 {
+		add("regla BCSX cambiada sin tocar el núcleo (BCSX/reglas.json): " + strings.Join(p.BCSXGuard, ", "))
+	}
+	for _, hit := range p.G4Hits {
+		if !hit.InTest || containsStr(p.LevelFiles[reviewers.LevelC], hit.File) {
+			add("posibles datos sensibles en el diff (G4)")
+			break
+		}
+	}
+	// BCSX-R10: G3 en bases de datos y esquemas
+	var db []string
+	for _, f := range p.ChangedFiles {
+		if reDB.MatchString(f) {
+			db = append(db, f)
+		}
+	}
+	if len(db) > 0 {
+		add("base de datos o esquema (G3): " + strings.Join(db, ", "))
+	}
+	maxFiles, maxBytes := MaxFastFiles, MaxFastDiffBytes
+	// BCSX-R04: Límites de la vía rápida en nivel A
+	if p.Level == reviewers.LevelA {
+		maxFiles, maxBytes = MaxFastFilesA, MaxFastDiffBytesA
+	}
+	if n := len(p.ChangedFiles); n > maxFiles {
+		add(fmt.Sprintf("cambio extenso (%d archivos; máximo de la vía rápida %d)", n, maxFiles))
+	}
+	if p.DiffTruncated || p.DiffBytes > maxBytes {
+		add(fmt.Sprintf("diff grande (%d bytes; máximo de la vía rápida %d)", p.DiffBytes, maxBytes))
+	}
+	return reasons, notes
 }
 
 func inCoverWithSidecars(f string, covers, sidecars []string) bool {
@@ -275,7 +342,8 @@ func samePacket(a, b reviewers.PacketInfo) bool {
 			mat = "prod"
 		}
 		js, _ := json.Marshal([]any{p.Base, p.Head, p.DirtyHash, mat, p.Tier, p.TierReasons, p.UI, p.Required,
-			p.ChangedFiles, p.RiskZones, p.G4Warnings, p.Signals, p.SignalsCapped, p.DiffBytes, p.DiffTruncated})
+			p.Level, p.LevelFiles, p.SoftReasons, p.BCSXGuard,
+			p.ChangedFiles, p.RiskZones, p.G4Warnings, p.G4Hits, p.Signals, p.SignalsCapped, p.DiffBytes, p.DiffTruncated})
 		return string(js)
 	}
 	return key(a) == key(b)
@@ -353,6 +421,13 @@ func render(r Result) string {
 	fmt.Fprintf(&b, "# Filtro de riesgo: %s\n\n", r.Route)
 	fmt.Fprintf(&b, "- Documento: `%s` (%s)\n- Rama: `%s`\n- Commit: `%s` (base `%s`)\n- Nivel de riesgo: %d · ciclo %d · notas P2/P3: %d\n\n",
 		r.Doc, r.DocType, r.Branch, r.Head, r.Base, r.Tier, r.Cycle, r.Notes)
+	if len(r.SoftNotes) > 0 {
+		b.WriteString("## Notas del filtro (no bloquean)\n\n")
+		for _, note := range r.SoftNotes {
+			fmt.Fprintf(&b, "- %s\n", note)
+		}
+		b.WriteByte('\n')
+	}
 	if r.Route == RouteFast {
 		b.WriteString("Ninguna regla exige revisión humana. La rama puede integrarse por la vía rápida.\n")
 		return b.String()
@@ -365,6 +440,8 @@ func render(r Result) string {
 	return b.String()
 }
 
+// BCSX-R14: Aprobación humana presencial
+
 // Approve registra la aprobación humana de una ruta HITL vigente. La
 // comprobación de que la hace una persona (terminal y «aprobar») es del CLI.
 //
@@ -373,6 +450,9 @@ func render(r Result) string {
 func Approve(taskDir, by string, shown Result, now time.Time) (Approval, error) {
 	if strings.TrimSpace(by) == "" {
 		return Approval{}, errors.New("falta quién aprueba")
+	}
+	if exampleSignature(by) {
+		return Approval{}, fmt.Errorf("firma de ejemplo %q: usa tu nombre real", strings.TrimSpace(by))
 	}
 	r, err := current(taskDir)
 	if err != nil {
@@ -386,6 +466,20 @@ func Approve(taskDir, by string, shown Result, now time.Time) (Approval, error) 
 	}
 	a := Approval{By: strings.TrimSpace(by), ApprovedAt: now.Format(time.RFC3339), Head: r.Head, Dirty: r.Dirty, Cycle: r.Cycle, Reasons: reasonsHash(r)}
 	return a, writeJSON(filepath.Join(taskDir, "gate", "approval.json"), a)
+}
+
+// exampleSignature dice si by es una firma de ejemplo copiada del comando
+// («<tu nombre>», «...», «persona»…) en lugar de un nombre real.
+func exampleSignature(by string) bool {
+	s := strings.TrimSpace(by)
+	if strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">") {
+		return true
+	}
+	switch strings.ToLower(s) {
+	case "…", "...", "nombre", "tu nombre", "persona":
+		return true
+	}
+	return false
 }
 
 // current lee gate.json y comprueba que recalcular da la misma ruta, motivos

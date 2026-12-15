@@ -18,6 +18,9 @@ type Signal struct {
 	// Removed: la operación sensible se ELIMINA (p. ej. se retira un control de
 	// acceso). Quitar una protección es tan sensible como añadirla.
 	Removed bool `json:"removed,omitempty"`
+	// InTest: el archivo es una prueba (IsTestPath). Solo anota; no cambia el
+	// nivel ni los límites.
+	InTest bool `json:"in_test,omitempty"`
 }
 
 // Límites de las señales guardadas: por tipo y archivo (para que un archivo
@@ -38,7 +41,13 @@ var signalRules = []struct {
 	{"pagos", regexp.MustCompile(`(?i)(\bstripe\b|\bpaypal\b|braintree|\badyen\b|payment_?intent|\.charges?\.create)`)},
 	{"cambio de esquema", regexp.MustCompile(`(?i)(\b(create|alter|drop|truncate)\s+(table|index|column|schema|database)\b|\b(create|drop|alter|rename)_?table\b|\b(add|remove|change|rename|drop)_?column\b|\bmigrations?\.(create|alter|add|run)|\bschema\.(create|alter|drop)|mongoose\.schema\s*\(|new\s+schema\s*\(\s*\{|@entity\b|@column\b|@table\b|^\s*model\s+\w+\s*\{|models\.model\b|db\.column\s*\(|sa\.column\s*\()`)},
 	{"criptografía", regexp.MustCompile(`(?i)(createcipheriv|createdecipheriv|crypto\.create(hash|hmac)|crypto/(aes|rsa|cipher|hmac)|hashlib\.(md5|sha1)|\bdes\b.*cipher|\bmath/rand\b|secrets\.token|getrandomvalues)`)},
-	{"ejecución de comandos o código", regexp.MustCompile(`(?i)(\beval\s*\(|exec\.command\s*\(|child_process|\bsubprocess\.|os\.system\s*\(|runtime\.getruntime\(\)\.exec|shell\s*=\s*true|\bpickle\.loads?\s*\(|yaml\.load\s*\()`)},
+	// Además de las llamadas clásicas, cuenta la referencia a exec.Command,
+	// exec.CommandContext o exec.LookPath sin llamada (var f = exec.CommandContext),
+	// el literal "os/exec" con comillas en cualquier posición de la línea
+	// (import "os/exec", import ("os/exec"), "os/exec" /* nota */, con o sin
+	// alias; "os/execx" no cuenta), la instanciación directa &exec.Cmd{...},
+	// y syscall.Exec/ForkExec y os.StartProcess.
+	{"ejecución de comandos o código", regexp.MustCompile(`(?i)(\beval\s*\(|exec\.command\s*\(|\bexec\.(command|commandcontext|lookpath|cmd)\b|"os/exec"|\bsyscall\.exec\b|\bsyscall\.forkexec\b|\bos\.startprocess\b|child_process|\bsubprocess\.|os\.system\s*\(|runtime\.getruntime\(\)\.exec|shell\s*=\s*true|\bpickle\.loads?\s*\(|yaml\.load\s*\()`)},
 	{"control de acceso", regexp.MustCompile(`(?i)(\bis_?admin\b|\bis_?superuser\b|permission_classes|@preauthorize|\bauthorize\s*\(|has_?permission|chmod\s+0?777)`)},
 	{"CORS o protección CSRF", regexp.MustCompile(`(?i)(access-control-allow-(origin|credentials)|\bcors\s*\(|csrf_exempt|csrf\s*[:=]\s*false|x-frame-options|content-security-policy)`)},
 	// Idempotencia y deduplicación: un fallo aquí duplica o pierde operaciones
@@ -51,6 +60,8 @@ var signalRules = []struct {
 }
 
 var reHunk = regexp.MustCompile(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+
+// BCSX-R07: Señales de operaciones sensibles
 
 // ScanSignals recorre las líneas añadidas y eliminadas de un diff unificado
 // (incluidos archivos nuevos y borrados) y devuelve las operaciones sensibles
@@ -85,7 +96,7 @@ func ScanSignals(diff string) (out []Signal, truncated bool) {
 				continue
 			}
 			perKey[k]++
-			out = append(out, Signal{Kind: r.kind, File: file, Line: line, Text: redact(clip(strings.TrimSpace(text), 160)), Removed: removed})
+			out = append(out, Signal{Kind: r.kind, File: file, Line: line, Text: redact(clip(strings.TrimSpace(text), 160)), Removed: removed, InTest: IsTestPath(file)})
 		}
 	}
 	for _, l := range strings.Split(diff, "\n") {
@@ -141,7 +152,9 @@ func clip(s string, n int) string {
 	return string([]rune(s)[:n]) + "…"
 }
 
-// signalReasons resume las señales por tipo y archivo, citando la primera línea.
+// signalReasons resume las señales por tipo y archivo, citando la primera
+// línea. Si la señal está en una prueba (InTest), el motivo termina en
+// " [prueba]".
 func signalReasons(sig []Signal) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -151,11 +164,16 @@ func signalReasons(sig []Signal) []string {
 			continue
 		}
 		seen[k] = true
+		var r string
 		if s.Removed {
-			out = append(out, fmt.Sprintf("operación sensible ELIMINADA del código (%s): %s:%d (versión anterior)", s.Kind, s.File, s.Line))
-			continue
+			r = fmt.Sprintf("operación sensible ELIMINADA del código (%s): %s:%d (versión anterior)", s.Kind, s.File, s.Line)
+		} else {
+			r = fmt.Sprintf("operación sensible en el código añadido (%s): %s:%d", s.Kind, s.File, s.Line)
 		}
-		out = append(out, fmt.Sprintf("operación sensible en el código añadido (%s): %s:%d", s.Kind, s.File, s.Line))
+		if s.InTest {
+			r += " [prueba]"
+		}
+		out = append(out, r)
 	}
 	return out
 }

@@ -158,6 +158,131 @@ func TestMergeProjectConfig(t *testing.T) {
 	}
 }
 
+func TestParseProjectConfig_LevelsValid(t *testing.T) {
+	raw := []byte(`{
+		"levels": {
+			"A": [" docs/** ", "README.md"],
+			"C": ["pkg/bfcore", "**"],
+			"D": ["**/*", ".github/workflows/*.yml"]
+		}
+	}`)
+	cfg, err := ParseProjectConfig(raw)
+	if err != nil {
+		t.Fatalf("ParseProjectConfig unexpected error: %v", err)
+	}
+	if len(cfg.Levels) != 3 {
+		t.Fatalf("expected 3 level keys, got %v", cfg.Levels)
+	}
+	if got := cfg.Levels["A"]; len(got) != 2 || got[0] != "docs/**" || got[1] != "README.md" {
+		t.Errorf("unexpected levels A (trimmed): %v", got)
+	}
+	if got := cfg.Levels["C"]; len(got) != 2 || got[0] != "pkg/bfcore" || got[1] != "**" {
+		t.Errorf("unexpected levels C: %v", got)
+	}
+	if got := cfg.Levels["D"]; len(got) != 2 || got[0] != "**/*" {
+		t.Errorf("unexpected levels D: %v", got)
+	}
+
+	noLevels, err := ParseProjectConfig([]byte(`{"maturity":"beta"}`))
+	if err != nil {
+		t.Fatalf("ParseProjectConfig without levels: %v", err)
+	}
+	if noLevels.Levels != nil {
+		t.Errorf("expected nil Levels without levels key, got %v", noLevels.Levels)
+	}
+}
+
+func TestParseProjectConfig_LevelsWholeRepoOnlyRejectedInA(t *testing.T) {
+	for _, pat := range []string{"**", "*", "**/*", "*/**", "./**"} {
+		for _, key := range []string{"C", "D"} {
+			js := `{"levels":{"` + key + `":["` + pat + `"]}}`
+			if _, err := ParseProjectConfig([]byte(js)); err != nil {
+				t.Errorf("level %s with %q: unexpected error %v", key, pat, err)
+			}
+		}
+		js := `{"levels":{"A":["docs/**","` + pat + `"]}}`
+		if _, err := ParseProjectConfig([]byte(js)); err == nil {
+			t.Errorf("level A with whole-repo pattern %q: expected error, got nil", pat)
+		}
+	}
+	// Patrones acotados con comodines siguen siendo validos en A.
+	if _, err := ParseProjectConfig([]byte(`{"levels":{"A":["docs/**","**/*.md"]}}`)); err != nil {
+		t.Errorf("level A with bounded patterns: unexpected error %v", err)
+	}
+}
+
+func TestParseProjectConfig_LevelsRejected(t *testing.T) {
+	tests := []struct {
+		name string
+		json string
+	}{
+		{name: "key B", json: `{"levels":{"B":["src/**"]}}`},
+		{name: "key X", json: `{"levels":{"X":["src/**"]}}`},
+		{name: "lowercase key", json: `{"levels":{"a":["docs/**"]}}`},
+		{name: "empty pattern in A", json: `{"levels":{"A":[""]}}`},
+		{name: "blank pattern in C", json: `{"levels":{"C":["   "]}}`},
+		{name: "empty pattern in D", json: `{"levels":{"D":["src/x.go",""]}}`},
+		{name: "dot pattern", json: `{"levels":{"C":["."]}}`},
+		{name: "traversal", json: `{"levels":{"C":["../x"]}}`},
+		{name: "A whole repo", json: `{"levels":{"A":["**"]}}`},
+		{name: "valid keys plus B", json: `{"levels":{"A":["docs/**"],"B":["src/**"]}}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseProjectConfig([]byte(tc.json)); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestMergeProjectConfig_LevelsOnlyFromFile(t *testing.T) {
+	base := ProjectConfig{
+		Levels: map[string][]string{
+			"A": {"docs/**"},
+			"C": {"pkg/bfcore"},
+		},
+	}
+	overrides := ProjectConfig{
+		Maturity: MaturityBeta,
+		Levels: map[string][]string{
+			"A": {"src/**"},
+			"D": {"**"},
+		},
+	}
+	merged, err := MergeProjectConfig(base, overrides)
+	if err != nil {
+		t.Fatalf("MergeProjectConfig failed: %v", err)
+	}
+	if len(merged.Levels) != 2 {
+		t.Fatalf("expected file levels only, got %v", merged.Levels)
+	}
+	if got := merged.Levels["A"]; len(got) != 1 || got[0] != "docs/**" {
+		t.Errorf("expected file levels A, got %v", got)
+	}
+	if got := merged.Levels["C"]; len(got) != 1 || got[0] != "pkg/bfcore" {
+		t.Errorf("expected file levels C, got %v", got)
+	}
+	if _, ok := merged.Levels["D"]; ok {
+		t.Errorf("levels D from overrides must be ignored, got %v", merged.Levels)
+	}
+
+	// Sin Levels en el archivo, los overrides tampoco aportan niveles.
+	onlyOverrides, err := MergeProjectConfig(ProjectConfig{}, overrides)
+	if err != nil {
+		t.Fatalf("MergeProjectConfig failed: %v", err)
+	}
+	if onlyOverrides.Levels != nil {
+		t.Errorf("expected nil Levels when file has none, got %v", onlyOverrides.Levels)
+	}
+
+	// El resultado no comparte memoria con base.
+	merged.Levels["A"][0] = "mutated"
+	if base.Levels["A"][0] != "docs/**" {
+		t.Errorf("merge aliased base levels: %v", base.Levels)
+	}
+}
+
 func TestLoadProjectConfigFromGit_ImmutableFromCommit(t *testing.T) {
 	repo := t.TempDir()
 	runGit := func(args ...string) string {

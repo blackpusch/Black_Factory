@@ -46,6 +46,111 @@ func head(t *testing.T, dir string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func TestGitCCleanStatusWithAutoCRLF(t *testing.T) {
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-q")
+	runGit(t, repo, "config", "user.name", "t")
+	runGit(t, repo, "config", "user.email", "t@t")
+	runGit(t, repo, "config", "commit.gpgsign", "false")
+	runGit(t, repo, "config", "core.autocrlf", "true")
+	runGit(t, repo, "config", "core.safecrlf", "warn")
+	commitOnTarget(t, repo, map[string]string{"archivo.txt": "texto\n"})
+
+	// Fuerza texto en stderr incluso si status usa el índice y omite el aviso de CRLF.
+	t.Setenv("GIT_TRACE", "1")
+	if out, err := gitC(repo, "status", "--porcelain"); err != nil || out != "" {
+		t.Fatalf("status de un worktree limpio: %q, %v", out, err)
+	}
+}
+
+func TestGitCErrorIncludesStderr(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "directorio-inexistente")
+	out, err := gitC(dir, "status")
+	if err == nil || !strings.Contains(err.Error(), "directorio-inexistente") || out != "" {
+		t.Fatalf("el diagnóstico de git debe aparecer solo en el error: salida=%q, error=%v", out, err)
+	}
+}
+
+func TestRunInCleanWorktreePreservesGitDiagnostics(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-q")
+	const missing = "revision-inexistente"
+	_, err := runInCleanWorktree(repo, missing, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("falta el diagnóstico de Git sobre %q al crear el worktree: %v", missing, err)
+	}
+}
+
+func TestAdvancePreservesGitDiagnostics(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-q", "-b", "activa")
+	runGit(t, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--no-gpg-sign", "--allow-empty", "-qm", "base")
+	runGit(t, repo, "branch", "inactiva")
+	old := head(t, repo)
+
+	// La rama activa usa merge --ff-only y la otra usa update-ref.
+	// Solo el diagnóstico de Git identifica la revisión que falta.
+	const missing = "revision-inexistente"
+	for _, target := range []string{"activa", "inactiva"} {
+		if err := advance(repo, target, old, missing); err == nil || !strings.Contains(err.Error(), missing) {
+			t.Errorf("rama %s: falta el diagnóstico de Git sobre %q: %v", target, missing, err)
+		}
+	}
+}
+
+func TestIntegrationMarksReusedChecks(t *testing.T) {
+	t.Parallel()
+	checks, _, err := builder.RunChecks(t.TempDir(), []builder.CheckResult{
+		{Chunk: "uno", Command: "echo OK"},
+		{Chunk: "dos", Command: "echo OK"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := renderIntegration(Integration{Checks: checks})
+	if !strings.Contains(md, "- uno: `echo OK` → 0\n- dos: `echo OK` → 0 (reutilizado)\n") {
+		t.Fatalf("solo la repetición debe llevar la marca:\n%s", md)
+	}
+}
+
+func TestIntegrateReusesProjectCheckAcrossChunks(t *testing.T) {
+	t.Parallel()
+	task, _, target := cleared(t)
+	// La tarea y su chunk de integración ya verifican este archivo.
+	const cmd = "git ls-files --error-unmatch src/a.go"
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{cmd}, Now: now})
+	if err != nil || !in.Ready || !in.ChecksPassed {
+		t.Fatalf("integración: %+v, %v", in, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(task, "gate", "integration.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report Integration
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatal(err)
+	}
+	checks := report.Checks
+	if len(checks) != 3 || checks[0].Chunk != "proyecto" || checks[1].Chunk == checks[2].Chunk {
+		t.Fatalf("se esperaba el proyecto seguido de los dos chunks: %+v", checks)
+	}
+	for i, c := range checks {
+		if c.Command != cmd || c.ExitCode != 0 || c.Reused != (i > 0) {
+			t.Errorf("comprobación %d inesperada: %+v", i, c)
+		}
+	}
+	md, err := os.ReadFile(filepath.Join(task, "gate", "integration.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(md), " (reutilizado)") != 2 {
+		t.Fatalf("se esperaban dos comprobaciones reutilizadas:\n%s", md)
+	}
+}
+
 func TestIntegrateCleanAndApply(t *testing.T) {
 	t.Parallel()
 	task, repo, target := cleared(t)

@@ -96,6 +96,15 @@ spec ASDD aprobada ── build plan ── plan ──┤
   que `gengis`, todos los comandos de verificación de la tarea sobre el HEAD
   actual y guarda el resultado (sin la salida) en `reverify.json`. Exige un
   worktree limpio.
+- En cada llamada a `RunChecks`, tanto `build reverify` como `gate integrate`
+  ejecutan cada comando una sola vez, en orden de primera aparición. La
+  comparación es exacta tras quitar los espacios de los extremos con
+  `strings.TrimSpace`. Cada entrada conserva su chunk, su comando y su posición.
+  Las repeticiones reciben el mismo código de salida, las líneas de fallo, el
+  indicador de truncado y la salida, con `Reused=true` (`"reused": true` en JSON).
+  `gate integrate` las marca con « (reutilizado)» en `integration.md`. Si el
+  comando falla, se diagnostica una vez y se copian el diagnóstico y su nota
+  a todas las repeticiones.
 - Los tests incluyen una ejecución de punta a punta con el anillo real de
   `gengis`: `PlanTask`, `CheckChunk` y `DecideChunk` sobre un worktree.
 
