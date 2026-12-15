@@ -277,11 +277,20 @@ func Providers(agents ...map[string]Agent) []string {
 // ProvidersWithChains devuelve los proveedores distintos de mapas y cadenas de respaldo.
 func ProvidersWithChains(chains map[string][]Agent, agents ...map[string]Agent) []string {
 	set := map[string]bool{}
+	var addAgent func(a Agent)
+	addAgent = func(a Agent) {
+		switch c := a.(type) {
+		case CLIAgent:
+			set[c.Provider] = true
+		case ChainAgent:
+			for _, x := range c.Agents {
+				addAgent(x)
+			}
+		}
+	}
 	for _, m := range agents {
 		for _, a := range m {
-			if c, ok := a.(CLIAgent); ok {
-				set[c.Provider] = true
-			}
+			addAgent(a)
 		}
 	}
 	for _, list := range chains {

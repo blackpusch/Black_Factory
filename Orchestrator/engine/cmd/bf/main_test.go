@@ -391,7 +391,7 @@ func TestAutoRetroIsBestEffort(t *testing.T) {
 
 	// Sin tareas terminadas no hay observaciones: no se llama al agente ni se crea el documento.
 	var errOut bytes.Buffer
-	autoRetro(context.Background(), cfg, vault, filepath.Join(dir, "events.jsonl"), work, true, &errOut)
+	autoRetro(context.Background(), cfg, vault, filepath.Join(dir, "events.jsonl"), work, "", true, &errOut)
 	if !strings.Contains(errOut.String(), "retro: 0 observación(es) nueva(s)") {
 		t.Fatalf("retro automática sin observaciones: %q", errOut.String())
 	}
@@ -403,7 +403,7 @@ func TestAutoRetroIsBestEffort(t *testing.T) {
 	delete(cfg.Roles, "intake")
 	delete(cfg.Roles, "retro")
 	errOut.Reset()
-	autoRetro(context.Background(), cfg, vault, filepath.Join(dir, "events.jsonl"), work, true, &errOut)
+	autoRetro(context.Background(), cfg, vault, filepath.Join(dir, "events.jsonl"), work, "", true, &errOut)
 	if !strings.Contains(errOut.String(), "aviso: retro automática omitida") {
 		t.Fatalf("esperaba aviso de retro omitida: %q", errOut.String())
 	}
@@ -704,5 +704,40 @@ func TestCLICheckPending(t *testing.T) {
 	check("[aviso] pendientes: ")
 	if got, stderr := check("[aviso] pendientes: ", "--strict"); got != code || stderr != msg {
 		t.Fatalf("el aviso alteró --strict: antes (%d, %q), después (%d, %q)", code, msg, got, stderr)
+	}
+}
+
+// La retro usa su cadena completa solo si el repositorio permite proveedores
+// gratuitos; si no, los quita, y sin ningún agente de pago falla.
+func TestRetroAgentForFreeProviders(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	run("init", "-q")
+	run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
+	cfg := orchestrator.Config{Roles: map[string]orchestrator.RoleConfig{
+		"intake": {Provider: "claude", Binary: "/bin/claude"},
+		"retro": {Provider: "opencode", Binary: "/bin/opencode", Fallbacks: []orchestrator.RoleConfig{
+			{Provider: "grok", Binary: "/bin/grok"}, {Provider: "claude", Binary: "/bin/claude"}}},
+	}}
+	a, err := retroAgentFor(cfg, repo, nil)
+	if err != nil || a.Name() != "claude[claude]" && a.Name() != "claude" {
+		t.Fatalf("sin permiso solo queda claude: %v %v", a, err)
+	}
+	os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(`{"free_providers": true}`), 0o644)
+	run("add", "-A")
+	run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "permite")
+	a, err = retroAgentFor(cfg, repo, nil)
+	if c, ok := a.(orchestrator.ChainAgent); err != nil || !ok || len(c.Agents) != 3 {
+		t.Fatalf("con permiso, cadena completa: %#v %v", a, err)
+	}
+	cfg.Roles["retro"] = orchestrator.RoleConfig{Provider: "opencode", Binary: "/bin/opencode"}
+	if _, err := retroAgentFor(cfg, "", nil); err == nil || !strings.Contains(err.Error(), "free_providers") {
+		t.Fatalf("solo gratuitos y sin repo: %v", err)
 	}
 }

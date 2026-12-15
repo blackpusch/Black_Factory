@@ -67,6 +67,48 @@ paquete con ID, ciclos, filtro de riesgo).
   `bf run` no cambia.
 - `effort` (codex, agy) fija el nivel de razonamiento.
 
+### Proveedores gratuitos: OpenCode y Grok (solo `intake` y `retro`)
+
+Dos proveedores sin coste, de calidad inferior a Claude, GPT y Gemini, para
+ahorrar cuota donde el riesgo es bajo. Tres candados, todos de fallo cerrado:
+
+1. **Roles:** `opencode` y `grok` solo se aceptan en `intake` y `retro`
+   (principal o respaldo). En cualquier otro rol, `models.json` da error al
+   cargar (`bf check`, `bf run`).
+2. **Repositorio:** solo se usan si el `.blackfactory.json` del repositorio, leído
+   de Git (`HEAD`), declara `"free_providers": true`. Sin el campo, con otro
+   valor o con un archivo inválido, se descartan con un aviso `[bf] … descartado:
+   proveedor gratuito no permitido aquí`. Los repositorios con código de empresa
+   no lo declaran nunca. Ninguna bandera de la CLI concede el permiso.
+3. **Solo lectura:** `opencode run --pure --format json` recibe
+   `OPENCODE_CONFIG_CONTENT` con `edit`, `bash`, `webfetch`, `websearch` y
+   `external_directory` en `deny`. `grok --output-format json` solo tiene
+   `--tools Read,Grep,Glob`, sin memoria, subagentes, plan ni búsqueda web. Los
+   dos reciben el prompt por stdin y rechazan el modo edición y `AddDirs`.
+
+Las familias son `opencode` (los modelos de OpenCode) y `xai` (`grok-*`).
+
+**La retro recorre su cadena.** `retro` (o `intake`, si no se declara) se arma
+con su principal y sus respaldos (`ChainAgent`): si uno falla, sea por cuota, red,
+tiempo límite o cualquier otro error, prueba el siguiente. Sin permiso del
+repositorio, los gratuitos se quitan de la cadena. `bf retro` acepta `--repo`
+para comprobar el permiso; sin `--repo`, la retro manual no usa gratuitos.
+
+Configuración de Black Factory (retro con OpenCode → Grok y Claude de respaldo;
+intake con Claude primero y los gratuitos al final):
+
+```json
+"intake": { "provider": "claude", "model": "claude-sonnet-5-5",
+  "fallbacks": [ { "provider": "agy", "model": "gemini-4-neon-high" },
+                 { "provider": "opencode", "binary": "~/.opencode/bin/opencode" },
+                 { "provider": "grok", "binary": "~/.local/bin/grok" } ] },
+"retro":  { "provider": "opencode", "binary": "~/.opencode/bin/opencode",
+  "fallbacks": [ { "provider": "grok", "binary": "~/.local/bin/grok" },
+                 { "provider": "claude", "model": "claude-sonnet-5-5" } ] }
+```
+
+(`binary` debe ser una ruta absoluta; `~` es solo para el ejemplo.)
+
 ## Consumo, cuota, timeouts y caídas de red
 
 - Cada invocación usa el modo JSON de su CLI y registra en la telemetría de la
@@ -132,7 +174,9 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 - Opcionalmente, la raíz del repositorio destino puede declarar `.blackfactory.json`
   con `maturity` (`"beta"` | `"prod"`, por defecto `"prod"`), `formatters`
   (`[{"extensions": [".go"], "command": ["gofmt", "-w"]}]`, sin intérpretes de
-  shell), `sidecars` (`[".uid", ".import"]`) e `ignore_generated` (`[".godot/**"]`).
+  shell), `sidecars` (`[".uid", ".import"]`), `ignore_generated` (`[".godot/**"]`) y
+  `free_providers` (`true` permite OpenCode y Grok en `intake` y `retro`; ver
+  «Proveedores gratuitos»).
 - `levels` asigna niveles A, C y D por ruta. Las rutas sin patrón son B. El gate
   usa los niveles del commit base y detiene la tarea si la configuración es
   ilegible o inválida. A amplía la vía rápida a 40 archivos y 200 KiB, B conserva

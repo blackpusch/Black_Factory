@@ -6,11 +6,13 @@
 package orchestrator
 
 import (
+	bfcore "blackfactory/pkg/bfcore"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,8 +27,99 @@ const (
 	FamilyAnthropic = "anthropic"
 	FamilyOpenAI    = "openai"
 	FamilyGoogle    = "google"
+	FamilyXAI       = "xai"
+	FamilyOpenCode  = "opencode"
 	FamilyMock      = "mock"
 )
+
+// FreeProviders son los proveedores gratuitos (sin coste, calidad inferior):
+// solo pueden ocupar los roles de FreeProviderRoles, y solo en repositorios
+// cuyo .blackfactory.json (commit base) declara "free_providers": true.
+var FreeProviders = map[string]bool{"opencode": true, "grok": true}
+
+// FreeProviderRoles son los únicos roles que admiten un proveedor gratuito.
+var FreeProviderRoles = map[string]bool{"intake": true, "retro": true}
+
+// IsFreeAgent indica si el agente usa un proveedor gratuito.
+func IsFreeAgent(a Agent) bool {
+	c, ok := a.(CLIAgent)
+	return ok && FreeProviders[c.Provider]
+}
+
+// FreeProvidersAllowed indica si el repositorio permite proveedores gratuitos:
+// lo decide su .blackfactory.json en el commit indicado (fallo cerrado: sin
+// repositorio, sin archivo o con un error, no se permiten).
+func FreeProvidersAllowed(repo, ref string) bool {
+	if strings.TrimSpace(repo) == "" {
+		return false
+	}
+	cfg, err := bfcore.LoadProjectConfigFromGit(repo, ref)
+	return err == nil && cfg.FreeProviders
+}
+
+// WithoutFreeAgents quita de la lista los agentes de proveedores gratuitos.
+func WithoutFreeAgents(list []Agent) []Agent {
+	var out []Agent
+	for _, a := range list {
+		if a != nil && !IsFreeAgent(a) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// ChainAgent prueba sus agentes en orden: si uno falla (cuota, red, tiempo
+// límite o cualquier error del proveedor), pasa al siguiente. Lo usa la retro,
+// que no recorre las cadenas de respaldo del pipeline.
+type ChainAgent struct {
+	Agents []Agent
+	Log    io.Writer // opcional: avisa de cada cambio de agente
+}
+
+// Family devuelve la familia del primer agente.
+func (c ChainAgent) Family() string {
+	if len(c.Agents) == 0 {
+		return ""
+	}
+	return c.Agents[0].Family()
+}
+
+// Name enumera la cadena.
+func (c ChainAgent) Name() string {
+	names := make([]string, 0, len(c.Agents))
+	for _, a := range c.Agents {
+		names = append(names, a.Name())
+	}
+	return strings.Join(names, " → ")
+}
+
+// Run devuelve la primera respuesta sin error; si todos fallan, el último error.
+func (c ChainAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error) {
+	if len(c.Agents) == 0 {
+		return AgentResult{}, fmt.Errorf("%s: cadena de agentes vacía", req.Role)
+	}
+	var res AgentResult
+	var err error
+	for i, a := range c.Agents {
+		if i > 0 && c.Log != nil {
+			fmt.Fprintf(c.Log, "[bf] %s: %s falló (%v); uso %s\n", req.Role, c.Agents[i-1].Name(), err, a.Name())
+		}
+		res, err = a.Run(ctx, req)
+		if err == nil || ctx.Err() != nil {
+			return res, err
+		}
+	}
+	return res, err
+}
+
+// OpenCodeReadOnlyConfig es la configuración que recibe opencode por
+// OPENCODE_CONFIG_CONTENT: sin edición, shell, red ni lectura fuera del
+// directorio de trabajo (en modo sin terminal, lo denegado ni se ofrece).
+const OpenCodeReadOnlyConfig = `{"permission":{"edit":"deny","bash":"deny","webfetch":"deny","websearch":"deny","external_directory":"deny"}}`
+
+// GrokReadOnlyArgs limita grok a herramientas de lectura, sin memoria,
+// subagentes, plan ni búsqueda web.
+var GrokReadOnlyArgs = []string{"--tools", "Read,Grep,Glob", "--no-memory", "--no-subagents", "--no-plan", "--disable-web-search", "--max-turns", "30"}
 
 // AgentRequest es una tarea para un agente.
 type AgentRequest struct {
@@ -102,7 +195,7 @@ type Agent interface {
 
 // CLIAgent invoca una CLI de agente instalada (claude, codex o agy).
 type CLIAgent struct {
-	Provider string // claude | codex | agy
+	Provider string // claude | codex | agy | opencode | grok
 	Binary   string // ruta o nombre del ejecutable
 	Model    string // opcional
 	Effort   string // opcional: nivel de razonamiento (codex y agy)
@@ -122,6 +215,8 @@ func (a CLIAgent) Family() string {
 		return FamilyOpenAI
 	case strings.HasPrefix(m, "gemini"):
 		return FamilyGoogle
+	case strings.HasPrefix(m, "grok"):
+		return FamilyXAI
 	}
 	switch a.Provider {
 	case "claude":
@@ -130,6 +225,10 @@ func (a CLIAgent) Family() string {
 		return FamilyOpenAI
 	case "agy":
 		return FamilyGoogle
+	case "grok":
+		return FamilyXAI
+	case "opencode":
+		return FamilyOpenCode
 	}
 	return a.Provider
 }
@@ -229,8 +328,31 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 			args = append(args, "--model", a.Model)
 		}
 		stdin = ""
+	case "opencode", "grok":
+		// Proveedores gratuitos: siempre solo lectura y sin directorios extra
+		// (opencode rechaza leer fuera de su directorio en modo sin terminal).
+		if req.Edit {
+			return nil, "", fmt.Errorf("%s: %s solo se usa en modo de solo lectura", req.Role, a.Provider)
+		}
+		if len(req.AddDirs) > 0 {
+			return nil, "", fmt.Errorf("%s: %s no admite directorios adicionales", req.Role, a.Provider)
+		}
+		if a.Provider == "opencode" {
+			args = []string{"run", "--pure", "--format", "json"}
+			if req.WorkDir != "" {
+				args = append(args, "--dir", req.WorkDir)
+			}
+			if a.Model != "" {
+				args = append(args, "-m", a.Model)
+			}
+		} else {
+			args = append([]string{"--output-format", "json"}, GrokReadOnlyArgs...)
+			if a.Model != "" {
+				args = append(args, "-m", a.Model)
+			}
+		}
 	default:
-		return nil, "", fmt.Errorf("proveedor desconocido %q (claude | codex | agy)", a.Provider)
+		return nil, "", fmt.Errorf("proveedor desconocido %q (claude | codex | agy | opencode | grok)", a.Provider)
 	}
 	if req.Edit && len(req.AddDirs) > 0 {
 		// En modo edición los directorios adicionales serían escribibles.
@@ -238,6 +360,9 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 	}
 	cmd := commandContext(ctx, bin, args...)
 	cmd.Dir = req.WorkDir
+	if a.Provider == "opencode" {
+		cmd.Env = append(os.Environ(), "OPENCODE_CONFIG_CONTENT="+OpenCodeReadOnlyConfig)
+	}
 	return cmd, stdin, nil
 }
 
@@ -408,7 +533,9 @@ func decodeProviderError(raw json.RawMessage) string {
 // salida JSON de cada CLI. Si la salida no es JSON, la devuelve tal cual.
 func parseOutput(provider, raw string) (text string, u Usage, provErr string) {
 	switch provider {
-	case "claude":
+	case "opencode":
+		return parseOpenCode(raw)
+	case "claude", "grok": // grok -p --output-format json emite el mismo esquema
 		payload, ok := extractJSONObject(raw)
 		if !ok {
 			return raw, u, ""
@@ -547,6 +674,71 @@ func parseOutput(provider, raw string) (text string, u Usage, provErr string) {
 		return outText, u, ""
 	}
 	return raw, u, ""
+}
+
+// parseOpenCode lee los eventos JSONL de opencode run --format json: la
+// respuesta es el texto del último paso que produjo texto; el consumo suma
+// los step_finish; un evento error es un error del proveedor.
+func parseOpenCode(raw string) (text string, u Usage, provErr string) {
+	var step, last strings.Builder
+	parsed := 0
+	for _, line := range strings.Split(raw, "\n") {
+		var ev struct {
+			Type  string `json:"type"`
+			Error struct {
+				Name string `json:"name"`
+				Data struct {
+					Message string `json:"message"`
+				} `json:"data"`
+			} `json:"error"`
+			Part struct {
+				Text   string  `json:"text"`
+				Cost   float64 `json:"cost"`
+				Tokens struct {
+					Input     int `json:"input"`
+					Output    int `json:"output"`
+					Reasoning int `json:"reasoning"`
+					Cache     struct {
+						Read  int `json:"read"`
+						Write int `json:"write"`
+					} `json:"cache"`
+				} `json:"tokens"`
+			} `json:"part"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &ev) != nil {
+			continue
+		}
+		parsed++
+		switch ev.Type {
+		case "step_start":
+			step.Reset()
+		case "text":
+			step.WriteString(ev.Part.Text)
+			last.Reset()
+			last.WriteString(step.String())
+		case "step_finish":
+			t := ev.Part.Tokens
+			u.Input += t.Input
+			u.Output += t.Output
+			u.Reasoning += t.Reasoning
+			u.CacheRead += t.Cache.Read
+			u.CacheWrite += t.Cache.Write
+			u.CostUSD += ev.Part.Cost
+		case "error":
+			msg := ev.Error.Data.Message
+			if msg == "" {
+				msg = ev.Error.Name
+			}
+			if msg == "" {
+				msg = "error sin detalle"
+			}
+			provErr = "error del proveedor (opencode): " + msg
+		}
+	}
+	if parsed == 0 {
+		return raw, u, ""
+	}
+	return last.String(), u, provErr
 }
 
 // MockAgent es un agente simulado para tests: Fn recibe la petición y puede
