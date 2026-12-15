@@ -59,13 +59,32 @@ func gitC(dir string, args ...string) (string, error) {
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil && stderr.Len() > 0 {
-		err = fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+		err = &gitError{err: err, stderr: strings.TrimSpace(stderr.String())}
 	}
 	// runInCleanWorktree usa el primer valor para informar del fallo de worktree add.
 	if err != nil && len(args) >= 2 && args[0] == "worktree" && args[1] == "add" {
 		return err.Error(), err
 	}
 	return strings.TrimSpace(string(out)), err
+}
+
+// gitError conserva el stderr de git aparte del error del proceso, para que
+// quien lo necesite (el texto de un conflicto) lo use sin «exit status N».
+type gitError struct {
+	err    error
+	stderr string
+}
+
+func (e *gitError) Error() string { return e.err.Error() + ": " + e.stderr }
+func (e *gitError) Unwrap() error { return e.err }
+
+// gitStderr devuelve el stderr de git que lleva err, o "" si no lo lleva.
+func gitStderr(err error) string {
+	var ge *gitError
+	if errors.As(err, &ge) {
+		return ge.stderr
+	}
+	return ""
 }
 
 func gitFiles(dir string, args ...string) ([]string, error) {
@@ -187,8 +206,9 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 	if out, err := gitC(tmp, mergeArgs...); err != nil {
 		gitC(tmp, "merge", "--abort")
 		gitC(tmp, "reset", "-q", "--merge") // un squash a medias no deja merge que abortar
-		// Git también enumera los archivos en conflicto por stdout.
-		in.Conflict = strings.TrimSpace(out + "\n" + err.Error())
+		// Git enumera los conflictos por stdout y el motivo por stderr; el
+		// código de salida del proceso no aporta nada a la persona.
+		in.Conflict = strings.TrimSpace(out + "\n" + gitStderr(err))
 		in.Actions = append(in.Actions, fmt.Sprintf("conflicto al fusionar con %s: una persona debe resolverlo en la rama de la tarea (merge de %s en el worktree), y repetir build reverify, review packet, el panel, cycle decide y gate check", o.Target, o.Target))
 		return in, save(taskDir, in)
 	}

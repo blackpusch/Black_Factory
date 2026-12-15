@@ -372,7 +372,9 @@ func (r *run) invokeWithNetworkRetry(ctx context.Context, role string, a Agent, 
 		out, err := r.invoke(ctx, role, a, req)
 		retry := errors.Is(err, ErrNetwork) && !errors.Is(err, ErrQuota) && attempt < len(delays)
 		if role == "chef" {
-			if errors.Is(err, ErrTimeout) || retry {
+			// También en el último fallo de red (sin más reintentos): la
+			// corrida queda en pausa y no debe conservar cambios fuera de alcance.
+			if errors.Is(err, ErrTimeout) || errors.Is(err, ErrNetwork) {
 				r.cleanOutOfScopeOnTimeout(req.WorkDir)
 			}
 			afterFP := worktreeFingerprint(req.WorkDir)

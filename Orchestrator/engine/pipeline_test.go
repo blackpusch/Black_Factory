@@ -896,6 +896,44 @@ func TestNetworkRetryCleansChefWorktree(t *testing.T) {
 	}
 }
 
+// P-009: tras el último reintento por red, la pausa no conserva cambios del
+// chef fuera de alcance (igual que tras un tiempo límite).
+func TestNetworkExhaustedCleansChefWorktree(t *testing.T) {
+	t.Parallel()
+	repo, _, task := setup(t)
+	store := ring.FileStore{Path: filepath.Join(task, ".ring", "state.json")}
+	state := ring.State{Scope: ring.Scope{CanModify: []string{"src/a.txt"}}, Chunks: []ring.Chunk{{ID: "01"}}}
+	if err := store.Save(&state); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(repo, "src", "a.txt")
+	outside := filepath.Join(repo, "fuera.txt")
+	calls := 0
+	chef := MockAgent{ID: "chef", Fn: func(AgentRequest) (string, error) {
+		calls++
+		for _, path := range []string{inside, outside} {
+			if err := os.WriteFile(path, []byte("parcial"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return "", ErrNetwork
+	}}
+	var log bytes.Buffer
+	r := run{res: Result{TaskDir: task}, o: Options{
+		Agents: map[string]Agent{"chef": chef}, Now: time.Now, Log: &log,
+		NetworkAfter: func(time.Duration) <-chan time.Time { return time.After(0) },
+	}}
+	if _, err := r.agent(context.Background(), "chef", AgentRequest{WorkDir: repo, Edit: true}); !errors.Is(err, ErrNetwork) || calls != 6 {
+		t.Fatalf("chef sin red: llamadas=%d err=%v", calls, err)
+	}
+	if _, err := os.Stat(outside); !os.IsNotExist(err) {
+		t.Fatal("tras el último fallo de red quedó un archivo fuera de alcance")
+	}
+	if got, err := os.ReadFile(inside); err != nil || string(got) != "parcial" {
+		t.Fatalf("se perdió el trabajo permitido: %q %v", got, err)
+	}
+}
+
 func TestQuotaPausesAndFallbackResumes(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
