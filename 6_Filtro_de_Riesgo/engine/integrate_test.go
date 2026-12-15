@@ -232,6 +232,11 @@ func TestIntegrateConflict(t *testing.T) {
 	if err != nil || in.Conflict == "" || in.Ready || in.Applied || !strings.Contains(strings.Join(in.Actions, "\n"), "conflicto") {
 		t.Fatalf("conflicto: %+v %v", in, err)
 	}
+	// P-010: el texto del conflicto es el de git (archivos en conflicto), sin
+	// el código de salida del proceso.
+	if !strings.Contains(in.Conflict, "src/a.go") || strings.Contains(in.Conflict, "exit status") {
+		t.Fatalf("texto del conflicto: %q", in.Conflict)
+	}
 	if head(t, repo) == before {
 		t.Fatal("el commit de prueba en destino debe seguir ahí")
 	}
