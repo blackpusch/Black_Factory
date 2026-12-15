@@ -44,7 +44,7 @@ const (
 	StageBuilding     = "building"      // tarea creada: construcción en curso
 	StageIntake       = "intake"        // WorkItem creado, triaje pendiente
 	StageDocDraft     = "doc-draft"     // documento creado, contenido pendiente
-	StagePaused       = "paused-quota"  // un proveedor agotó su cuota: bf resume continúa
+	StagePaused       = "paused-quota"  // pausa reanudable por cuota, tiempo límite o red
 )
 
 // Options configura una ejecución de bf.
@@ -76,6 +76,8 @@ type Options struct {
 	Fallbacks map[string]Agent
 	// FallbackChains: cadena ordenada de agentes de respaldo por rol si el principal agota cuota o supera timeout.
 	FallbackChains map[string][]Agent
+	// NetworkAfter permite simular la espera entre reintentos de red. nil usa time.After.
+	NetworkAfter func(time.Duration) <-chan time.Time
 	// Ask hace una pregunta a una persona (aprobación del plan o decisiones del
 	// Autor cuando no hay AutoDecide). nil = no hay persona disponible.
 	Ask func(question string) (string, error)
@@ -92,7 +94,7 @@ type Result struct {
 	Cycles   int      `json:"cycles"`
 	Message  string   `json:"message"`
 	Missing  []string `json:"missing,omitempty"`
-	// ResumeStage es la etapa desde la que continuar tras una pausa por cuota.
+	// ResumeStage es la etapa desde la que continuar tras una pausa.
 	ResumeStage string `json:"resume_stage,omitempty"`
 }
 
@@ -144,7 +146,11 @@ func (o *Options) defaults() error {
 	return nil
 }
 
-func (r *run) logf(format string, a ...any) { fmt.Fprintf(r.o.Log, "[bf] "+format+"\n", a...) }
+func (r *run) logf(format string, a ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	fmt.Fprintf(r.o.Log, "[bf] "+format+"\n", a...)
+}
 
 // event añade un evento a la telemetría de la factoría (por etapa y por agente).
 func (r *run) event(stage, actor, outcome string, d time.Duration, extra map[string]any) {
@@ -326,25 +332,9 @@ func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string,
 			r.logf("%s: %s en %s; uso el respaldo %s", role, lastReason, prevName, cand.Name())
 		}
 
-		var beforeFP string
-		if role == "chef" {
-			beforeFP = worktreeFingerprint(req.WorkDir)
-		}
-		out, err := r.invoke(ctx, role, cand, req)
+		out, err := r.invokeWithNetworkRetry(ctx, role, cand, req)
 		isQuota := errors.Is(err, ErrQuota)
 		isTimeout := errors.Is(err, ErrTimeout)
-		if role == "chef" {
-			if isTimeout {
-				r.cleanOutOfScopeOnTimeout(req.WorkDir)
-			}
-			afterFP := worktreeFingerprint(req.WorkDir)
-			if err == nil || (beforeFP != "" && afterFP != "" && beforeFP != afterFP) {
-				r.recordChefFamily(cand.Family())
-				if strings.TrimSpace(r.res.WorkItem) != "" {
-					_ = r.save()
-				}
-			}
-		}
 		if err == nil {
 			return out, nil
 		}
@@ -366,6 +356,49 @@ func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string,
 	return "", fmt.Errorf("%s: ningún agente disponible fuera de las familias que construyeron el código (%s)", role, sortedFamilyKeys(usedChef))
 }
 
+// Los respaldos comparten la red. Cada intento conserva su telemetría y
+// registra los cambios del chef antes de una posible espera.
+func (r *run) invokeWithNetworkRetry(ctx context.Context, role string, a Agent, req AgentRequest) (string, error) {
+	delays := [...]time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute}
+	after := r.o.NetworkAfter
+	if after == nil {
+		after = time.After
+	}
+	for attempt := 0; ; attempt++ {
+		var beforeFP string
+		if role == "chef" {
+			beforeFP = worktreeFingerprint(req.WorkDir)
+		}
+		out, err := r.invoke(ctx, role, a, req)
+		retry := errors.Is(err, ErrNetwork) && !errors.Is(err, ErrQuota) && attempt < len(delays)
+		if role == "chef" {
+			if errors.Is(err, ErrTimeout) || retry {
+				r.cleanOutOfScopeOnTimeout(req.WorkDir)
+			}
+			afterFP := worktreeFingerprint(req.WorkDir)
+			if err == nil || (beforeFP != "" && afterFP != "" && beforeFP != afterFP) {
+				r.recordChefFamily(a.Family())
+				if strings.TrimSpace(r.res.WorkItem) != "" {
+					_ = r.save()
+				}
+			}
+		}
+		if !retry {
+			return out, err
+		}
+		delay := delays[attempt]
+		r.logf("%s: red caída en %s; reintento %d de %d en %s", role, a.Name(), attempt+1, len(delays), delay)
+		select {
+		case <-ctx.Done():
+		case <-after(delay):
+		}
+		// Si ambos canales estaban listos, prevalece la cancelación.
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+	}
+}
+
 func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest) (string, error) {
 	r.logf("%s → %s", role, a.Name())
 	res, err := a.Run(ctx, req)
@@ -375,6 +408,8 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 		outcome = "quota"
 	case errors.Is(err, ErrTimeout):
 		outcome = "timeout"
+	case errors.Is(err, ErrNetwork):
+		outcome = "network"
 	case err != nil:
 		outcome = "error"
 	}
@@ -389,17 +424,23 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 	return res.Output, err
 }
 
-// finish convierte una cuota agotada o timeout en una pausa reanudable.
+// finish convierte los fallos de cuota, tiempo límite o red en pausas reanudables.
 func (r *run) finish(err error) (Result, error) {
-	if errors.Is(err, ErrQuota) || errors.Is(err, ErrTimeout) {
-		if r.res.Stage != StagePaused {
-			r.res.ResumeStage = r.res.Stage
-		}
-		r.res.Stage = StagePaused
-		r.res.Message = err.Error() + " — cuando se restablezca la cuota o quieras reintentar (o con un fallback en models.json): bf resume " + r.recordPath()
-		return r.res, r.save()
+	var when string
+	switch {
+	case errors.Is(err, ErrQuota), errors.Is(err, ErrTimeout):
+		when = "cuando se restablezca la cuota o quieras reintentar (o con un fallback en models.json)"
+	case errors.Is(err, ErrNetwork):
+		when = "cuando vuelva la red"
+	default:
+		return r.res, err
 	}
-	return r.res, err
+	if r.res.Stage != StagePaused {
+		r.res.ResumeStage = r.res.Stage
+	}
+	r.res.Stage = StagePaused
+	r.res.Message = err.Error() + " — " + when + ": bf resume " + r.recordPath()
+	return r.res, r.save()
 }
 
 func (r *run) skill(rel string) string {

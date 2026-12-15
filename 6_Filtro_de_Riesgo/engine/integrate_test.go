@@ -46,6 +46,56 @@ func head(t *testing.T, dir string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func TestIntegrationMarksReusedChecks(t *testing.T) {
+	t.Parallel()
+	checks, _, err := builder.RunChecks(t.TempDir(), []builder.CheckResult{
+		{Chunk: "uno", Command: "echo OK"},
+		{Chunk: "dos", Command: "echo OK"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := renderIntegration(Integration{Checks: checks})
+	if !strings.Contains(md, "- uno: `echo OK` → 0\n- dos: `echo OK` → 0 (reutilizado)\n") {
+		t.Fatalf("solo la repetición debe llevar la marca:\n%s", md)
+	}
+}
+
+func TestIntegrateReusesProjectCheckAcrossChunks(t *testing.T) {
+	t.Parallel()
+	task, _, target := cleared(t)
+	// La tarea y su chunk de integración ya verifican este archivo.
+	const cmd = "git ls-files --error-unmatch src/a.go"
+	in, err := Integrate(task, IntegrateOptions{Target: target, Tests: []string{cmd}, Now: now})
+	if err != nil || !in.Ready || !in.ChecksPassed {
+		t.Fatalf("integración: %+v, %v", in, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(task, "gate", "integration.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report Integration
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatal(err)
+	}
+	checks := report.Checks
+	if len(checks) != 3 || checks[0].Chunk != "proyecto" || checks[1].Chunk == checks[2].Chunk {
+		t.Fatalf("se esperaba el proyecto seguido de los dos chunks: %+v", checks)
+	}
+	for i, c := range checks {
+		if c.Command != cmd || c.ExitCode != 0 || c.Reused != (i > 0) {
+			t.Errorf("comprobación %d inesperada: %+v", i, c)
+		}
+	}
+	md, err := os.ReadFile(filepath.Join(task, "gate", "integration.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(md), " (reutilizado)") != 2 {
+		t.Fatalf("se esperaban dos comprobaciones reutilizadas:\n%s", md)
+	}
+}
+
 func TestIntegrateCleanAndApply(t *testing.T) {
 	t.Parallel()
 	task, repo, target := cleared(t)

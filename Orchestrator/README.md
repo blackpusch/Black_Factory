@@ -67,7 +67,7 @@ paquete con ID, ciclos, filtro de riesgo).
   `bf run` no cambia.
 - `effort` (codex, agy) fija el nivel de razonamiento.
 
-## Consumo, cuota y timeouts
+## Consumo, cuota, timeouts y caídas de red
 
 - Cada invocación usa el modo JSON de su CLI y registra en la telemetría de la
   factoría los tokens (entrada, salida, caché, razonamiento) y el coste en USD
@@ -80,6 +80,22 @@ paquete con ID, ciclos, filtro de riesgo).
   ese punto. Los motores no avanzan con una respuesta incompleta: un paso a medias
   se repite (el trabajo sin commit del chef queda en el worktree y gengis lo
   verifica en el siguiente `check`).
+- **Caída de red.** `bf` clasifica como `ErrNetwork` los errores del proveedor
+  que contienen `waiting for network`, `Can't reach the API server`,
+  `ENOTFOUND`, `ECONNRESET`, `ECONNREFUSED`, `EAI_AGAIN`, `Connection failed`,
+  `connection reset`, `request timed out`, `network is unreachable` o
+  `no such host`, sin distinguir mayúsculas. Si el mensaje también indica
+  cuota agotada, prevalece `ErrQuota`.
+  - Se reintenta con el **mismo agente**, sin pasar al respaldo. Las cinco
+    esperas son de 30, 60, 120, 240 y 480 segundos. Cancelar la ejecución
+    interrumpe la espera. Antes de cada reintento del chef se limpian los
+    cambios fuera de alcance y se conserva el trabajo permitido.
+  - Cada fallo de red registra `outcome: "network"` en la telemetría. El log
+    anuncia cada reintento con una línea como
+    `chef: red caída en codex; reintento 1 de 5 en 30s`.
+  - Si también falla el quinto reintento, la ejecución queda en `StagePaused`
+    (`paused-quota`) sin error. El mensaje indica cómo continuar desde la etapa
+    guardada con `cuando vuelva la red: bf resume <registro>`.
 - **Auto-formateo mecánico:** inmediatamente después de cada entrega del `chef` y
   antes de `gengis check`, `bf` ejecuta las reglas `formatters` congeladas en
   `build.json` sin shell y **solo** sobre archivos modificados o nuevos
@@ -136,7 +152,10 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   Si dos intentos consecutivos de un chunk repiten el **mismo fallo**, la tarea
   termina en `ABORT` y el mensaje final indica el motivo. La política compara
   las rutas fuera de alcance, los comandos fallidos, sus códigos de salida y
-  sus líneas de fallo, ignorando las duraciones finales. Si la huella cambia
+  sus líneas de fallo, ignorando las duraciones finales. Un comando entra en
+  la huella de R13 si `ExitCode != 0 && !TimedOut`. El texto de `TimeoutMarker`
+  en la salida no afecta a la comparación. Si una evidencia antigua carece
+  de `timed_out`, se considera que `TimedOut` es `false`. Si la huella cambia
   o está vacía, se reintenta con el feedback de QA mientras queden intentos.
   Al agotar los intentos, la tarea termina en `ABORT`.
 - **Paradas para una persona** (código de salida 3): spec ASDD pendiente de

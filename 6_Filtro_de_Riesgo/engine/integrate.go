@@ -409,11 +409,14 @@ func renderIntegration(in Integration) string {
 	if len(in.Checks) > 0 {
 		b.WriteString("\n## Comprobaciones sobre el resultado de la fusión\n\n")
 		for _, c := range in.Checks {
-			diag := ""
+			suffix := ""
 			if c.Diagnosis != "" {
-				diag = " (" + diagnosisLabel[c.Diagnosis] + ")"
+				suffix = " (" + diagnosisLabel[c.Diagnosis] + ")"
 			}
-			fmt.Fprintf(&b, "- %s: `%s` → %d%s\n", c.Chunk, c.Command, c.ExitCode, diag)
+			if c.Reused {
+				suffix += " (reutilizado)"
+			}
+			fmt.Fprintf(&b, "- %s: `%s` → %d%s\n", c.Chunk, c.Command, c.ExitCode, suffix)
 			if c.DiagnosisNote != "" {
 				fmt.Fprintf(&b, "  - %s\n", strings.ReplaceAll(c.DiagnosisNote, "`", "'"))
 			}

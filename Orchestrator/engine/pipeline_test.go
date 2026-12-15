@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	approver "blackfactory/approver"
@@ -757,6 +758,141 @@ func TestAgyRejectsOversizedPrompt(t *testing.T) {
 	}
 	if agyMaxPrompt("windows") >= 32_767 {
 		t.Fatal("en Windows el tope debe quedar por debajo de 32 767 caracteres")
+	}
+}
+
+func TestNetworkRetriesSameAgent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		fails int
+		stage string
+		waits []time.Duration
+	}{
+		{"recupera", 2, StageConsulta, []time.Duration{30 * time.Second, time.Minute}},
+		{"pausa", 6, StagePaused, []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, vault, work := setup(t)
+			agents, _ := mockFactory(t, "CONSULTA", false)
+			intake := agents["intake"].(MockAgent)
+			calls := 0
+			agents["intake"] = MockAgent{ID: "principal", Fn: func(req AgentRequest) (string, error) {
+				calls++
+				if tc.stage == StagePaused || calls <= tc.fails {
+					return "", fmt.Errorf("proveedor: %w", ErrNetwork)
+				}
+				return intake.Fn(req)
+			}}
+			var log bytes.Buffer
+			o := opts(repo, vault, work, agents, &log)
+			o.Fallbacks = map[string]Agent{"intake": MockAgent{ID: "respaldo", Fn: func(AgentRequest) (string, error) {
+				t.Fatal("una caída de red no debe activar el respaldo")
+				return "", nil
+			}}}
+			var waits []time.Duration
+			ready := make(chan time.Time)
+			close(ready)
+			o.NetworkAfter = func(d time.Duration) <-chan time.Time {
+				waits = append(waits, d)
+				return ready
+			}
+			res, err := Run(context.Background(), o)
+			if err != nil || res.Stage != tc.stage || calls != len(tc.waits)+1 || !slices.Equal(waits, tc.waits) {
+				t.Fatalf("resultado=%+v error=%v llamadas=%d esperas=%v\n%s", res, err, calls, waits, log.String())
+			}
+			var retries []string
+			for _, line := range strings.Split(log.String(), "\n") {
+				if strings.Contains(line, "reintento") {
+					retries = append(retries, line)
+				}
+			}
+			if len(retries) != len(tc.waits) {
+				t.Fatalf("líneas de reintento inesperadas:\n%s", log.String())
+			}
+			for i, d := range tc.waits {
+				want := fmt.Sprintf("[bf] intake: red caída en mock:principal; reintento %d de 5 en %s", i+1, d)
+				if retries[i] != want {
+					t.Errorf("esperaba %q, recibí %q", want, retries[i])
+				}
+			}
+			events, err := os.ReadFile(o.Telemetry)
+			if err != nil || strings.Count(string(events), `"outcome":"network"`) != tc.fails {
+				t.Fatalf("telemetría de red incorrecta: %v\n%s", err, events)
+			}
+			if tc.stage == StagePaused {
+				path := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+				if res.ResumeStage != StageIntake || !strings.HasSuffix(res.Message, "cuando vuelva la red: bf resume "+path) {
+					t.Fatalf("pausa incorrecta: %+v", res)
+				}
+				agents["intake"] = intake
+				if resumed, err := Resume(context.Background(), o, path); err != nil || resumed.Stage != StageConsulta {
+					t.Fatalf("no se pudo reanudar: %+v %v", resumed, err)
+				}
+			}
+		})
+	}
+}
+
+func TestNetworkWaitCancellation(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var log bytes.Buffer
+		calls := 0
+		agent := MockAgent{ID: "sin-red", Fn: func(AgentRequest) (string, error) {
+			calls++
+			return "", ErrNetwork
+		}}
+		r := run{o: Options{Agents: map[string]Agent{"spec": agent}, Now: time.Now, Log: &log}}
+		start := time.Now()
+		time.AfterFunc(time.Second, cancel)
+		_, err := r.agent(ctx, "spec", AgentRequest{})
+		if !errors.Is(err, context.Canceled) || calls != 1 || time.Since(start) != time.Second {
+			t.Fatalf("cancelación: %v, llamadas=%d, duración=%s", err, calls, time.Since(start))
+		}
+	})
+}
+
+func TestNetworkRetryCleansChefWorktree(t *testing.T) {
+	t.Parallel()
+	repo, _, task := setup(t)
+	store := ring.FileStore{Path: filepath.Join(task, ".ring", "state.json")}
+	state := ring.State{Scope: ring.Scope{CanModify: []string{"src/a.txt"}}, Chunks: []ring.Chunk{{ID: "01"}}}
+	if err := store.Save(&state); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(repo, "src", "a.txt")
+	outside := filepath.Join(repo, "fuera.txt")
+	calls := 0
+	chef := MockAgent{ID: "chef", Fn: func(AgentRequest) (string, error) {
+		calls++
+		if calls > 1 {
+			if _, err := os.Stat(outside); !os.IsNotExist(err) {
+				t.Fatalf("intento %d: quedó un archivo fuera de alcance", calls)
+			}
+			if got, err := os.ReadFile(inside); err != nil || string(got) != "parcial" {
+				t.Fatalf("intento %d: se perdió el trabajo permitido: %q %v", calls, got, err)
+			}
+		}
+		if calls == 3 {
+			return "hecho", nil
+		}
+		for _, path := range []string{inside, outside} {
+			if err := os.WriteFile(path, []byte("parcial"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return "", ErrNetwork
+	}}
+	var log bytes.Buffer
+	r := run{res: Result{TaskDir: task}, o: Options{
+		Agents: map[string]Agent{"chef": chef}, Now: time.Now, Log: &log,
+		NetworkAfter: func(time.Duration) <-chan time.Time { return time.After(0) },
+	}}
+	if out, err := r.agent(context.Background(), "chef", AgentRequest{WorkDir: repo, Edit: true}); err != nil || out != "hecho" {
+		t.Fatalf("chef: %q %v", out, err)
 	}
 }
 

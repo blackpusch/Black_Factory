@@ -50,8 +50,33 @@ func TestFailureFingerprint(t *testing.T) {
 	}
 }
 
+func TestAutoRetryUsesTimedOut(t *testing.T) {
+	const marker = ring.TimeoutMarker + ": context deadline exceeded]"
+	for _, tc := range []struct {
+		name     string
+		ev       ring.Evidence
+		decision string
+		repeated bool
+	}{
+		{"aviso impreso por el comando", ring.Evidence{Command: "go test", ExitCode: 1, Output: marker}, "ABORT", true},
+		{"evidencia antigua sin TimedOut", ring.Evidence{Command: "go test", ExitCode: -1, Output: marker}, "ABORT", true},
+		{"tiempo límite sin aviso", ring.Evidence{Command: "go test", ExitCode: -1, TimedOut: true}, "RETRY_CHUNK", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := ring.Attempt{N: 1, Evidence: []ring.Evidence{tc.ev}}
+			second := ring.Attempt{N: 2, Evidence: []ring.Evidence{tc.ev}}
+			r := run{o: Options{AutoDecide: true}}
+			answer, err := r.decide(ring.Chunk{Attempts: []ring.Attempt{first, second}}, second, 3)
+			decision, note, _ := strings.Cut(answer, "\n")
+			if err != nil || decision != tc.decision || strings.Contains(note, "mismo fallo") != tc.repeated {
+				t.Fatalf("decide = %q, %v; se esperaba %s, mismo fallo = %v", answer, err, tc.decision, tc.repeated)
+			}
+		})
+	}
+}
+
 func TestAutoRetryIgnoresTimeouts(t *testing.T) {
-	timeout := ring.Evidence{Command: "go test", ExitCode: -1, Output: "iniciando pruebas\n" + ring.TimeoutMarker + ": context deadline exceeded]"}
+	timeout := ring.Evidence{Command: "go test", ExitCode: -1, TimedOut: true, Output: "iniciando pruebas\n" + ring.TimeoutMarker + ": context deadline exceeded]"}
 	interrupted := ring.Evidence{Command: "go test", ExitCode: -1, Output: "iniciando pruebas\n"}
 	failed := ring.Evidence{Command: "go vet", ExitCode: 1, Failures: []string{"error de compilación"}}
 	for _, tc := range []struct {
@@ -89,6 +114,7 @@ func TestTimeoutBreaksRepeatedFailureSequence(t *testing.T) {
 	failure := ring.Evidence{Command: "go test", ExitCode: 1, Failures: []string{"--- FAIL: TestA"}}
 	timeout := failure
 	timeout.ExitCode = -1
+	timeout.TimedOut = true
 	timeout.Output = "--- FAIL: TestA\n" + ring.TimeoutMarker + ": context deadline exceeded]"
 
 	// Aunque la suite ya imprimió el mismo fallo, el intento interrumpido
@@ -146,7 +172,7 @@ func TestRetryAfterLoadingMixedQAResults(t *testing.T) {
 	// intento anterior otro comando se interrumpiera con fallos parciales.
 	failed := ring.Evidence{Command: "go vet", ExitCode: 1, Failures: []string{"error de compilación"}}
 	timeout := ring.Evidence{
-		Command: "go test", ExitCode: -1, Truncated: true,
+		Command: "go test", ExitCode: -1, TimedOut: true, Truncated: true,
 		Output:   "...\n" + ring.TimeoutMarker + ": context deadline exceeded]",
 		Failures: []string{"--- FAIL: TestParcial"},
 	}

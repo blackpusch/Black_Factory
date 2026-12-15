@@ -27,7 +27,7 @@ func normalizedFailures(ev ring.Evidence) []string {
 }
 
 func comparableFailure(ev ring.Evidence) bool {
-	return ev.ExitCode != 0 && !strings.Contains(ev.Output, ring.TimeoutMarker)
+	return ev.ExitCode != 0 && !ev.TimedOut
 }
 
 // failureFingerprint devuelve "" cuando QA no dejó evidencia que comparar.

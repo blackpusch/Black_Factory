@@ -26,6 +26,36 @@ func TestShellRunnerTimeoutMarker(t *testing.T) {
 	}
 }
 
+func TestShellRunnerTimedOut(t *testing.T) {
+	slow := "exec sleep 2"
+	printMarker := "echo '" + TimeoutMarker + "' && exit 1"
+	if runtime.GOOS == "windows" {
+		slow = "ping -n 3 127.0.0.1"
+		printMarker = "chcp 65001 >nul && echo " + TimeoutMarker + " && exit /b 1"
+	}
+	for _, tc := range []struct {
+		name     string
+		command  string
+		timeout  time.Duration
+		exitCode int
+		timedOut bool
+	}{
+		{"vence el límite", slow, 100 * time.Millisecond, -1, true},
+		{"el comando imprime el aviso", printMarker, 5 * time.Second, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := ShellRunner{Timeout: tc.timeout}
+			ev, err := r.Run(t.Context(), tc.command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ev.TimedOut != tc.timedOut || ev.ExitCode != tc.exitCode || !strings.Contains(ev.Output, TimeoutMarker) {
+				t.Fatalf("se esperaba TimedOut=%v, código %d y el aviso en la salida, se obtuvo %+v", tc.timedOut, tc.exitCode, ev)
+			}
+		})
+	}
+}
+
 func TestQATimeout(t *testing.T) {
 	if QATimeout != 15*time.Minute {
 		t.Fatalf("QATimeout = %v, se esperaban 15 minutos", QATimeout)

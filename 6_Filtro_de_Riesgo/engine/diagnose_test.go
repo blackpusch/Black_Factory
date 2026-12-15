@@ -12,6 +12,47 @@ import (
 	builder "blackfactory/builder"
 )
 
+func TestDiagnoseFailuresReusesProjectDiagnosis(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-q", "-b", "main")
+	runGit(t, repo, "config", "user.email", "t@t")
+	runGit(t, repo, "config", "user.name", "t")
+	runGit(t, repo, "config", "commit.gpgsign", "false")
+	commitOnTarget(t, repo, map[string]string{"prueba": "TestBase\n"})
+	base := head(t, repo)
+	commitOnTarget(t, repo, map[string]string{"prueba": "TestCambio\n"})
+
+	counter := filepath.Join(t.TempDir(), "contador")
+	cmd := "cat prueba >> '" + counter + "'; echo \"--- FAIL: $(cat prueba)\"; exit 1"
+	checks := []builder.CheckResult{
+		{Chunk: "proyecto", Command: cmd, ExitCode: 1},
+		{Chunk: "uno", Command: " " + cmd + "\t", ExitCode: 1},
+		{Chunk: "dos", Command: cmd, ExitCode: 1},
+	}
+	if err := diagnoseFailures(repo, head(t, repo), base, checks); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(runs) != "TestCambio\nTestBase\n" {
+		t.Fatalf("esperaba una ejecución por copia limpia, obtuve %q", runs)
+	}
+	if checks[0].Diagnosis != DiagRegression || !strings.Contains(checks[0].DiagnosisNote, "TestCambio") {
+		t.Fatalf("diagnóstico del proyecto inesperado: %+v", checks[0])
+	}
+	for _, c := range checks[1:] {
+		if c.Diagnosis != checks[0].Diagnosis || c.DiagnosisNote != checks[0].DiagnosisNote {
+			t.Errorf("diagnóstico distinto en %s: %+v", c.Chunk, c)
+		}
+	}
+}
+
 // Con líneas de fallo truncadas, la comparación no puede descartar lo que no se capturó.
 func TestCompareFailuresWithTruncatedEvidence(t *testing.T) {
 	t.Parallel()
