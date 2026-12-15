@@ -32,6 +32,7 @@ hasta el código que la hace cumplir.
 | BCSX-R15 | Familias distintas para constructor y revisores | Orchestrator M1 |
 | BCSX-R16 | Banco de trampas y señuelos | AM9 |
 | BCSX-R17 | Guardia del núcleo | AM11c |
+| BCSX-R18 | Firma de la aprobación con la llave de la Mac | Hoja de ruta, punto 2 (manual) |
 
 ## Cómo se cambia una regla
 

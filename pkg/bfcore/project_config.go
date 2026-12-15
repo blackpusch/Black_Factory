@@ -39,6 +39,12 @@ type ProjectConfig struct {
 	// repositorios con codigo de empresa no lo declaran). Solo cuenta el valor
 	// del commit base; ninguna bandera de la CLI lo cambia.
 	FreeProviders bool `json:"free_providers,omitempty"`
+
+	// ApproverKeys son las claves públicas (P-256, DER SubjectPublicKeyInfo en
+	// base64, las que escribe bf-llave) que firman las aprobaciones HITL de
+	// gate approve. Si hay alguna, una aprobación sin firma válida de una de
+	// ellas no vale. Solo cuenta el valor del commit base.
+	ApproverKeys []string `json:"approver_keys,omitempty"`
 }
 
 // Niveles de riesgo por ruta declarables en ProjectConfig.Levels.
@@ -146,6 +152,13 @@ func normalizeAndValidateProjectConfig(cfg ProjectConfig) (ProjectConfig, error)
 	out := ProjectConfig{
 		Maturity:      strings.TrimSpace(cfg.Maturity),
 		FreeProviders: cfg.FreeProviders,
+	}
+	for _, k := range cfg.ApproverKeys {
+		k = strings.TrimSpace(k)
+		if _, err := ParseApproverKey(k); err != nil {
+			return ProjectConfig{}, err
+		}
+		out.ApproverKeys = append(out.ApproverKeys, k)
 	}
 	if out.Maturity != "" {
 		if err := ValidateMaturity(out.Maturity); err != nil {
@@ -319,11 +332,12 @@ func LoadProjectConfigFromGit(repo, ref string) (ProjectConfig, error) {
 // Si ninguno define Maturity, fija MaturityProd ("prod"). Levels se toma siempre de base
 // (el archivo) y nunca de overrides. Valida la configuracion resultante.
 func MergeProjectConfig(base, overrides ProjectConfig) (ProjectConfig, error) {
-	// FreeProviders y Levels salen siempre de la base: no hay override.
+	// FreeProviders, ApproverKeys y Levels salen siempre de la base: no hay override.
 	merged := ProjectConfig{
 		Maturity:      strings.TrimSpace(base.Maturity),
 		Levels:        cloneLevels(base.Levels),
 		FreeProviders: base.FreeProviders,
+		ApproverKeys:  append([]string(nil), base.ApproverKeys...),
 	}
 	if ov := strings.TrimSpace(overrides.Maturity); ov != "" {
 		merged.Maturity = ov

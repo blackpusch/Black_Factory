@@ -1,7 +1,7 @@
 // Comando gate: CLI del equipo 6_Filtro_de_Riesgo de Black Factory.
 //
 //	gate check <dir-tarea> [--hitl "motivo"]... [--json]
-//	gate approve <dir-tarea> --by "<persona>" [--resume]   (solo en una terminal interactiva)
+//	gate approve <dir-tarea> --by "<persona>" [--resume] [--llave <archivo>]   (solo en una terminal interactiva)
 //	gate status <dir-tarea> [--json]
 //	gate integrate <dir-tarea> --target <rama> [--test "cmd"]... [--apply] [--json]
 //	gate bench --repo <ruta> --vault <ruta> --project <nombre> [--config-ref <ref>] [--max <n>] [--json]
@@ -51,13 +51,15 @@ type env struct {
 	isTTY       bool
 	executable  func() (string, error)
 	resume      func(bf, record string) int
+	// sign firma msg con el ayudante bf-llave y la llave keyFile (Touch ID).
+	sign func(helper, keyFile string, msg []byte) (string, error)
 }
 
 func main() {
 	info, _ := os.Stdin.Stat()
 	os.Exit(run(os.Args[1:], env{in: os.Stdin, out: os.Stdout, errOut: os.Stderr, now: time.Now,
 		isTTY:      info != nil && info.Mode()&os.ModeCharDevice != 0,
-		executable: os.Executable, resume: resumeBF}))
+		executable: os.Executable, resume: resumeBF, sign: signWithKey}))
 }
 
 func run(args []string, e env) int {
@@ -170,13 +172,14 @@ func cmdCheck(args []string, e env) int {
 
 // BCSX-R14: Aprobación humana presencial
 func cmdApprove(args []string, e env) int {
-	flags, pos := splitArgs(args, map[string]bool{"by": true})
+	flags, pos := splitArgs(args, map[string]bool{"by": true, "llave": true})
 	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
 	fs.SetOutput(e.errOut)
 	by := fs.String("by", "", "persona que aprueba")
 	resume := fs.Bool("resume", false, "reanudar con bf tras la aprobación")
+	keyFile := fs.String("llave", "", "archivo de la llave de bf-llave (por defecto ~/.blackfactory/llave/aprobador.llave)")
 	if err := fs.Parse(flags); err != nil || len(pos) != 1 || strings.TrimSpace(*by) == "" {
-		fmt.Fprintln(e.errOut, `uso: gate approve <dir-tarea> --by "<persona>" [--resume]`)
+		fmt.Fprintln(e.errOut, `uso: gate approve <dir-tarea> --by "<persona>" [--resume] [--llave <archivo>]`)
 		return exitUsage
 	}
 	if !e.isTTY {
@@ -203,8 +206,25 @@ func cmdApprove(args []string, e env) int {
 		fmt.Fprintln(e.errOut, "error:", err)
 		return exitError
 	}
+	keys, err := riskgate.ApproverKeys(pos[0], st.Result)
+	if err != nil {
+		fmt.Fprintln(e.errOut, "error:", err)
+		return exitError
+	}
+	var signer riskgate.Signer
+	if len(keys) > 0 {
+		helper, kf, err := llavePaths(e.executable, *keyFile)
+		if err != nil {
+			fmt.Fprintln(e.errOut, "error:", err)
+			return exitError
+		}
+		signer = func(msg []byte) (string, error) { return e.sign(helper, kf, msg) }
+	}
 	printResult(e.out, pos[0], st.Result)
 	fmt.Fprintf(e.out, "Vas a aprobar la integración de %s (commit %s) como %q.\n", st.Result.Branch, st.Result.Head, *by)
+	if signer != nil {
+		fmt.Fprintln(e.out, "La aprobación se firma con la llave de la Mac: tras confirmar, pon el dedo en Touch ID.")
+	}
 	if *resume {
 		fmt.Fprintf(e.out, "Después se reanudará: bf resume %s\n", record)
 	}
@@ -214,12 +234,16 @@ func cmdApprove(args []string, e env) int {
 		fmt.Fprintln(e.errOut, "cancelado: no se escribió «aprobar»")
 		return exitError
 	}
-	a, err := riskgate.Approve(pos[0], *by, st.Result, e.now())
+	a, err := riskgate.ApproveSigned(pos[0], *by, st.Result, e.now(), signer)
 	if err != nil {
 		fmt.Fprintln(e.errOut, "error:", err)
 		return exitError
 	}
-	fmt.Fprintf(e.out, "aprobado por %s (commit %s)\n", a.By, a.Head)
+	if a.Signature != "" {
+		fmt.Fprintf(e.out, "aprobado por %s (commit %s), firmado con la llave %s\n", a.By, a.Head, a.KeyID)
+	} else {
+		fmt.Fprintf(e.out, "aprobado por %s (commit %s)\n", a.By, a.Head)
+	}
 	if *resume {
 		fmt.Fprintf(e.out, "reanudando: %s resume %s\n", bf, record)
 		return e.resume(bf, record)
@@ -288,6 +312,45 @@ func findBF(executable func() (string, error)) (string, error) {
 	return bf, nil
 }
 
+// BCSX-R18: Firma de la aprobación con la llave de la Mac
+
+// llavePaths localiza el ayudante bf-llave (junto al ejecutable de gate) y el
+// archivo de la llave (--llave o ~/.blackfactory/llave/aprobador.llave).
+func llavePaths(executable func() (string, error), keyFile string) (string, string, error) {
+	gate, err := executable()
+	if err == nil {
+		gate, err = filepath.EvalSymlinks(gate)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("no se pudo localizar gate: %w", err)
+	}
+	helper := filepath.Join(filepath.Dir(gate), "bf-llave")
+	if _, err := os.Stat(helper); err != nil {
+		return "", "", fmt.Errorf("el repositorio exige firmar con la llave de la Mac y falta %s (compílalo: swiftc -O 6_Filtro_de_Riesgo/llave/main.swift -o 6_Filtro_de_Riesgo/bf-llave)", helper)
+	}
+	if strings.TrimSpace(keyFile) == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", "", fmt.Errorf("no se pudo localizar la llave: %w", err)
+		}
+		keyFile = filepath.Join(home, ".blackfactory", "llave", "aprobador.llave")
+	}
+	return helper, keyFile, nil
+}
+
+// signWithKey ejecuta bf-llave firmar con el mensaje por stdin; el aviso de
+// Touch ID lo muestra macOS y los errores del ayudante van a la terminal.
+func signWithKey(helper, keyFile string, msg []byte) (string, error) {
+	cmd := exec.Command(helper, "firmar", keyFile)
+	cmd.Stdin = bytes.NewReader(msg)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("bf-llave: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 func resumeBF(bf, record string) int {
 	cmd := exec.Command(bf, "resume", record)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -325,6 +388,8 @@ func cmdStatus(args []string, e env) int {
 			fmt.Fprintln(e.out, "  puede integrarse por la vía rápida")
 		case st.Cleared:
 			fmt.Fprintf(e.out, "  aprobado por %s: puede integrarse (PR)\n", st.Approval.By)
+		case st.SignatureError != "":
+			fmt.Fprintf(e.out, "  aprobación sin validez: %s (repite gate approve)\n", st.SignatureError)
 		default:
 			fmt.Fprintln(e.out, "  pendiente de aprobación humana (gate approve)")
 		}
