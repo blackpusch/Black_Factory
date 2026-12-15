@@ -46,6 +46,61 @@ func head(t *testing.T, dir string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func TestGitCCleanStatusWithAutoCRLF(t *testing.T) {
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-q")
+	runGit(t, repo, "config", "user.name", "t")
+	runGit(t, repo, "config", "user.email", "t@t")
+	runGit(t, repo, "config", "commit.gpgsign", "false")
+	runGit(t, repo, "config", "core.autocrlf", "true")
+	runGit(t, repo, "config", "core.safecrlf", "warn")
+	commitOnTarget(t, repo, map[string]string{"archivo.txt": "texto\n"})
+
+	// Fuerza texto en stderr incluso si status usa el índice y omite el aviso de CRLF.
+	t.Setenv("GIT_TRACE", "1")
+	if out, err := gitC(repo, "status", "--porcelain"); err != nil || out != "" {
+		t.Fatalf("status de un worktree limpio: %q, %v", out, err)
+	}
+}
+
+func TestGitCErrorIncludesStderr(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "directorio-inexistente")
+	out, err := gitC(dir, "status")
+	if err == nil || !strings.Contains(err.Error(), "directorio-inexistente") || out != "" {
+		t.Fatalf("el diagnóstico de git debe aparecer solo en el error: salida=%q, error=%v", out, err)
+	}
+}
+
+func TestRunInCleanWorktreePreservesGitDiagnostics(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-q")
+	const missing = "revision-inexistente"
+	_, err := runInCleanWorktree(repo, missing, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("falta el diagnóstico de Git sobre %q al crear el worktree: %v", missing, err)
+	}
+}
+
+func TestAdvancePreservesGitDiagnostics(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-q", "-b", "activa")
+	runGit(t, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--no-gpg-sign", "--allow-empty", "-qm", "base")
+	runGit(t, repo, "branch", "inactiva")
+	old := head(t, repo)
+
+	// La rama activa usa merge --ff-only y la otra usa update-ref.
+	// Solo el diagnóstico de Git identifica la revisión que falta.
+	const missing = "revision-inexistente"
+	for _, target := range []string{"activa", "inactiva"} {
+		if err := advance(repo, target, old, missing); err == nil || !strings.Contains(err.Error(), missing) {
+			t.Errorf("rama %s: falta el diagnóstico de Git sobre %q: %v", target, missing, err)
+		}
+	}
+}
+
 func TestIntegrationMarksReusedChecks(t *testing.T) {
 	t.Parallel()
 	checks, _, err := builder.RunChecks(t.TempDir(), []builder.CheckResult{

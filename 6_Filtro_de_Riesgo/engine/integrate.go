@@ -1,6 +1,7 @@
 package riskgate
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,7 +54,17 @@ type IntegrateOptions struct {
 var ErrNotCleared = errors.New("el filtro no permite integrar: gate status no está despejado (HITL pendiente de aprobación humana)")
 
 func gitC(dir string, args ...string) (string, error) {
-	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil && stderr.Len() > 0 {
+		err = fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	// runInCleanWorktree usa el primer valor para informar del fallo de worktree add.
+	if err != nil && len(args) >= 2 && args[0] == "worktree" && args[1] == "add" {
+		return err.Error(), err
+	}
 	return strings.TrimSpace(string(out)), err
 }
 
@@ -112,7 +123,7 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 		return fail(fmt.Errorf("la rama destino %q no existe en %s", o.Target, man.Repo))
 	}
 	if in.MergeBase, err = gitC(man.Repo, "merge-base", in.ReviewedHead, in.TargetCommit); err != nil {
-		return fail(fmt.Errorf("sin historia común entre la rama revisada y %s: %s", o.Target, in.MergeBase))
+		return fail(fmt.Errorf("sin historia común entre la rama revisada y %s: %w", o.Target, err))
 	}
 	if in.MergeBase == in.ReviewedHead || squashedBefore(taskDir, man.Repo, in) {
 		in.AlreadyMerged, in.Ready = true, true
@@ -145,8 +156,8 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 		return fail(err)
 	}
 	os.Remove(tmp) // git worktree add crea el directorio
-	if out, err := gitC(man.Repo, "worktree", "add", "-q", "--detach", tmp, in.TargetCommit); err != nil {
-		return fail(fmt.Errorf("no se pudo crear el worktree de integración: %s", out))
+	if _, err := gitC(man.Repo, "worktree", "add", "-q", "--detach", tmp, in.TargetCommit); err != nil {
+		return fail(fmt.Errorf("no se pudo crear el worktree de integración: %w", err))
 	}
 	cleanup := func() {
 		gitC(man.Repo, "worktree", "remove", "--force", tmp)
@@ -176,7 +187,8 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 	if out, err := gitC(tmp, mergeArgs...); err != nil {
 		gitC(tmp, "merge", "--abort")
 		gitC(tmp, "reset", "-q", "--merge") // un squash a medias no deja merge que abortar
-		in.Conflict = out
+		// Git también enumera los archivos en conflicto por stdout.
+		in.Conflict = strings.TrimSpace(out + "\n" + err.Error())
 		in.Actions = append(in.Actions, fmt.Sprintf("conflicto al fusionar con %s: una persona debe resolverlo en la rama de la tarea (merge de %s en el worktree), y repetir build reverify, review packet, el panel, cycle decide y gate check", o.Target, o.Target))
 		return in, save(taskDir, in)
 	}
@@ -185,16 +197,16 @@ func Integrate(taskDir string, o IntegrateOptions) (Integration, error) {
 	// Con --keep-history y el revisado ya contenido no hay MERGE_HEAD ni commit.
 	commitArgs := []string{"commit", "-q", "--allow-empty", "-m", msg, "--trailer", WorkItemTrailer + ": " + wi}
 	if _, mergeErr := gitC(tmp, "rev-parse", "-q", "--verify", "MERGE_HEAD"); !o.KeepHistory || mergeErr == nil {
-		if out, err := gitC(tmp, commitArgs...); err != nil {
-			return fail(fmt.Errorf("no se pudo crear el commit de integración: %s", out))
+		if _, err := gitC(tmp, commitArgs...); err != nil {
+			return fail(fmt.Errorf("no se pudo crear el commit de integración: %w", err))
 		}
 	}
 	if in.MergeCommit, err = gitC(tmp, "rev-parse", "HEAD"); err != nil {
 		return fail(err)
 	}
 	slug := filepath.Base(filepath.Clean(taskDir))
-	if out, err := gitC(man.Repo, "update-ref", "refs/blackfactory/integration/"+slug, in.MergeCommit); err != nil {
-		return fail(fmt.Errorf("no se pudo guardar el commit de integración: %s", out))
+	if _, err := gitC(man.Repo, "update-ref", "refs/blackfactory/integration/"+slug, in.MergeCommit); err != nil {
+		return fail(fmt.Errorf("no se pudo guardar el commit de integración: %w", err))
 	}
 
 	chunkChecks, err := builder.VerifyCommands(taskDir)
@@ -355,8 +367,8 @@ func advance(repo, target, old, next string) error {
 		}
 	}
 	if wt == "" {
-		if out, err := gitC(repo, "update-ref", "refs/heads/"+target, next, old); err != nil {
-			return fmt.Errorf("%s cambió durante la integración (o no se pudo actualizar): %s; repite gate integrate", target, out)
+		if _, err := gitC(repo, "update-ref", "refs/heads/"+target, next, old); err != nil {
+			return fmt.Errorf("%s cambió durante la integración (o no se pudo actualizar): %w; repite gate integrate", target, err)
 		}
 		return nil
 	}
@@ -366,8 +378,8 @@ func advance(repo, target, old, next string) error {
 	if h, _ := gitC(wt, "rev-parse", "HEAD"); h != old {
 		return fmt.Errorf("%s cambió durante la integración: repite gate integrate", target)
 	}
-	if out, err := gitC(wt, "merge", "--ff-only", "-q", next); err != nil {
-		return fmt.Errorf("no se pudo avanzar %s: %s", target, out)
+	if _, err := gitC(wt, "merge", "--ff-only", "-q", next); err != nil {
+		return fmt.Errorf("no se pudo avanzar %s: %w", target, err)
 	}
 	return nil
 }

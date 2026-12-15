@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -264,6 +265,13 @@ func runRecord(task string) (string, error) {
 	return path, nil
 }
 
+func bfExecutableName(goos string) string {
+	if goos == "windows" {
+		return "bf.exe"
+	}
+	return "bf"
+}
+
 func findBF(executable func() (string, error)) (string, error) {
 	gate, err := executable()
 	if err != nil {
@@ -273,7 +281,7 @@ func findBF(executable func() (string, error)) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("no se pudo resolver la ruta de gate: %w", err)
 	}
-	bf := filepath.Join(filepath.Dir(gate), "..", "Orchestrator", "bf")
+	bf := filepath.Join(filepath.Dir(gate), "..", "Orchestrator", bfExecutableName(runtime.GOOS))
 	if _, err := exec.LookPath(bf); err != nil {
 		return "", fmt.Errorf("no se encontró un bf ejecutable en %s: %w", bf, err)
 	}

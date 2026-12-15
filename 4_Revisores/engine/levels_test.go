@@ -139,6 +139,38 @@ func TestSoftReasonsG4(t *testing.T) {
 	}
 }
 
+func TestLevelsWithAutoCRLF(t *testing.T) {
+	t.Parallel()
+	const file = ".blackfactory.json"
+	task, wt := fixtureWithBase(t, map[string]string{
+		file: `{"levels":{"C":[".blackfactory.json"]}}` + "\n",
+	}, nil)
+	runGit(t, wt, "config", "core.autocrlf", "true")
+	runGit(t, wt, "config", "core.safecrlf", "warn")
+	// El aviso de conversión de LF a CRLF no debe prefijar la ruta en git diff -z.
+	if err := os.WriteFile(filepath.Join(wt, file), []byte(`{"levels":{"A":[".blackfactory.json"]}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Compute(task, emptyVault(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Tier != 2 || !containsReason(p.TierReasons, "instrucciones o configuración del arnés de agentes: "+file) {
+		t.Errorf("falta el motivo del arnés: tier=%d, motivos=%v", p.Tier, p.TierReasons)
+	}
+	if p.Level != "C" || !reflect.DeepEqual(p.LevelFiles, map[string][]string{"C": {file}}) {
+		t.Errorf("debe conservar el nivel de la base: %q %v", p.Level, p.LevelFiles)
+	}
+}
+
+func TestGitErrorIncludesStderr(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "directorio-inexistente")
+	if _, err := git(dir, "status"); err == nil || !strings.Contains(err.Error(), "directorio-inexistente") {
+		t.Fatalf("falta el diagnóstico de git sobre el directorio: %v", err)
+	}
+}
+
 // Los niveles de un repo git temporal se leen del commit base: el
 // .blackfactory.json del árbol de la tarea no cambia el nivel.
 func TestLevelsFromBaseCommitInTempRepo(t *testing.T) {

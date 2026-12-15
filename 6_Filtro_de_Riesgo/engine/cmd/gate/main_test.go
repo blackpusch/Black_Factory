@@ -87,6 +87,40 @@ func pendingHITL(t *testing.T) string {
 	return b.TaskDir
 }
 
+func TestBFExecutableName(t *testing.T) {
+	for _, tc := range []struct{ goos, want string }{
+		{"windows", "bf.exe"},
+		{"linux", "bf"},
+		{"darwin", "bf"},
+	} {
+		if got := bfExecutableName(tc.goos); got != tc.want {
+			t.Errorf("bfExecutableName(%q) = %q, quiero %q", tc.goos, got, tc.want)
+		}
+	}
+}
+
+func fakeGateAndBF(t *testing.T, root string, executableBF bool) (gate, bf string) {
+	t.Helper()
+	writeT(t, root, "6_Filtro_de_Riesgo/gate", "")
+	gate = filepath.Join(root, "6_Filtro_de_Riesgo", "gate")
+	name := bfExecutableName(runtime.GOOS)
+	bf = filepath.Join(root, "Orchestrator", name)
+	if !executableBF && runtime.GOOS == "windows" {
+		// En Windows chmod no quita el permiso de ejecución. LookPath rechaza un directorio.
+		if err := os.MkdirAll(bf, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return gate, bf
+	}
+	writeT(t, root, "Orchestrator/"+name, "")
+	if executableBF {
+		if err := os.Chmod(bf, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return gate, bf
+}
+
 func TestApproveResume(t *testing.T) {
 	t.Parallel()
 	for _, want := range []int{0, 3} {
@@ -96,14 +130,9 @@ func TestApproveResume(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			writeT(t, root, "6_Filtro_de_Riesgo/gate", "")
+			gate, bf := fakeGateAndBF(t, root, true)
 			link := filepath.Join(root, "gate")
-			if err := os.Symlink(filepath.Join(root, "6_Filtro_de_Riesgo", "gate"), link); err != nil {
-				t.Fatal(err)
-			}
-			bf := filepath.Join(root, "Orchestrator", "bf")
-			writeT(t, root, "Orchestrator/bf", "")
-			if err := os.Chmod(bf, 0o755); err != nil {
+			if err := os.Symlink(gate, link); err != nil {
 				t.Fatal(err)
 			}
 			record := filepath.Join(root, "runs", "WI con espacios.json")
@@ -138,19 +167,13 @@ func TestApproveResume(t *testing.T) {
 }
 
 func TestApproveResumeRejectsInvalidInput(t *testing.T) {
-	t.Parallel()
 	task := pendingHITL(t)
 	root := t.TempDir()
-	gate := filepath.Join(root, "6_Filtro_de_Riesgo", "gate")
-	writeT(t, root, "6_Filtro_de_Riesgo/gate", "")
+	t.Chdir(root)
 	valid := `{"task_dir":` + strconv.Quote(task) + `,"stage":"hitl"}`
 	runs := filepath.Join(root, "runs")
 	record := filepath.Join(runs, "run.json")
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	relative, err := filepath.Rel(cwd, record)
+	relative, err := filepath.Rel(root, record)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,8 +184,6 @@ func TestApproveResumeRejectsInvalidInput(t *testing.T) {
 	writeT(t, root, "run.json", valid)
 	writeT(t, runs, "ready.json", `{"task_dir":`+strconv.Quote(task)+`,"stage":"ready"}`)
 	writeT(t, runs, "missing-stage.json", `{"task_dir":`+strconv.Quote(task)+`}`)
-	writeT(t, root, "Orchestrator/bf", "")
-	bf := filepath.Join(root, "Orchestrator", "bf")
 	noResume := func(string, string) int {
 		t.Error("no debe reanudar")
 		return 0
@@ -183,13 +204,7 @@ func TestApproveResumeRejectsInvalidInput(t *testing.T) {
 			if tc.path != "" {
 				writeT(t, task, "gate/run_record", tc.path+"\n")
 			}
-			mode := os.FileMode(0o755)
-			if tc.path == record {
-				mode = 0o644
-			}
-			if err := os.Chmod(bf, mode); err != nil {
-				t.Fatal(err)
-			}
+			gate, _ := fakeGateAndBF(t, t.TempDir(), tc.path != record)
 			e, out, errOut := testEnv(true, "aprobar\n")
 			e.executable = func() (string, error) { return gate, nil }
 			e.resume = noResume
@@ -203,9 +218,7 @@ func TestApproveResumeRejectsInvalidInput(t *testing.T) {
 			}
 		})
 	}
-	if err := os.Chmod(bf, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	gate, _ := fakeGateAndBF(t, root, true)
 	writeT(t, task, "gate/run_record", record+"\n")
 	for _, tc := range []struct{ by, input, want string }{
 		{"Ana", "no\n", "cancelado"},

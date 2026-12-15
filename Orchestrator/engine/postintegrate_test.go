@@ -354,17 +354,13 @@ func TestPostIntegrationDefectsGroupsByWorkItem(t *testing.T) {
 // La misma ruta escrita con barra final, relativa y absoluta es un solo repo;
 // se conserva el orden de la primera aparición.
 func TestDedupReposNormalizesPaths(t *testing.T) {
-	t.Parallel()
 	dir := t.TempDir()
+	t.Chdir(dir)
 	repo := filepath.Join(dir, "repo")
 	other := filepath.Join(dir, "otro")
 	os.MkdirAll(repo, 0o755)
 	os.MkdirAll(other, 0o755)
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rel, err := filepath.Rel(cwd, repo)
+	rel, err := filepath.Rel(dir, repo)
 	if err != nil || filepath.IsAbs(rel) {
 		t.Fatalf("no se pudo construir la ruta relativa de %s: %v", repo, err)
 	}
