@@ -36,6 +36,13 @@ type CommandRunner interface {
 	Run(ctx context.Context, command string) (Evidence, error)
 }
 
+// QATimeout limita la duración de cada comando de QA del ejecutor predeterminado.
+const QATimeout = 15 * time.Minute
+
+// TimeoutMarker es el prefijo del aviso que ShellRunner añade a Evidence.Output
+// cuando el comando supera su límite de tiempo.
+const TimeoutMarker = "[interrumpido por tiempo límite"
+
 // ShellRunner ejecuta comandos con el intérprete del sistema (cmd en Windows, sh en el resto).
 type ShellRunner struct {
 	Dir       string
@@ -83,7 +90,7 @@ func (r ShellRunner) Run(ctx context.Context, command string) (Evidence, error) 
 	case err == nil:
 	case cctx.Err() != nil: // venció el Timeout propio
 		ev.ExitCode = -1
-		ev.Output += "\n[interrumpido por tiempo límite: " + cctx.Err().Error() + "]"
+		ev.Output += "\n" + TimeoutMarker + ": " + cctx.Err().Error() + "]"
 	case errors.As(err, &ee):
 		ev.ExitCode = ee.ExitCode()
 	default:

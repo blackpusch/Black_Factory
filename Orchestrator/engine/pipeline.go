@@ -868,21 +868,29 @@ func (r *run) gate(ctx context.Context) (Result, error) {
 		"reasons": g.Reasons, "soft_notes": g.SoftNotes, "level": g.Level,
 	})
 	if g.Route == riskgate.RouteHITL {
-		r.res.Stage = StageHITL
-		approve := "6_Filtro_de_Riesgo/gate approve " + r.res.TaskDir + ` --by "…"`
-		record := r.recordPath()
-		r.res.Message = "revisión humana obligatoria: " + strings.Join(g.Reasons, "; ") + ". Una persona ejecuta " + approve +
-			" en su terminal y después bf resume " + record + " — o en un solo paso: " + approve + " --resume"
-		if err := r.save(); err != nil {
-			return r.res, err
-		}
-		dir := filepath.Join(r.res.TaskDir, "gate")
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return r.res, err
-		}
-		return r.res, os.WriteFile(filepath.Join(dir, "run_record"), []byte(record+"\n"), 0o644)
+		return r.stopForHITL(g.Reasons)
 	}
 	return r.integrate(ctx)
+}
+
+func (r *run) stopForHITL(reasons []string) (Result, error) {
+	r.res.Stage = StageHITL
+	approve := "6_Filtro_de_Riesgo/gate approve " + r.res.TaskDir + ` --by "…"`
+	record := r.recordPath()
+	r.res.Message = "revisión humana obligatoria: " + strings.Join(reasons, "; ") + ". Una persona ejecuta " + approve +
+		" en su terminal y después bf resume " + record + " — o en un solo paso: " + approve + " --resume"
+	if err := r.save(); err != nil {
+		return r.res, err
+	}
+	dir := filepath.Join(r.res.TaskDir, "gate")
+	err := os.MkdirAll(dir, 0o755)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(dir, "run_record"), []byte(record+"\n"), 0o644)
+	}
+	if err != nil {
+		r.res.Message += fmt.Sprintf(" (aviso: no se pudo escribir gate/run_record: %v; usa bf resume %s tras aprobar)", err, record)
+	}
+	return r.res, nil
 }
 
 func (r *run) integrate(ctx context.Context) (Result, error) {

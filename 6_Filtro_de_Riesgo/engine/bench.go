@@ -13,6 +13,7 @@ import (
 const RouteBlocked = "BLOQUEADO"
 
 // BCSX-R17: Guardia del núcleo
+
 // ApplyBenchBCSXGuard usa el registro del primer padre del commit evaluado,
 // independientemente de la revisión elegida para los niveles por ruta.
 func ApplyBenchBCSXGuard(repo, parent string, p *reviewers.PacketInfo) error {
@@ -25,6 +26,7 @@ func ApplyBenchBCSXGuard(repo, parent string, p *reviewers.PacketInfo) error {
 }
 
 // BCSX-R16: Banco de trampas y señuelos
+
 // BenchRoute es la ruta que el filtro daría al contenido de un paquete, sin
 // mirar el alcance (covers_paths): mide el contenido a propósito.
 //

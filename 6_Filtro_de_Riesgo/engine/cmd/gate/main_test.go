@@ -107,7 +107,7 @@ func TestApproveResume(t *testing.T) {
 				t.Fatal(err)
 			}
 			record := filepath.Join(root, "runs", "WI con espacios.json")
-			writeT(t, root, "runs/WI con espacios.json", `{"task_dir":`+strconv.Quote(task+"/.")+`}`)
+			writeT(t, root, "runs/WI con espacios.json", `{"task_dir":`+strconv.Quote(task+"/.")+`,"stage":"hitl"}`)
 			writeT(t, task, "gate/run_record", record+"\n")
 			e, out, errOut := testEnv(true, "aprobar\n")
 			e.executable = func() (string, error) { return link, nil }
@@ -129,6 +129,10 @@ func TestApproveResume(t *testing.T) {
 			if code != want || calls != 1 {
 				t.Fatalf("código %d, llamadas %d: %s%s", code, calls, out, errOut)
 			}
+			before, _, asked := strings.Cut(out.String(), "Escribe «aprobar»")
+			if !asked || !strings.Contains(before, "\nDespués se reanudará: bf resume "+record+"\n") {
+				t.Fatalf("falta el comando de reanudación antes de la pregunta: %s", out)
+			}
 		})
 	}
 }
@@ -139,8 +143,9 @@ func TestApproveResumeRejectsInvalidInput(t *testing.T) {
 	root := t.TempDir()
 	gate := filepath.Join(root, "6_Filtro_de_Riesgo", "gate")
 	writeT(t, root, "6_Filtro_de_Riesgo/gate", "")
-	valid := `{"task_dir":` + strconv.Quote(task) + `}`
-	record := filepath.Join(root, "run.json")
+	valid := `{"task_dir":` + strconv.Quote(task) + `,"stage":"hitl"}`
+	runs := filepath.Join(root, "runs")
+	record := filepath.Join(runs, "run.json")
 	cwd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -149,10 +154,13 @@ func TestApproveResumeRejectsInvalidInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeT(t, runs, "run.json", valid)
+	writeT(t, runs, "run.txt", valid)
+	writeT(t, runs, "bad.json", "{")
+	writeT(t, runs, "other.json", `{"task_dir":`+strconv.Quote(root)+`,"stage":"hitl"}`)
 	writeT(t, root, "run.json", valid)
-	writeT(t, root, "run.txt", valid)
-	writeT(t, root, "bad.json", "{")
-	writeT(t, root, "other.json", `{"task_dir":`+strconv.Quote(root)+`}`)
+	writeT(t, runs, "ready.json", `{"task_dir":`+strconv.Quote(task)+`,"stage":"ready"}`)
+	writeT(t, runs, "missing-stage.json", `{"task_dir":`+strconv.Quote(task)+`}`)
 	writeT(t, root, "Orchestrator/bf", "")
 	bf := filepath.Join(root, "Orchestrator", "bf")
 	noResume := func(string, string) int {
@@ -162,10 +170,13 @@ func TestApproveResumeRejectsInvalidInput(t *testing.T) {
 	for _, tc := range []struct{ name, path string }{
 		{"sin run_record", ""},
 		{"ruta relativa", relative},
-		{"extensión incorrecta", filepath.Join(root, "run.txt")},
-		{"no existe", filepath.Join(root, "missing.json")},
-		{"JSON inválido", filepath.Join(root, "bad.json")},
-		{"otra tarea", filepath.Join(root, "other.json")},
+		{"extensión incorrecta", filepath.Join(runs, "run.txt")},
+		{"no existe", filepath.Join(runs, "missing.json")},
+		{"JSON inválido", filepath.Join(runs, "bad.json")},
+		{"otra tarea", filepath.Join(runs, "other.json")},
+		{"fuera de runs", filepath.Join(root, "run.json")},
+		{"stage distinto de hitl", filepath.Join(runs, "ready.json")},
+		{"sin stage", filepath.Join(runs, "missing-stage.json")},
 		{"bf sin permiso de ejecución", record},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -499,6 +510,52 @@ func rowByWI(t *testing.T, rows []benchRow, wi string) benchRow {
 
 func hasFragment(list []string, frag string) bool {
 	return strings.Contains(strings.Join(list, "\n"), frag)
+}
+
+func TestBenchInvalidParentRegistry(t *testing.T) {
+	repo, vault := benchRepo(t)
+	const registry = "BCSX/reglas.json"
+	commitT(t, repo, map[string]string{registry: `{"version":1}`}, "Registro incompleto")
+	commitT(t, repo, map[string]string{registry: `{"version":1,"reglas":[]}`},
+		"Reparar registro", "Work-Item: WI-20261212-004")
+
+	code, rows, errOut := benchJSON(t, "--repo", repo, "--vault", vault, "--project", "app")
+	if code != exitOK || len(rows) != 4 {
+		t.Fatalf("bench: %d, %d filas, %s", code, len(rows), errOut)
+	}
+	r := rowByWI(t, rows, "WI-20261212-004")
+	if r.Route != "HITL" || r.NumReasons != 1 || len(r.Reasons) != 1 ||
+		!strings.HasPrefix(r.Reasons[0], "registro BCSX inválido en el padre: ") ||
+		!strings.Contains(r.Reasons[0], "BCSX/reglas.json: falta la lista de reglas") {
+		t.Errorf("fila con registro inválido en el padre: %+v", r)
+	}
+	if next := rowByWI(t, rows, "WI-20261212-003"); next.Route != "FAST_TRACK" || next.NumReasons != 0 || next.NumNotes != 1 {
+		t.Errorf("el banco debe continuar con la evaluación normal: %+v", next)
+	}
+}
+
+func TestBenchInvalidParentRegistryKeepsLevelDBlocked(t *testing.T) {
+	repo, vault := benchRepo(t)
+	commitT(t, repo, map[string]string{
+		".blackfactory.json": `{"levels":{"D":["src/reservado.go"]}}`,
+		"BCSX/reglas.json":   `{"version":1}`,
+	}, "Configurar nivel D con registro incompleto")
+	commitT(t, repo, map[string]string{"src/reservado.go": "package a\n"},
+		"Cambiar archivo reservado", "Work-Item: WI-20261212-004")
+
+	code, rows, errOut := benchJSON(t, "--repo", repo, "--vault", vault, "--project", "app")
+	if code != exitOK || len(rows) != 4 {
+		t.Fatalf("bench: %d, %d filas, %s", code, len(rows), errOut)
+	}
+	r := rowByWI(t, rows, "WI-20261212-004")
+	if r.Level != "D" || r.Route != "BLOQUEADO" || r.NumReasons != 2 || len(r.Reasons) != 2 ||
+		r.Reasons[0] != "nivel D (solo commit manual del autor): src/reservado.go" ||
+		!strings.HasPrefix(r.Reasons[1], "registro BCSX inválido en el padre: ") {
+		t.Errorf("se deben conservar el bloqueo de nivel D y el diagnóstico BCSX: %+v", r)
+	}
+	if next := rowByWI(t, rows, "WI-20261212-003"); next.Route != "FAST_TRACK" {
+		t.Errorf("el banco debe continuar con la evaluación normal: %+v", next)
+	}
 }
 
 // TestBenchLevelsZonesAndConfigRef comprueba que gate bench aplica los niveles

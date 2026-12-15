@@ -200,6 +200,7 @@ func rules(p reviewers.PacketInfo, covers []string, coversErr error) (reasons, o
 }
 
 // BCSX-R11: Tamaño y alcance del cambio
+
 // rulesWithSidecars son las reglas de contenido (contentRules) seguidas de las
 // reglas de alcance (covers_paths y archivos fuera de alcance), en ese orden.
 func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error, sidecars []string) (reasons, outOfScope, notes []string) {
@@ -246,6 +247,7 @@ func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 	if p.Level == reviewers.LevelC {
 		add("nivel C (HITL fijo): " + strings.Join(p.LevelFiles[reviewers.LevelC], ", "))
 		// BCSX-R06: Avisos de pruebas como notas en nivel C
+
 		// SoftReasons es un subconjunto de TierReasons. Recorremos la lista
 		// completa para conservar el orden al incluir los avisos de pruebas.
 		for _, reason := range p.TierReasons {
@@ -439,6 +441,7 @@ func render(r Result) string {
 }
 
 // BCSX-R14: Aprobación humana presencial
+
 // Approve registra la aprobación humana de una ruta HITL vigente. La
 // comprobación de que la hace una persona (terminal y «aprobar») es del CLI.
 //

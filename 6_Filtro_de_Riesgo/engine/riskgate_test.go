@@ -136,16 +136,20 @@ func TestSamePacketIncludesBCSXGuard(t *testing.T) {
 func TestBCSXGateAndBenchWithCanonicalRegistry(t *testing.T) {
 	t.Parallel()
 	const registry = "BCSX/reglas.json"
-	raw, err := os.ReadFile(filepath.Join("../..", registry))
-	if err != nil {
-		t.Fatal(err)
-	}
 	// Varias reglas comparten riskgate.go. Su ruta debe aparecer una sola
 	// vez y el archivo ajeno al registro debe quedar fuera del motivo.
 	const shared = "6_Filtro_de_Riesgo/engine/riskgate.go"
 	const core = "pkg/bfcore/bcsx.go"
+	const raw = `{"version":1,"reglas":[
+		{"id":"BCSX-R01","nombre":"Filtro","enunciado":"Revisar el filtro.","origen":"test",
+		 "archivos":["` + shared + `"],"pruebas":["TestFiltro"]},
+		{"id":"BCSX-R02","nombre":"Rutas","enunciado":"Revisar las rutas.","origen":"test",
+		 "archivos":["` + shared + `"],"pruebas":["TestRutas"]},
+		{"id":"BCSX-R03","nombre":"Guardia","enunciado":"Revisar la guardia.","origen":"test",
+		 "archivos":["` + core + `"],"pruebas":["TestGuardia"]}
+	]}`
 	task, wt := pipeline(t, opts{
-		initFiles: map[string]string{registry: string(raw)},
+		initFiles: map[string]string{registry: raw},
 		files:     map[string]string{shared: "package riskgate\n", core: "package bfcore\n", "otro.go": "package otro\n"},
 		covers:    []string{shared, core, "otro.go"},
 	})

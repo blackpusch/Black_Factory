@@ -165,6 +165,7 @@ func normalizeLineEndings(s string) string {
 }
 
 // BCSX-R08: G4 en el diff y su contexto
+
 // ScanG4All ejecuta las 11 reglas G4 en modo fail-closed linea por linea,
 // suprimiendo literal_private_key cuando pem_private_key ya coincidio en la misma linea.
 func ScanG4All(text string) []G4Finding {

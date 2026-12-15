@@ -238,6 +238,58 @@ func TestHITLRunRecord(t *testing.T) {
 	}
 }
 
+func TestHITLRewritesRunRecord(t *testing.T) {
+	work, task := t.TempDir(), t.TempDir()
+	for _, id := range []string{"WI-1", "WI-2"} {
+		r := run{o: Options{WorkDir: work}, res: Result{TaskDir: task, WorkItem: id + ".md"}}
+		res, err := r.stopForHITL([]string{"nivel C"})
+		if err != nil || res.Stage != StageHITL {
+			t.Fatalf("%s: esperaba HITL, obtuve %+v, %v", id, res, err)
+		}
+		want := filepath.Join(work, "runs", id+".json") + "\n"
+		got, err := os.ReadFile(filepath.Join(task, "gate", "run_record"))
+		if err != nil || string(got) != want {
+			t.Fatalf("run_record = %q, %v, quiero %q", got, err, want)
+		}
+	}
+}
+
+func TestHITLRunRecordWarning(t *testing.T) {
+	for _, op := range []string{"MkdirAll", "WriteFile"} {
+		t.Run(op, func(t *testing.T) {
+			r := run{o: Options{WorkDir: t.TempDir()}, res: Result{TaskDir: t.TempDir(), WorkItem: "WI-1.md"}}
+			dir := filepath.Join(r.res.TaskDir, "gate")
+			if op == "MkdirAll" {
+				if err := os.WriteFile(dir, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Ocupa el destino si los permisos de solo lectura no impiden escribir.
+				if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+					dir = filepath.Join(dir, "run_record")
+				}
+				if err := os.MkdirAll(dir, 0o555); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := r.stopForHITL([]string{"nivel C"})
+			if err != nil || res.Stage != StageHITL {
+				t.Fatalf("esperaba HITL sin error, obtuve %+v, %v", res, err)
+			}
+			record := r.recordPath()
+			rec, err := ReadRecord(record)
+			if err != nil || rec.Stage != StageHITL || rec.TaskDir != res.TaskDir {
+				t.Fatalf("registro HITL: %+v, %v", rec, err)
+			}
+			msg, warning, ok := strings.Cut(res.Message, " (aviso: no se pudo escribir gate/run_record: ")
+			if !ok || !strings.HasPrefix(msg, "revisión humana obligatoria: nivel C.") || !strings.HasSuffix(msg, " --resume") ||
+				!strings.Contains(warning, dir) || !strings.HasSuffix(warning, "; usa bf resume "+record+" tras aprobar)") {
+				t.Fatalf("mensaje HITL con aviso inesperado: %q", res.Message)
+			}
+		})
+	}
+}
+
 func TestLevelCNotesAndResumeAfterApproval(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {

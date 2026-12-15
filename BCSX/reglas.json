@@ -179,14 +179,15 @@
     {
       "id": "BCSX-R13",
       "nombre": "Reintento idéntico con ABORT",
-      "enunciado": "Con --auto-decide, dos intentos consecutivos del mismo chunk con la misma huella de fallo no vacía terminan en ABORT.",
+      "enunciado": "Con --auto-decide, dos intentos consecutivos del mismo chunk con la misma huella de fallo no vacía terminan en ABORT. Un comando interrumpido por tiempo límite no entra en la huella.",
       "origen": "AM8",
       "archivos": [
         "Orchestrator/engine/retry.go"
       ],
       "pruebas": [
         "TestFailureFingerprint",
-        "TestDecideAutoRetry"
+        "TestDecideAutoRetry",
+        "TestAutoRetryIgnoresTimeouts"
       ]
     },
     {

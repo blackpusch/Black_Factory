@@ -105,11 +105,18 @@ Sustituye el directorio y el nombre por los tuyos.
 6_Filtro_de_Riesgo/gate approve <dir-tarea> --by "Ana" --resume
 ```
 
-En cada parada HITL, `bf` escribe en `<dir-tarea>/gate/run_record` la ruta
-absoluta del registro `runs/<WI>.json` y un salto de línea. Antes de pedir
-«aprobar», `gate` valida la ruta y el JSON, comprueba que `task_dir` coincide
-con la tarea y busca el ejecutable `../Orchestrator/bf` desde el directorio
-real de `gate`. Si algo falla, sale con código `1` sin escribir `approval.json`.
+En cada parada HITL, `bf` intenta escribir en `<dir-tarea>/gate/run_record` la
+ruta absoluta del registro `runs/<WI>.json` y un salto de línea. Si recibes un
+aviso de que no pudo escribirla, aprueba sin `--resume` y ejecuta después
+`bf resume <registro>` con la ruta de esa ejecución.
+
+Con `--resume`, `gate` exige una ruta absoluta terminada en `.json` cuyo
+directorio inmediato se llame `runs`. El JSON debe tener `stage` igual a
+`"hitl"` y un `task_dir` que coincida con la tarea. También busca el ejecutable
+`../Orchestrator/bf` desde el directorio real de `gate`. Si alguna comprobación
+falla, sale con código `1` sin escribir `approval.json` ni ejecutar `bf`.
+Antes de pedirte que escribas «aprobar», muestra el comando con la ruta validada
+en una línea propia, `Después se reanudará: bf resume <ruta>`.
 
 Una vez guardada la aprobación, `gate` ejecuta `bf resume <registro>` en la
 misma terminal y devuelve el código de `bf` (`0` si se integró, `3` si vuelve a
@@ -184,6 +191,11 @@ calibrar los niveles A-D sin gastar tokens ni esperar tareas reales:
   revisión) y la ruta con `BenchRoute`: `BLOQUEADO` en nivel D, `HITL` si hay
   algún motivo de contenido (`contentRules`) y `FAST_TRACK` si no. Ignora
   `covers_paths` a propósito: mide el contenido, no el alcance.
+- Si la guardia no puede leer o validar `BCSX/reglas.json` del primer padre,
+  añade el motivo `registro BCSX inválido en el padre: <error>` y continúa
+  con los demás commits. La fila queda en `HITL` salvo en nivel D, donde
+  conserva la ruta `BLOQUEADO` y el motivo de nivel D en primer lugar.
+  Si el registro no existe en el padre, la guardia queda inactiva.
 - Imprime una tabla con commit corto, `Work-Item`, asunto (recortado a 50
   caracteres), nivel, ruta, número de motivos duros y número de notas, y al
   final el total por ruta. Con `--json` imprime una lista de objetos con los

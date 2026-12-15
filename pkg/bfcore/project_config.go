@@ -271,6 +271,7 @@ func validateConfigPattern(pat string) error {
 }
 
 // BCSX-R01: Niveles A–D desde la base
+
 // LoadProjectConfigFromGit carga .blackfactory.json de forma inmutable desde un commit/ref de Git.
 // Si ref esta vacio utiliza "HEAD". Si .blackfactory.json no existe en ese commit, devuelve
 // ProjectConfig{}, nil. Nunca lee el archivo desde el arbol de trabajo en disco.

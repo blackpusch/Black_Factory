@@ -312,6 +312,7 @@ func filterStatusIgnored(statusRaw string, igScope ring.Scope) string {
 }
 
 // BCSX-R12: Arnés de agentes en nivel de riesgo 2
+
 // IsHarnessPath indica si una ruta relativa corresponde a archivos o directorios
 // del arnés de agentes (nivel 2).
 func IsHarnessPath(p string) bool {
@@ -465,6 +466,15 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 	if err != nil {
 		return PacketInfo{}, "", fmt.Errorf("guardia BCSX de la base %s: %w", short(s.base), err)
 	}
+	effBase := ""
+	if s.effBase != s.base {
+		effBase = s.effBase
+		effReg, err := bfcore.LoadBCSXRegistryFromGit(man.Worktree, effBase)
+		if err != nil {
+			return PacketInfo{}, "", fmt.Errorf("guardia BCSX de la base efectiva %s: %w", short(effBase), err)
+		}
+		reg.Reglas = append(reg.Reglas, effReg.Reglas...)
+	}
 	// G4, señales, tier, niveles y motivos blandos: una sola fuente de verdad.
 	a := AssessDiff(s.diff, s.files, zones, cfg.Levels)
 	maturity := strings.TrimSpace(man.Maturity)
@@ -482,10 +492,6 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 		}
 	}
 	absVault, _ := filepath.Abs(vault)
-	effBase := ""
-	if s.effBase != s.base {
-		effBase = s.effBase
-	}
 	info := PacketInfo{
 		TaskDir: taskDir, Doc: man.Doc, Project: project, Vault: absVault, Worktree: man.Worktree, Branch: man.Branch,
 		Base: s.base, EffectiveBase: effBase, Head: s.head, DirtyHash: s.dirty,

@@ -1,8 +1,11 @@
 package orchestrator
 
 import (
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	ring "gengiswap/ring"
 )
@@ -44,6 +47,127 @@ func TestFailureFingerprint(t *testing.T) {
 	b.ScopeViolations = []string{"a"}
 	if failureFingerprint(a) == failureFingerprint(b) {
 		t.Error("cambiar las violaciones debe cambiar la huella")
+	}
+}
+
+func TestAutoRetryIgnoresTimeouts(t *testing.T) {
+	timeout := ring.Evidence{Command: "go test", ExitCode: -1, Output: "iniciando pruebas\n" + ring.TimeoutMarker + ": context deadline exceeded]"}
+	interrupted := ring.Evidence{Command: "go test", ExitCode: -1, Output: "iniciando pruebas\n"}
+	failed := ring.Evidence{Command: "go vet", ExitCode: 1, Failures: []string{"error de compilación"}}
+	for _, tc := range []struct {
+		name     string
+		first    []ring.Evidence
+		second   []ring.Evidence
+		repeated bool
+	}{
+		{"solo tiempo límite", []ring.Evidence{timeout}, []ring.Evidence{timeout}, false},
+		{"salida -1 sin marca", []ring.Evidence{interrupted}, []ring.Evidence{interrupted}, true},
+		{"mismo fallo", []ring.Evidence{failed}, []ring.Evidence{failed}, true},
+		{"mismo fallo más tiempo límite", []ring.Evidence{failed}, []ring.Evidence{failed, timeout}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := ring.Attempt{N: 1, Evidence: tc.first}
+			second := ring.Attempt{N: 2, Evidence: tc.second}
+			r := run{o: Options{AutoDecide: true}}
+			answer, err := r.decide(ring.Chunk{Attempts: []ring.Attempt{first, second}}, second, 3)
+			decision, note, _ := strings.Cut(answer, "\n")
+			want := "RETRY_CHUNK"
+			if tc.repeated {
+				want = "ABORT"
+			}
+			if err != nil || decision != want || strings.Contains(note, "mismo fallo") != tc.repeated {
+				t.Fatalf("decide = %q, %v; se esperaba %s, mismo fallo = %v", answer, err, want, tc.repeated)
+			}
+			if len(tc.second) > 1 && strings.Contains(note, timeout.Command) {
+				t.Errorf("la nota incluye el comando interrumpido: %q", note)
+			}
+		})
+	}
+}
+
+func TestTimeoutBreaksRepeatedFailureSequence(t *testing.T) {
+	failure := ring.Evidence{Command: "go test", ExitCode: 1, Failures: []string{"--- FAIL: TestA"}}
+	timeout := failure
+	timeout.ExitCode = -1
+	timeout.Output = "--- FAIL: TestA\n" + ring.TimeoutMarker + ": context deadline exceeded]"
+
+	// Aunque la suite ya imprimió el mismo fallo, el intento interrumpido
+	// no puede enlazar los fallos de los intentos 1 y 3.
+	first := ring.Attempt{N: 1, Evidence: []ring.Evidence{failure}}
+	second := ring.Attempt{N: 2, Evidence: []ring.Evidence{timeout}}
+	third := ring.Attempt{N: 3, Evidence: []ring.Evidence{failure}}
+	if fp := failureFingerprint(second); fp != "" {
+		t.Fatalf("las líneas de fallo del comando interrumpido dejaron una huella: %q", fp)
+	}
+	chunk := ring.Chunk{Attempts: []ring.Attempt{first, second, third}}
+	if note := repeatedFailureNote(chunk, third); note != "" {
+		t.Fatalf("los fallos no fueron consecutivos: %q", note)
+	}
+}
+
+func TestShellTimeoutRetryAndScope(t *testing.T) {
+	t.Parallel()
+	cmd := "exec sleep 2"
+	if runtime.GOOS == "windows" {
+		cmd = "ping -n 3 127.0.0.1"
+	}
+	runner := ring.ShellRunner{Timeout: 100 * time.Millisecond}
+	ev, err := runner.Run(t.Context(), cmd)
+	if err != nil || ev.ExitCode != -1 || !strings.Contains(ev.Output, ring.TimeoutMarker) {
+		t.Fatalf("se esperaba una interrupción de QA por tiempo límite: %+v, %v", ev, err)
+	}
+
+	r := run{o: Options{AutoDecide: true}}
+	var chunk ring.Chunk
+	for n := 1; n <= 3; n++ {
+		att := ring.Attempt{N: n, Evidence: []ring.Evidence{ev}}
+		chunk.Attempts = append(chunk.Attempts, att)
+		answer, err := r.decide(chunk, att, 3)
+		want := "RETRY_CHUNK\n"
+		if n == 3 {
+			want = "ABORT\nbf: reintentos agotados"
+		}
+		if err != nil || !strings.HasPrefix(answer, want) || strings.Contains(answer, "mismo fallo") {
+			t.Fatalf("intento %d: se esperaba %q, se obtuvo %q, %v", n, want, answer, err)
+		}
+	}
+
+	// La interrupción solo excluye el comando. La infracción sigue contando.
+	first := ring.Attempt{N: 1, ScopeViolations: []string{"fuera.go"}}
+	second := ring.Attempt{N: 2, ScopeViolations: first.ScopeViolations, Evidence: []ring.Evidence{ev}}
+	answer, err := r.decide(ring.Chunk{Attempts: []ring.Attempt{first, second}}, second, 3)
+	if err != nil || !strings.HasPrefix(answer, "ABORT\n") || !strings.Contains(answer, "fuera de alcance: fuera.go") {
+		t.Fatalf("se esperaba ABORT por la infracción repetida: %q, %v", answer, err)
+	}
+}
+
+func TestRetryAfterLoadingMixedQAResults(t *testing.T) {
+	// Al reanudar, el fallo de vet sigue siendo comparable aunque en el
+	// intento anterior otro comando se interrumpiera con fallos parciales.
+	failed := ring.Evidence{Command: "go vet", ExitCode: 1, Failures: []string{"error de compilación"}}
+	timeout := ring.Evidence{
+		Command: "go test", ExitCode: -1, Truncated: true,
+		Output:   "...\n" + ring.TimeoutMarker + ": context deadline exceeded]",
+		Failures: []string{"--- FAIL: TestParcial"},
+	}
+	chunk := ring.Chunk{Attempts: []ring.Attempt{
+		{N: 1, QADone: true, Evidence: []ring.Evidence{timeout, failed}},
+		{N: 2, QADone: true, Evidence: []ring.Evidence{failed}},
+	}}
+	task := t.TempDir()
+	store := ring.FileStore{Path: filepath.Join(task, ".ring", "state.json")}
+	if err := store.Save(&ring.State{MaxRetries: 3, Chunks: []ring.Chunk{chunk}}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := loadState(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := run{o: Options{AutoDecide: true}}
+	current := state.Chunks[state.Index]
+	answer, err := r.decide(current, current.Attempts[1], state.MaxRetries)
+	if err != nil || !strings.HasPrefix(answer, "ABORT\nbf: mismo fallo que el intento anterior (error de compilación)") {
+		t.Fatalf("se esperaba ABORT por el fallo repetido de vet al reanudar: %q, %v", answer, err)
 	}
 }
 

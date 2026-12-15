@@ -26,6 +26,10 @@ func normalizedFailures(ev ring.Evidence) []string {
 	return slices.Compact(lines)
 }
 
+func comparableFailure(ev ring.Evidence) bool {
+	return ev.ExitCode != 0 && !strings.Contains(ev.Output, ring.TimeoutMarker)
+}
+
 // failureFingerprint devuelve "" cuando QA no dejó evidencia que comparar.
 func failureFingerprint(att ring.Attempt) string {
 	var parts []string
@@ -33,7 +37,7 @@ func failureFingerprint(att ring.Attempt) string {
 		parts = append(parts, fmt.Sprintf("scope %q", path))
 	}
 	for _, ev := range att.Evidence {
-		if ev.ExitCode != 0 {
+		if comparableFailure(ev) {
 			parts = append(parts, fmt.Sprintf("command %q %d %q", ev.Command, ev.ExitCode, normalizedFailures(ev)))
 		}
 	}
@@ -60,7 +64,7 @@ func repeatedFailureNote(c ring.Chunk, att ring.Attempt) string {
 	}
 	var details []string
 	for _, ev := range att.Evidence {
-		if ev.ExitCode == 0 {
+		if !comparableFailure(ev) {
 			continue
 		}
 		lines := normalizedFailures(ev)

@@ -203,7 +203,11 @@ func cmdApprove(args []string, e env) int {
 		return exitError
 	}
 	printResult(e.out, pos[0], st.Result)
-	fmt.Fprintf(e.out, "Vas a aprobar la integración de %s (commit %s) como %q.\nEscribe «aprobar» para confirmar: ", st.Result.Branch, st.Result.Head, *by)
+	fmt.Fprintf(e.out, "Vas a aprobar la integración de %s (commit %s) como %q.\n", st.Result.Branch, st.Result.Head, *by)
+	if *resume {
+		fmt.Fprintf(e.out, "Después se reanudará: bf resume %s\n", record)
+	}
+	fmt.Fprint(e.out, "Escribe «aprobar» para confirmar: ")
 	line, _ := bufio.NewReader(e.in).ReadString('\n')
 	if strings.TrimSpace(line) != "aprobar" {
 		fmt.Fprintln(e.errOut, "cancelado: no se escribió «aprobar»")
@@ -223,7 +227,7 @@ func cmdApprove(args []string, e env) int {
 }
 
 // runRecord devuelve también la ruta conocida en caso de error, para indicar
-// cómo reanudar a mano. El gate solo necesita el campo task_dir del registro.
+// cómo reanudar a mano.
 func runRecord(task string) (string, error) {
 	raw, err := os.ReadFile(filepath.Join(task, "gate", "run_record"))
 	if err != nil {
@@ -233,12 +237,16 @@ func runRecord(task string) (string, error) {
 	if !filepath.IsAbs(path) || !strings.HasSuffix(path, ".json") {
 		return path, errors.New("gate/run_record debe contener una ruta absoluta terminada en .json")
 	}
+	if filepath.Base(filepath.Dir(path)) != "runs" {
+		return path, errors.New("el registro de gate/run_record debe estar en un directorio llamado runs")
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return path, fmt.Errorf("no se pudo leer el registro: %w", err)
 	}
 	var rec struct {
 		TaskDir string `json:"task_dir"`
+		Stage   string `json:"stage"`
 	}
 	if err := json.Unmarshal(data, &rec); err != nil {
 		return path, fmt.Errorf("registro JSON inválido: %w", err)
@@ -249,6 +257,9 @@ func runRecord(task string) (string, error) {
 	}
 	if !filepath.IsAbs(rec.TaskDir) || filepath.Clean(rec.TaskDir) != abs {
 		return path, fmt.Errorf("task_dir del registro (%q) no coincide con la tarea %q", rec.TaskDir, abs)
+	}
+	if rec.Stage != "hitl" {
+		return path, fmt.Errorf("stage del registro (%q) debe ser «hitl»", rec.Stage)
 	}
 	return path, nil
 }
@@ -473,13 +484,18 @@ func runBench(repo, vault, project, configRef string, maxN int) ([]benchRow, err
 		zones := intake.MatchRiskZones(rz, project, files)
 		a := reviewers.AssessDiff(diff, files, zones, cfg.Levels)
 		p := riskgate.BenchPacket(a, diff, files, zones)
+		var guardErr error
 		if !isRoot {
 			// BCSX-R17: Guardia del núcleo
-			if err := riskgate.ApplyBenchBCSXGuard(repo, parent, &p); err != nil {
-				return nil, err
-			}
+			guardErr = riskgate.ApplyBenchBCSXGuard(repo, parent, &p)
 		}
 		route, reasons, notes := riskgate.BenchRoute(p)
+		if guardErr != nil {
+			if route == riskgate.RouteFast {
+				route = riskgate.RouteHITL
+			}
+			reasons = append(reasons, "registro BCSX inválido en el padre: "+guardErr.Error())
+		}
 		rows = append(rows, benchRow{
 			Commit: c.short, WorkItem: c.workItem, Subject: clipRunes(c.subject, benchSubjectMax),
 			Level: a.Level, Route: route, NumReasons: len(reasons), NumNotes: len(notes),

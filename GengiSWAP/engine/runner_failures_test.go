@@ -1,9 +1,40 @@
 package ring
 
 import (
+	"context"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestShellRunnerTimeoutMarker(t *testing.T) {
+	if TimeoutMarker != "[interrumpido por tiempo límite" {
+		t.Fatalf("prefijo de interrupción inesperado: %q", TimeoutMarker)
+	}
+	cmd := "exec sleep 2"
+	if runtime.GOOS == "windows" {
+		cmd = "ping -n 3 127.0.0.1"
+	}
+	r := ShellRunner{Timeout: 100 * time.Millisecond}
+	ev, err := r.Run(context.Background(), cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.ExitCode != -1 || !strings.Contains(ev.Output, TimeoutMarker) {
+		t.Fatalf("esperaba código -1 y la marca de tiempo límite, obtuve %+v", ev)
+	}
+}
+
+func TestQATimeout(t *testing.T) {
+	if QATimeout != 15*time.Minute {
+		t.Fatalf("QATimeout = %v, se esperaban 15 minutos", QATimeout)
+	}
+	_, runner := (CLIConfig{}).runtimeDeps("")
+	if r, ok := runner.(ShellRunner); !ok || r.Timeout != QATimeout {
+		t.Fatalf("el ejecutor de QA por defecto debe usar QATimeout, obtuve %+v", runner)
+	}
+}
 
 // Las líneas de fallo se extraen de TODA la salida, aunque la evidencia solo
 // conserve el principio y el final, y sin códigos de color.

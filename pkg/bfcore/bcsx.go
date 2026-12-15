@@ -105,6 +105,7 @@ func LoadBCSXRegistryFromGit(repo, ref string) (BCSXRegistry, error) {
 }
 
 // BCSX-R17: Guardia del núcleo
+
 // BCSXGuard devuelve, sin duplicados y en orden, los archivos de reglas
 // modificados sin actualizar el registro en el mismo cambio.
 func BCSXGuard(reg BCSXRegistry, changedFiles []string) []string {
