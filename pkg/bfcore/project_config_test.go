@@ -361,3 +361,25 @@ func TestLoadProjectConfigFromGit_ImmutableFromCommit(t *testing.T) {
 		t.Fatalf("expected error for nonexistent ref, got nil")
 	}
 }
+
+func TestFreeProvidersOnlyFromBase(t *testing.T) {
+	cfg, err := ParseProjectConfig([]byte(`{"free_providers": true}`))
+	if err != nil || !cfg.FreeProviders {
+		t.Fatalf("parse: %+v %v", cfg, err)
+	}
+	if cfg, err := ParseProjectConfig([]byte(`{"maturity":"beta"}`)); err != nil || cfg.FreeProviders {
+		t.Fatalf("ausente debe ser false: %+v %v", cfg, err)
+	}
+	if _, err := ParseProjectConfig([]byte(`{"free_providers": "si"}`)); err == nil {
+		t.Fatal("un valor no booleano debe rechazarse")
+	}
+	// Las banderas de la CLI (overrides) nunca conceden el permiso.
+	merged, err := MergeProjectConfig(ProjectConfig{}, ProjectConfig{FreeProviders: true})
+	if err != nil || merged.FreeProviders {
+		t.Fatalf("override: %+v %v", merged, err)
+	}
+	merged, err = MergeProjectConfig(ProjectConfig{FreeProviders: true}, ProjectConfig{Maturity: "beta"})
+	if err != nil || !merged.FreeProviders {
+		t.Fatalf("base: %+v %v", merged, err)
+	}
+}

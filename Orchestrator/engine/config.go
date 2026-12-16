@@ -84,15 +84,29 @@ func cliAgent(rc RoleConfig) (Agent, error) {
 }
 
 // BuildFallbackChains crea la cadena ordenada de agentes de respaldo por rol declarada en models.json.
+// checkFreeRole rechaza un proveedor gratuito fuera de FreeProviderRoles.
+func checkFreeRole(role string, rc RoleConfig) error {
+	if FreeProviders[rc.Provider] && !FreeProviderRoles[role] {
+		return fmt.Errorf("el proveedor gratuito %s solo se admite en los roles intake y retro, no en %q", rc.Provider, role)
+	}
+	return nil
+}
+
 func BuildFallbackChains(c Config) (map[string][]Agent, error) {
 	chains := map[string][]Agent{}
 	for role, rc := range c.Roles {
+		if err := checkFreeRole(role, rc); err != nil {
+			return nil, err
+		}
 		fbs := rc.AllFallbacks()
 		if len(fbs) == 0 {
 			continue
 		}
 		var list []Agent
 		for i, f := range fbs {
+			if err := checkFreeRole(role, f); err != nil {
+				return nil, fmt.Errorf("respaldo #%d de %s: %w", i+1, role, err)
+			}
 			a, err := cliAgent(f)
 			if err != nil {
 				return nil, fmt.Errorf("respaldo #%d de %s: %w", i+1, role, err)
@@ -160,6 +174,9 @@ func BuildAgents(c Config) (map[string]Agent, error) {
 		if !ok || rc.Provider == "" {
 			return nil, fmt.Errorf("models.json no asigna proveedor al rol %q", role)
 		}
+		if err := checkFreeRole(role, rc); err != nil {
+			return nil, err
+		}
 		a, err := cliAgent(rc)
 		if err != nil {
 			return nil, err
@@ -206,5 +223,35 @@ func BuildRoleAgent(c Config, role, def string) (Agent, error) {
 			return nil, fmt.Errorf("models.json no asigna proveedor a %q ni a %q", role, def)
 		}
 	}
+	if err := checkFreeRole(role, rc); err != nil {
+		return nil, err
+	}
 	return cliAgent(rc)
+}
+
+// BuildRoleChain crea el agente principal y los respaldos de un rol opcional
+// (p. ej. retro); si models.json no lo declara, usa los de def.
+func BuildRoleChain(c Config, role, def string) ([]Agent, error) {
+	rc, ok := c.Roles[role]
+	if !ok || rc.Provider == "" {
+		rc, ok = c.Roles[def]
+		if !ok || rc.Provider == "" {
+			return nil, fmt.Errorf("models.json no asigna proveedor a %q ni a %q", role, def)
+		}
+	}
+	var list []Agent
+	for i, r := range append([]RoleConfig{rc}, rc.AllFallbacks()...) {
+		if err := checkFreeRole(role, r); err != nil {
+			return nil, err
+		}
+		a, err := cliAgent(r)
+		if err != nil {
+			if i == 0 {
+				return nil, err
+			}
+			return nil, fmt.Errorf("respaldo #%d de %s: %w", i, role, err)
+		}
+		list = append(list, a)
+	}
+	return list, nil
 }

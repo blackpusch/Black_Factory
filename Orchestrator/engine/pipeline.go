@@ -104,6 +104,19 @@ type run struct {
 	autoSyncs    int
 	mu           sync.Mutex // eventos desde revisores en paralelo y familias del chef
 	chefFamilies map[string]bool
+	freeAllowed  *bool // permiso de proveedores gratuitos del repo (se lee una vez)
+}
+
+// freeProvidersAllowed lee una sola vez el permiso del repositorio destino
+// (.blackfactory.json de HEAD); fallo cerrado.
+func (r *run) freeProvidersAllowed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.freeAllowed == nil {
+		ok := FreeProvidersAllowed(r.o.Repo, "HEAD")
+		r.freeAllowed = &ok
+	}
+	return *r.freeAllowed
 }
 
 func (o *Options) defaults() error {
@@ -308,6 +321,10 @@ func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string,
 
 	for i, cand := range candidates {
 		if cand == nil {
+			continue
+		}
+		if IsFreeAgent(cand) && (!FreeProviderRoles[role] || !r.freeProvidersAllowed()) {
+			r.logf("%s: %s descartado: proveedor gratuito no permitido aquí (solo intake y retro, y con \"free_providers\": true en el .blackfactory.json del repositorio)", role, cand.Name())
 			continue
 		}
 		if role == "chef" && i > 0 {

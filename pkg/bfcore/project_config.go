@@ -33,6 +33,12 @@ type ProjectConfig struct {
 	// Levels asigna patrones de covers_paths (semantica de MatchCoverPath) a los
 	// niveles de riesgo "A", "C" y "D". El nivel "B" es el resto y no se declara.
 	Levels map[string][]string `json:"levels,omitempty"`
+
+	// FreeProviders permite proveedores gratuitos (opencode, grok) en los roles
+	// intake y retro de este repositorio. Ausente o false: no se usan nunca (los
+	// repositorios con codigo de empresa no lo declaran). Solo cuenta el valor
+	// del commit base; ninguna bandera de la CLI lo cambia.
+	FreeProviders bool `json:"free_providers,omitempty"`
 }
 
 // Niveles de riesgo por ruta declarables en ProjectConfig.Levels.
@@ -138,7 +144,8 @@ func ParseProjectConfig(data []byte) (ProjectConfig, error) {
 
 func normalizeAndValidateProjectConfig(cfg ProjectConfig) (ProjectConfig, error) {
 	out := ProjectConfig{
-		Maturity: strings.TrimSpace(cfg.Maturity),
+		Maturity:      strings.TrimSpace(cfg.Maturity),
+		FreeProviders: cfg.FreeProviders,
 	}
 	if out.Maturity != "" {
 		if err := ValidateMaturity(out.Maturity); err != nil {
@@ -312,9 +319,11 @@ func LoadProjectConfigFromGit(repo, ref string) (ProjectConfig, error) {
 // Si ninguno define Maturity, fija MaturityProd ("prod"). Levels se toma siempre de base
 // (el archivo) y nunca de overrides. Valida la configuracion resultante.
 func MergeProjectConfig(base, overrides ProjectConfig) (ProjectConfig, error) {
+	// FreeProviders y Levels salen siempre de la base: no hay override.
 	merged := ProjectConfig{
-		Maturity: strings.TrimSpace(base.Maturity),
-		Levels:   cloneLevels(base.Levels),
+		Maturity:      strings.TrimSpace(base.Maturity),
+		Levels:        cloneLevels(base.Levels),
+		FreeProviders: base.FreeProviders,
 	}
 	if ov := strings.TrimSpace(overrides.Maturity); ov != "" {
 		merged.Maturity = ov

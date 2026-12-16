@@ -56,7 +56,7 @@ func main() {
 // el catálogo de su cuenta: los primarios (en el orden de RequiredRoles), todas
 // las cadenas de respaldo (por rol, en orden alfabético) y la retro (si la hay),
 // sin repetir agentes con el mismo Name().
-func checkAgents(agents map[string]orchestrator.Agent, chains map[string][]orchestrator.Agent, retroAgent orchestrator.Agent) []orchestrator.Agent {
+func checkAgents(agents map[string]orchestrator.Agent, chains map[string][]orchestrator.Agent, retroChain []orchestrator.Agent) []orchestrator.Agent {
 	var list []orchestrator.Agent
 	seen := map[string]bool{}
 	add := func(a orchestrator.Agent) {
@@ -79,8 +79,30 @@ func checkAgents(agents map[string]orchestrator.Agent, chains map[string][]orche
 			add(fb)
 		}
 	}
-	add(retroAgent)
+	for _, a := range retroChain {
+		add(a)
+	}
 	return list
+}
+
+// retroAgentFor arma el agente de la retro: su cadena (principal y respaldos
+// de "retro", o de "intake" si no se declara), sin proveedores gratuitos salvo
+// que el .blackfactory.json de repo los permita (fallo cerrado: sin repo, no).
+func retroAgentFor(cfg orchestrator.Config, repo string, log io.Writer) (orchestrator.Agent, error) {
+	chain, err := orchestrator.BuildRoleChain(cfg, "retro", "intake")
+	if err != nil {
+		return nil, err
+	}
+	if !orchestrator.FreeProvidersAllowed(repo, "HEAD") {
+		chain = orchestrator.WithoutFreeAgents(chain)
+	}
+	switch len(chain) {
+	case 0:
+		return nil, fmt.Errorf("la retro no tiene agente: su cadena solo tiene proveedores gratuitos y el repositorio no los permite (\"free_providers\" en .blackfactory.json)")
+	case 1:
+		return chain[0], nil
+	}
+	return orchestrator.ChainAgent{Agents: chain, Log: log}, nil
 }
 
 func usage(w io.Writer) {
@@ -291,7 +313,7 @@ func (p pipeline) run(ctx context.Context, args []string, in io.Reader, out, err
 		return exitOK
 	}
 	if sub == "retro" {
-		return retro(ctx, cfg, *vault, *telemetry, *workdir, pos, *allowUserConfig, out, errOut)
+		return retro(ctx, cfg, *vault, *telemetry, *workdir, *repo, pos, *allowUserConfig, out, errOut)
 	}
 	agents, err := orchestrator.BuildAgents(cfg)
 	if err != nil {
@@ -337,13 +359,15 @@ func (p pipeline) run(ctx context.Context, args []string, in io.Reader, out, err
 				b.Binary, b.Built.Format("2006-01-02 15:04"), b.Source, b.Edited.Format("2006-01-02 15:04"))
 		}
 		provs := orchestrator.ProvidersWithChains(fallbackChains, agents)
-		var retroAgent orchestrator.Agent
-		if ra, err := orchestrator.BuildRoleAgent(cfg, "retro", "intake"); err == nil {
-			retroAgent = ra
-			provs = orchestrator.ProvidersWithChains(fallbackChains, map[string]orchestrator.Agent{"retro": ra}, agents)
+		var retroChain []orchestrator.Agent
+		if rc, err := orchestrator.BuildRoleChain(cfg, "retro", "intake"); err == nil {
+			retroChain = rc
+			provs = orchestrator.ProvidersWithChains(fallbackChains, map[string]orchestrator.Agent{"retro": orchestrator.ChainAgent{Agents: rc}}, agents)
+		} else {
+			fmt.Fprintln(out, "  [aviso] retro:", err)
 		}
 		findings := append(orchestrator.AuditEnv(os.Environ()), orchestrator.AuditUserConfig("", provs)...)
-		findings = append(findings, orchestrator.CheckModelCatalogs(checkAgents(agents, fallbackChains, retroAgent), orchestrator.ListAgyModels)...)
+		findings = append(findings, orchestrator.CheckModelCatalogs(checkAgents(agents, fallbackChains, retroChain), orchestrator.ListAgyModels)...)
 		warn, risk := orchestrator.PrintAudit(out, findings)
 		if n, exists, err := orchestrator.CountOpenPending(*vault); err != nil {
 			fmt.Fprintln(out, "[aviso] pendientes:", err)
@@ -441,7 +465,7 @@ func (p pipeline) run(ctx context.Context, args []string, in io.Reader, out, err
 		fallthrough
 	case orchestrator.StageReady:
 		if !*noRetro {
-			autoRetro(ctx, cfg, opts.Vault, opts.Telemetry, opts.WorkDir, *allowUserConfig, errOut)
+			autoRetro(ctx, cfg, opts.Vault, opts.Telemetry, opts.WorkDir, opts.Repo, *allowUserConfig, errOut)
 		}
 		return exitOK
 	case orchestrator.StageConsulta:
@@ -544,15 +568,15 @@ func lessonStatus(vault, pin, discard, activate string, out, errOut io.Writer) i
 	return exitOK
 }
 
-func retro(ctx context.Context, cfg orchestrator.Config, vault, telemetry, dir string, pos []string, allowUserConfig bool, out, errOut io.Writer) int {
+func retro(ctx context.Context, cfg orchestrator.Config, vault, telemetry, dir, repo string, pos []string, allowUserConfig bool, out, errOut io.Writer) int {
 	if dir == "" && len(pos) == 1 {
 		dir = pos[0]
 	}
 	if dir == "" {
-		fmt.Fprintln(errOut, "uso: bf retro [--vault <bóveda>] <workdir>  ·  bf retro [--vault <bóveda>] --pin|--discard|--activate L-NNN")
+		fmt.Fprintln(errOut, "uso: bf retro [--vault <bóveda>] [--repo <repo>] <workdir>  ·  bf retro [--vault <bóveda>] --pin|--discard|--activate L-NNN")
 		return exitUsage
 	}
-	agent, err := orchestrator.BuildRoleAgent(cfg, "retro", "intake")
+	agent, err := retroAgentFor(cfg, repo, errOut)
 	if err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
@@ -592,9 +616,9 @@ func sweepAbandoned(cfg orchestrator.Config, telemetry, workdir string, errOut i
 // en lecciones las observaciones nuevas del workdir (sin observaciones nuevas no
 // llama a ningún agente). Es best-effort: un fallo se avisa por errOut y no
 // cambia el resultado de la corrida; la salida JSON de stdout no se toca.
-func autoRetro(ctx context.Context, cfg orchestrator.Config, vault, telemetry, workdir string, allowUserConfig bool, errOut io.Writer) {
+func autoRetro(ctx context.Context, cfg orchestrator.Config, vault, telemetry, workdir, repo string, allowUserConfig bool, errOut io.Writer) {
 	warn := func(err error) { fmt.Fprintln(errOut, "aviso: retro automática omitida:", err) }
-	agent, err := orchestrator.BuildRoleAgent(cfg, "retro", "intake")
+	agent, err := retroAgentFor(cfg, repo, errOut)
 	if err != nil {
 		warn(err)
 		return
