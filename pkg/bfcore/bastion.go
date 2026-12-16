@@ -128,8 +128,10 @@ func RunBastion(ctx context.Context, worktree string, files []string) ([]Bastion
 	}
 	all = append(all, f...)
 
-	out, err := runTool(ctx, tools["opengrep"], "scan", "--json", "--quiet", "--metrics=off", "--disable-version-check",
-		"--config", rules, src)
+	// opengrep no tiene telemetría ni comprobación de versión: las opciones
+	// --metrics y --disable-version-check de semgrep no existen y lo hacen
+	// fallar (comprobado con opengrep 2.1.0).
+	out, err := runTool(ctx, tools["opengrep"], "scan", "--json", "--quiet", "--config", rules, src)
 	if err != nil {
 		return nil, fmt.Errorf("BASTION: opengrep: %w", err)
 	}
@@ -202,6 +204,16 @@ func ParseGitleaks(raw []byte, src string) ([]BastionFinding, error) {
 	return out, nil
 }
 
+// opengrepRuleID quita el prefijo que opengrep antepone al ID de la regla
+// (la carpeta del archivo de reglas, con puntos: «var.folders….bastion.go.x»).
+// Todas las reglas embebidas empiezan por «bastion.».
+func opengrepRuleID(id string) string {
+	if i := strings.LastIndex(id, ".bastion."); i >= 0 {
+		return id[i+1:]
+	}
+	return id
+}
+
 // ParseOpengrep lee la salida JSON de opengrep: ERROR es grave.
 func ParseOpengrep(raw []byte, src string) ([]BastionFinding, error) {
 	var r struct {
@@ -232,7 +244,7 @@ func ParseOpengrep(raw []byte, src string) ([]BastionFinding, error) {
 	out := []BastionFinding{}
 	for _, it := range r.Results {
 		sev := strings.ToUpper(it.Extra.Severity)
-		out = append(out, BastionFinding{Tool: "opengrep", Rule: it.CheckID, File: rel(src, it.Path), Line: it.Start.Line,
+		out = append(out, BastionFinding{Tool: "opengrep", Rule: opengrepRuleID(it.CheckID), File: rel(src, it.Path), Line: it.Start.Line,
 			Severity: sev, Grave: sev == "ERROR", Message: clip(it.Extra.Message, 200)})
 	}
 	return out, nil
