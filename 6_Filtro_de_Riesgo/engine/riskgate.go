@@ -7,7 +7,9 @@
 package riskgate
 
 import (
+	"crypto/ecdsa"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +23,7 @@ import (
 	approver "blackfactory/approver"
 	brain "blackfactory/brain"
 	builder "blackfactory/builder"
+	bfcore "blackfactory/pkg/bfcore"
 	reviewers "blackfactory/reviewers"
 	ring "gengiswap/ring"
 )
@@ -71,6 +74,74 @@ type Approval struct {
 	Dirty      string `json:"dirty"`
 	Cycle      int    `json:"cycle"`
 	Reasons    string `json:"reasons_hash"` // huella de los motivos que vio la persona
+	// Firma de la llave de la Mac (bf-llave, Touch ID) sobre ApprovalMessage;
+	// obligatoria si el .blackfactory.json del commit base declara approver_keys.
+	Signature string `json:"signature,omitempty"`
+	KeyID     string `json:"key_id,omitempty"`
+}
+
+// ApprovalFormat identifica el mensaje firmado de una aprobación.
+const ApprovalFormat = "bf-gate-approval-v1"
+
+// ApprovalMessage es lo que firma la llave: quién aprueba, cuándo y el estado
+// exacto que vio (rama, base, commit, árbol, ciclo y motivos).
+func ApprovalMessage(a Approval, r Result) []byte {
+	js, _ := json.Marshal(struct {
+		Formato    string `json:"formato"`
+		By         string `json:"by"`
+		ApprovedAt string `json:"approved_at"`
+		Branch     string `json:"branch"`
+		Base       string `json:"base"`
+		Head       string `json:"head"`
+		Dirty      string `json:"dirty"`
+		Cycle      int    `json:"cycle"`
+		Reasons    string `json:"reasons_hash"`
+	}{ApprovalFormat, a.By, a.ApprovedAt, r.Branch, r.Base, a.Head, a.Dirty, a.Cycle, a.Reasons})
+	return js
+}
+
+// Signer firma un mensaje de aprobación y devuelve la firma ECDSA DER en base64.
+type Signer func(msg []byte) (string, error)
+
+// ApproverKeys devuelve las claves que deben firmar las aprobaciones de la
+// tarea: approver_keys del .blackfactory.json de su commit base. Un error
+// impide aprobar e integrar (fallo cerrado).
+func ApproverKeys(taskDir string, r Result) ([]string, error) {
+	var man builder.Manifest
+	if err := readJSON(filepath.Join(taskDir, "build.json"), &man); err != nil {
+		return nil, fmt.Errorf("build.json ilegible: %w", err)
+	}
+	cfg, err := bfcore.LoadProjectConfigFromGit(man.Worktree, r.Base)
+	if err != nil {
+		return nil, fmt.Errorf("llaves de aprobación: .blackfactory.json de %s: %w", r.Base, err)
+	}
+	return cfg.ApproverKeys, nil
+}
+
+// verifySignature comprueba que la aprobación está firmada por una de keys.
+func verifySignature(a Approval, r Result, keys []string) error {
+	if a.Signature == "" {
+		return errors.New("la aprobación no está firmada con la llave de la Mac (el repositorio declara approver_keys)")
+	}
+	sig, err := base64.StdEncoding.DecodeString(a.Signature)
+	if err != nil {
+		return fmt.Errorf("firma ilegible: %w", err)
+	}
+	h := sha256.Sum256(ApprovalMessage(a, r))
+	for _, k := range keys {
+		if bfcore.ApproverKeyID(k) != a.KeyID {
+			continue
+		}
+		pub, err := bfcore.ParseApproverKey(k)
+		if err != nil {
+			return err
+		}
+		if ecdsa.VerifyASN1(pub, h[:], sig) {
+			return nil
+		}
+		return errors.New("la firma de la aprobación no es válida para el estado actual")
+	}
+	return fmt.Errorf("la llave %q no está en approver_keys del commit base", a.KeyID)
 }
 
 // reasonsHash resume la ruta y los motivos: si cambian, la aprobación no vale.
@@ -448,6 +519,15 @@ func render(r Result) string {
 // shown es el resultado que se enseñó a la persona: si el estado cambió
 // mientras confirmaba (código, motivos o ciclo), no se aprueba.
 func Approve(taskDir, by string, shown Result, now time.Time) (Approval, error) {
+	return ApproveSigned(taskDir, by, shown, now, nil)
+}
+
+// BCSX-R18: Firma de la aprobación con la llave de la Mac
+
+// ApproveSigned es Approve con la firma de la llave: si el commit base declara
+// approver_keys, sign es obligatorio y la firma debe validar con una de ellas
+// antes de escribir approval.json.
+func ApproveSigned(taskDir, by string, shown Result, now time.Time, sign Signer) (Approval, error) {
 	if strings.TrimSpace(by) == "" {
 		return Approval{}, errors.New("falta quién aprueba")
 	}
@@ -465,6 +545,30 @@ func Approve(taskDir, by string, shown Result, now time.Time) (Approval, error) 
 		return Approval{}, errors.New("la ruta es vía rápida: no necesita aprobación humana")
 	}
 	a := Approval{By: strings.TrimSpace(by), ApprovedAt: now.Format(time.RFC3339), Head: r.Head, Dirty: r.Dirty, Cycle: r.Cycle, Reasons: reasonsHash(r)}
+	keys, err := ApproverKeys(taskDir, r)
+	if err != nil {
+		return Approval{}, err
+	}
+	if len(keys) > 0 {
+		if sign == nil {
+			return Approval{}, errors.New("el repositorio exige firmar la aprobación con la llave de la Mac (approver_keys) y no hay firmante")
+		}
+		sig, err := sign(ApprovalMessage(a, r))
+		if err != nil {
+			return Approval{}, fmt.Errorf("firma con la llave de la Mac: %w", err)
+		}
+		a.Signature = strings.TrimSpace(sig)
+		var lastErr error
+		for _, k := range keys {
+			a.KeyID = bfcore.ApproverKeyID(k)
+			if lastErr = verifySignature(a, r, keys); lastErr == nil {
+				break
+			}
+		}
+		if lastErr != nil {
+			return Approval{}, fmt.Errorf("la firma no valida con ninguna llave de approver_keys: %w", lastErr)
+		}
+	}
 	return a, writeJSON(filepath.Join(taskDir, "gate", "approval.json"), a)
 }
 
@@ -515,6 +619,8 @@ type Status struct {
 	Result   Result    `json:"result"`
 	Approval *Approval `json:"approval,omitempty"`
 	Cleared  bool      `json:"cleared"` // vía rápida, o HITL con aprobación vigente
+	// SignatureError explica por qué una aprobación vigente no vale por su firma.
+	SignatureError string `json:"signature_error,omitempty"`
 }
 
 // GetStatus recalcula la ruta y, si es HITL, comprueba la aprobación humana.
@@ -529,6 +635,16 @@ func GetStatus(taskDir string) (Status, error) {
 		if readJSON(filepath.Join(taskDir, "gate", "approval.json"), &a) == nil {
 			st.Approval = &a
 			st.Cleared = a.Head == r.Head && a.Dirty == r.Dirty && a.Cycle == r.Cycle && a.Reasons == reasonsHash(r) && a.By != ""
+			if st.Cleared {
+				keys, err := ApproverKeys(taskDir, r)
+				if err == nil && len(keys) > 0 {
+					err = verifySignature(a, r, keys)
+				}
+				if err != nil {
+					st.Cleared = false
+					st.SignatureError = err.Error()
+				}
+			}
 		}
 	}
 	return st, nil

@@ -92,7 +92,8 @@ conservan en las comprobaciones siguientes de la tarea.
   acceso de escritura: el FTD puede ampliar su `covers_paths` porque no tiene
   `approval_hash`, y borrar `gate/gate.json` descarta los motivos `--hitl`
   anteriores (un `gate.json` ilegible sí bloquea). La aprobación real es la
-  del PR.
+  del PR, salvo que el repositorio exija la firma con la llave de la Mac
+  (siguiente sección): entonces `approval.json` no se puede falsificar.
 - El motor no abre PRs. La integración local la hace `gate integrate`, que
   solo actúa con `gate status` en `0`.
 
@@ -123,6 +124,41 @@ misma terminal y devuelve el código de `bf` (`0` si se integró, `3` si vuelve 
 pedir intervención, `1` si hubo un error). Sin `--resume`, `gate approve`
 solo registra la aprobación. Puedes ejecutar `bf resume <registro>` después,
 también para tareas antiguas sin `gate/run_record`.
+
+## Firma con la llave de la Mac (Touch ID)
+
+Si el `.blackfactory.json` del commit base declara `approver_keys`, cada
+aprobación HITL se firma con una llave del Secure Enclave de la Mac, protegida
+con Touch ID (BCSX-R18). La clave privada nunca sale del chip, y sin tu dedo no
+hay firma.
+
+- `gate approve` construye el mensaje `bf-gate-approval-v1`: quién aprueba,
+  cuándo, rama, base, commit, árbol, ciclo y huella de los motivos. Lo firma con
+  el ayudante `bf-llave`, que está junto al ejecutable de `gate`. macOS muestra
+  el aviso de Touch ID con la rama y el commit leídos del propio mensaje.
+- La firma (ECDSA P-256) y la huella de la llave (`key_id`) van a
+  `approval.json`. `gate status`, `gate integrate` y `bf resume` solo dan la
+  tarea por aprobada si la firma valida con una de las `approver_keys` del
+  commit base, sobre el estado actual. Una aprobación escrita o retocada a mano
+  no vale, y `gate status` explica el motivo.
+- Sin `approver_keys`, nada cambia: la aprobación no se firma.
+- Las llaves se leen del commit base, no del árbol de trabajo, y ninguna bandera
+  las cambia. Si `.blackfactory.json` está en nivel D, solo cambian con un commit
+  manual del autor.
+
+Preparación, una sola vez, en la Mac:
+
+```bash
+swiftc -O 6_Filtro_de_Riesgo/llave/main.swift -o 6_Filtro_de_Riesgo/bf-llave
+6_Filtro_de_Riesgo/bf-llave crear ~/.blackfactory/llave/aprobador.llave
+# escribe la clave pública: pégala en "approver_keys" de .blackfactory.json y haz el commit a mano
+```
+
+El archivo de la llave solo sirve en ese Secure Enclave, así que copiarlo a otro
+equipo no permite firmar. La llave usa `.biometryCurrentSet`: si añades o borras
+huellas en Touch ID, deja de valer. En ese caso crea otra y cambia la clave
+pública en `approver_keys`. `gate approve --llave <archivo>` usa otro archivo
+de llave.
 
 ## Integración (`gate integrate`)
 
@@ -242,7 +278,8 @@ nombre se repite, que están los casos mínimos, que ninguna trampa da
 ## Archivos que escribe (`<dir-tarea>/gate/`)
 
 - `gate.json` y `gate.md`: ruta, motivos y estado del código comprobado.
-- `approval.json`: la aprobación humana (solo en `HITL`).
+- `approval.json`: la aprobación humana (solo en `HITL`), con `signature` y
+  `key_id` si el repositorio declara `approver_keys`.
 
 ## Compilación y uso
 

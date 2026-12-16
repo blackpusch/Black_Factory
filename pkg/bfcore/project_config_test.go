@@ -383,3 +383,28 @@ func TestFreeProvidersOnlyFromBase(t *testing.T) {
 		t.Fatalf("base: %+v %v", merged, err)
 	}
 }
+
+func TestApproverKeys(t *testing.T) {
+	// Clave pública P-256 real escrita por bf-llave (DER SubjectPublicKeyInfo).
+	const key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9Q6cimAc2oIjdJHSm3GGZKj2xSVrMJSG2NqmUQFlsII/I51KYfe/ZT/6gHrQuN6sl7oGBN7dJid52T4NEyNl5Q=="
+	cfg, err := ParseProjectConfig([]byte(`{"approver_keys": [" ` + key + ` "]}`))
+	if err != nil || len(cfg.ApproverKeys) != 1 || cfg.ApproverKeys[0] != key {
+		t.Fatalf("parse: %+v %v", cfg, err)
+	}
+	if id := ApproverKeyID(key); len(id) != 16 {
+		t.Fatalf("huella: %q", id)
+	}
+	for _, bad := range []string{`"no-es-base64!"`, `"aG9sYQ=="`} {
+		if _, err := ParseProjectConfig([]byte(`{"approver_keys": [` + bad + `]}`)); err == nil {
+			t.Errorf("%s debe rechazarse", bad)
+		}
+	}
+	merged, err := MergeProjectConfig(ProjectConfig{}, ProjectConfig{ApproverKeys: []string{key}})
+	if err != nil || len(merged.ApproverKeys) != 0 {
+		t.Fatalf("las llaves no llegan por override: %+v %v", merged, err)
+	}
+	merged, err = MergeProjectConfig(ProjectConfig{ApproverKeys: []string{key}}, ProjectConfig{})
+	if err != nil || len(merged.ApproverKeys) != 1 {
+		t.Fatalf("base: %+v %v", merged, err)
+	}
+}

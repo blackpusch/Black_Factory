@@ -2,6 +2,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -727,5 +733,71 @@ func TestBenchUsage(t *testing.T) {
 	e, _, errOut := testEnv(false, "")
 	if c := run([]string{"bench", "--repo", repo, "--vault", t.TempDir(), "--project", "app"}, e); c != exitError || !strings.Contains(errOut.String(), "risk_zones.md") {
 		t.Errorf("bóveda sin wiki/risk_zones.md: %d %s", c, errOut)
+	}
+}
+
+// Si el commit base declara approver_keys, gate approve firma con bf-llave
+// (junto a gate) y la llave de --llave; sin el ayudante no aprueba.
+func TestApproveSignsWithMacKey(t *testing.T) {
+	t.Parallel()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, _ := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	pub := base64.StdEncoding.EncodeToString(der)
+	cfg, _ := json.Marshal(map[string]any{"approver_keys": []string{pub}})
+	b := buildtest.Built(t, buildtest.Options{
+		InitFiles: map[string]string{".blackfactory.json": string(cfg)},
+		Files:     map[string]string{"src/x.go": "package x\n"},
+		Covers:    []string{"src/"},
+	})
+	p, err := reviewers.Packet(b.TaskDir, b.Vault, buildtest.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	writeT(t, dir, "lgtm.md", "[✅ LGTM]\n")
+	for _, role := range p.Required {
+		if _, err := reviewers.Submit(b.TaskDir, p.ID, role, filepath.Join(dir, "lgtm.md"), buildtest.Now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := approver.Decide(b.TaskDir, 0, buildtest.Now); err != nil {
+		t.Fatal(err)
+	}
+	e, out, errOut := testEnv(true, "aprobar\n")
+	if code := run([]string{"check", b.TaskDir, "--hitl", "revisión solicitada"}, e); code != exitPending {
+		t.Fatalf("gate check: %d, %s", code, errOut)
+	}
+
+	root := t.TempDir()
+	gate, _ := fakeGateAndBF(t, root, true)
+	var gotHelper, gotKey string
+	e.executable = func() (string, error) { return gate, nil }
+	e.sign = func(helper, keyFile string, msg []byte) (string, error) {
+		gotHelper, gotKey = helper, keyFile
+		if !strings.Contains(string(msg), `"formato":"bf-gate-approval-v1"`) {
+			t.Errorf("mensaje sin formato: %s", msg)
+		}
+		h := sha256.Sum256(msg)
+		sig, err := ecdsa.SignASN1(rand.Reader, priv, h[:])
+		return base64.StdEncoding.EncodeToString(sig), err
+	}
+	if code := run([]string{"approve", b.TaskDir, "--by", "Black", "--llave", "/x/mi.llave"}, e); code != exitError || !strings.Contains(errOut.String(), "bf-llave") {
+		t.Fatalf("sin el ayudante no se aprueba: %d, %s", code, errOut)
+	}
+	writeT(t, root, "6_Filtro_de_Riesgo/bf-llave", "")
+	e.in = strings.NewReader("aprobar\n")
+	if code := run([]string{"approve", b.TaskDir, "--by", "Black", "--llave", "/x/mi.llave"}, e); code != exitOK {
+		t.Fatalf("gate approve: %d, %s", code, errOut)
+	}
+	realGate, _ := filepath.EvalSymlinks(gate)
+	if gotHelper != filepath.Join(filepath.Dir(realGate), "bf-llave") || gotKey != "/x/mi.llave" ||
+		!strings.Contains(out.String(), "Touch ID") || !strings.Contains(out.String(), "firmado con la llave") {
+		t.Fatalf("ayudante %q llave %q\n%s", gotHelper, gotKey, out)
+	}
+	if code := run([]string{"status", b.TaskDir}, e); code != exitOK {
+		t.Fatalf("gate status: %d, %s", code, errOut)
 	}
 }

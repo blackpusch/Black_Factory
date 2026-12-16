@@ -260,6 +260,25 @@
         "TestSamePacketIncludesBCSXGuard",
         "TestBenchBCSXGuardUsesParentRegistry"
       ]
+    },
+    {
+      "id": "BCSX-R18",
+      "nombre": "Firma de la aprobación con la llave de la Mac",
+      "enunciado": "Si el .blackfactory.json del commit base declara approver_keys, gate approve firma la aprobación con bf-llave (6_Filtro_de_Riesgo/llave/main.swift: Secure Enclave y Touch ID) sobre la rama, la base, el commit, el árbol, el ciclo y los motivos que vio la persona. Una aprobación sin firma válida de una de esas llaves no despeja la tarea ni se integra. Sin approver_keys, nada cambia.",
+      "origen": "Hoja de ruta, punto 2 (manual)",
+      "archivos": [
+        "6_Filtro_de_Riesgo/engine/riskgate.go",
+        "6_Filtro_de_Riesgo/engine/cmd/gate/main.go",
+        "pkg/bfcore/approver_key.go"
+      ],
+      "pruebas": [
+        "TestApprovalSignatureRequired",
+        "TestForgedApprovalRejected",
+        "TestApprovalWithoutKeysUnchanged",
+        "TestApprovalMessage",
+        "TestApproveSignsWithMacKey",
+        "TestApproverKeys"
+      ]
     }
   ]
 }
