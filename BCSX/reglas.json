@@ -298,6 +298,22 @@
         "TestGateBastionRules",
         "TestGateBastionEndToEnd"
       ]
+    },
+    {
+      "id": "BCSX-R20",
+      "nombre": "Carril corto determinista",
+      "enunciado": "Solo con \"short_lane\": true en el .blackfactory.json del commit base, y si una regla determinista lo permite (FTD acotado sin decisiones abiertas, entre 1 y 20 rutas de nivel A o B, sin zonas de riesgo, con rama destino y pruebas), un solo agente hace el cambio sin spec, builder ni revisores. Después se exigen pruebas en verde, archivos dentro de las rutas afectadas y de los límites de la vía rápida, nivel A o B, sin avisos G4, señales de riesgo ni hallazgos graves de BASTION. Si todo cumple, la rama sube y se abre un PR en borrador que nunca se integra solo; si algo falla, el intento se descarta y la tarea sigue por el carril normal.",
+      "origen": "Hoja de ruta, punto 5 (manual)",
+      "archivos": [
+        "Orchestrator/engine/shortlane.go"
+      ],
+      "pruebas": [
+        "TestShortLanePre",
+        "TestShortLanePost",
+        "TestRunShortLaneOpensPR",
+        "TestRunShortLaneFallsBack",
+        "TestResumeShortPRIsTerminal"
+      ]
     }
   ]
 }

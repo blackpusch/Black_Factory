@@ -408,3 +408,16 @@ func TestApproverKeys(t *testing.T) {
 		t.Fatalf("base: %+v %v", merged, err)
 	}
 }
+
+func TestShortLaneOnlyFromBase(t *testing.T) {
+	cfg, err := ParseProjectConfig([]byte(`{"short_lane": true}`))
+	if err != nil || !cfg.ShortLane {
+		t.Fatalf("parse: %+v %v", cfg, err)
+	}
+	if m, _ := MergeProjectConfig(ProjectConfig{}, ProjectConfig{ShortLane: true}); m.ShortLane {
+		t.Fatal("short_lane no llega por override")
+	}
+	if m, _ := MergeProjectConfig(ProjectConfig{ShortLane: true}, ProjectConfig{}); !m.ShortLane {
+		t.Fatal("short_lane de la base")
+	}
+}

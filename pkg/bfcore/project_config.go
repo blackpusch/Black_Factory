@@ -49,6 +49,11 @@ type ProjectConfig struct {
 	// Bastion activa los escáneres de BASTION (gitleaks, opengrep, trivy) en el
 	// paquete de revisión de cada tarea. Solo cuenta el valor del commit base.
 	Bastion bool `json:"bastion,omitempty"`
+
+	// ShortLane permite el carril corto: una regla determinista decide si una
+	// tarea pequeña salta spec, builder y revisores y termina en un PR en
+	// borrador. Solo cuenta el valor del commit base.
+	ShortLane bool `json:"short_lane,omitempty"`
 }
 
 // Niveles de riesgo por ruta declarables en ProjectConfig.Levels.
@@ -157,6 +162,7 @@ func normalizeAndValidateProjectConfig(cfg ProjectConfig) (ProjectConfig, error)
 		Maturity:      strings.TrimSpace(cfg.Maturity),
 		FreeProviders: cfg.FreeProviders,
 		Bastion:       cfg.Bastion,
+		ShortLane:     cfg.ShortLane,
 	}
 	for _, k := range cfg.ApproverKeys {
 		k = strings.TrimSpace(k)
@@ -337,13 +343,14 @@ func LoadProjectConfigFromGit(repo, ref string) (ProjectConfig, error) {
 // Si ninguno define Maturity, fija MaturityProd ("prod"). Levels se toma siempre de base
 // (el archivo) y nunca de overrides. Valida la configuracion resultante.
 func MergeProjectConfig(base, overrides ProjectConfig) (ProjectConfig, error) {
-	// FreeProviders, ApproverKeys, Bastion y Levels salen siempre de la base: no hay override.
+	// FreeProviders, ApproverKeys, Bastion, ShortLane y Levels salen siempre de la base: no hay override.
 	merged := ProjectConfig{
 		Maturity:      strings.TrimSpace(base.Maturity),
 		Levels:        cloneLevels(base.Levels),
 		FreeProviders: base.FreeProviders,
 		ApproverKeys:  append([]string(nil), base.ApproverKeys...),
 		Bastion:       base.Bastion,
+		ShortLane:     base.ShortLane,
 	}
 	if ov := strings.TrimSpace(overrides.Maturity); ov != "" {
 		merged.Maturity = ov

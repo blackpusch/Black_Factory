@@ -28,7 +28,7 @@ const EventTaskClosed = "task_closed"
 const StageAbandoned = "abandoned"
 
 // closingStages: etapas en las que Run/Resume emiten task_closed.
-var closingStages = map[string]bool{StageIntegrated: true, StageAborted: true, StageEscalated: true}
+var closingStages = map[string]bool{StageIntegrated: true, StageAborted: true, StageEscalated: true, StageShortPR: true}
 
 // Valores de gate_route.
 const (
