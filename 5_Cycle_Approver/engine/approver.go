@@ -751,7 +751,9 @@ func applyAnchorGate(d *Decision, worktree string) {
 
 func anchored(worktree, file string, line int) bool {
 	clean := filepath.Clean(filepath.FromSlash(file))
-	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+	// IsLocal rechaza rutas absolutas, con raíz («\etc» en Windows), con
+	// unidad o que suben con «..».
+	if !filepath.IsLocal(clean) || strings.HasPrefix(file, "/") || strings.HasPrefix(file, "\\") {
 		return false
 	}
 	raw, err := os.ReadFile(filepath.Join(worktree, clean))
