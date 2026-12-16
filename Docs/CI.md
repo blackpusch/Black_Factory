@@ -1,7 +1,7 @@
 # CI de Black Factory
 
-El workflow [`ci.yml`](../.github/workflows/ci.yml) cubre los diez módulos Go:
-`pkg/bfcore`, `GengiSWAP/engine`, `0_Brain/engine` … `6_Filtro_de_Riesgo/engine` y `Orchestrator/engine`.
+El workflow [`ci.yml`](../.github/workflows/ci.yml) cubre los once módulos Go:
+`pkg/bfcore`, `GengiSWAP/engine`, `0_Brain/engine` … `6_Filtro_de_Riesgo/engine`, `Orchestrator/engine` e `IRIS/optics`.
 
 ## Cuándo corre
 
@@ -17,7 +17,7 @@ El workflow [`ci.yml`](../.github/workflows/ci.yml) cubre los diez módulos Go:
 
 | Job | Qué hace | Falla si… |
 | :--- | :--- | :--- |
-| `test` (ubuntu, windows) | `go vet` + `go test -count=1 ./...` en los diez módulos, con `CGO_ENABLED=0`. macOS se valida en local | algún módulo falla. Recorre todos para mostrar todos los fallos de una vez |
+| `test` (ubuntu, windows) | `go vet` + `go test -count=1 ./...` en los once módulos, con `CGO_ENABLED=0`. macOS se valida en local | algún módulo falla. Recorre todos para mostrar todos los fallos de una vez |
 | `vulncheck` | `govulncheck` (v1.1.4) por módulo | hay una vulnerabilidad alcanzable en el código o en una dependencia |
 | `race` | `go test -race -count=1 ./...` (necesita CGO) | hay una carrera de datos o un test falla |
 | `lint` | `staticcheck` v0.8.2 por módulo | staticcheck informa algo |
@@ -43,7 +43,7 @@ Cuando el fuzzer encuentra un fallo:
 
 ```sh
 for m in pkg/bfcore GengiSWAP/engine 0_Brain/engine 1_Intake/engine 2_Spec_Writer/engine \
-         3_Builder/engine 4_Revisores/engine 5_Cycle_Approver/engine 6_Filtro_de_Riesgo/engine Orchestrator/engine; do
+         3_Builder/engine 4_Revisores/engine 5_Cycle_Approver/engine 6_Filtro_de_Riesgo/engine Orchestrator/engine IRIS/optics; do
   (cd "$m" && go vet ./... && go test -race -count=1 ./... && staticcheck ./...) || echo "FALLA $m"
 done
 (cd pkg/bfcore && go test -run '^$' -fuzz '^FuzzRedactAllG4$' -fuzztime 1m .)
