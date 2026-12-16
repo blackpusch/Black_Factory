@@ -497,10 +497,35 @@ func Check(taskDir string, forced []string, now time.Time) (Result, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return r, err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "gate.md"), []byte(render(r)), 0o644); err != nil {
+	md := render(r)
+	if r.Route == RouteHITL {
+		if b := HumanBrief(taskDir); !b.Empty() {
+			// Bloque sangrado: el texto de los revisores no puede cerrar una valla.
+			md += "\n    " + strings.ReplaceAll(strings.TrimRight(b.Render(), "\n"), "\n", "\n    ") + "\n"
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "gate.md"), []byte(md), 0o644); err != nil {
 		return r, err
 	}
 	return r, writeJSON(filepath.Join(dir, "gate.json"), r)
+}
+
+// HumanBrief une los bloques «Para la persona» de los informes del panel
+// vigente. Es solo información para el HITL: si algo no se puede leer,
+// devuelve un resumen vacío y nunca cambia la ruta ni la aprobación.
+func HumanBrief(taskDir string) reviewers.Brief {
+	st, err := reviewers.GetStatus(taskDir)
+	if err != nil || !st.Current {
+		return reviewers.Brief{}
+	}
+	var reps []reviewers.Report
+	for _, role := range st.Submitted {
+		var rep reviewers.Report
+		if readJSON(filepath.Join(taskDir, "review", role+".json"), &rep) == nil {
+			reps = append(reps, rep)
+		}
+	}
+	return reviewers.MergeBrief(reps)
 }
 
 func render(r Result) string {

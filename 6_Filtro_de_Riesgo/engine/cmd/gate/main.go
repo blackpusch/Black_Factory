@@ -221,6 +221,7 @@ func cmdApprove(args []string, e env) int {
 		signer = func(msg []byte) (string, error) { return e.sign(helper, kf, msg) }
 	}
 	printResult(e.out, pos[0], st.Result)
+	fmt.Fprint(e.out, riskgate.HumanBrief(pos[0]).Render())
 	fmt.Fprintf(e.out, "Vas a aprobar la integración de %s (commit %s) como %q.\n", st.Result.Branch, st.Result.Head, *by)
 	if signer != nil {
 		fmt.Fprintln(e.out, "La aprobación se firma con la llave de la Mac: tras confirmar, pon el dedo en Touch ID.")
@@ -392,6 +393,7 @@ func cmdStatus(args []string, e env) int {
 			fmt.Fprintf(e.out, "  aprobación sin validez: %s (repite gate approve)\n", st.SignatureError)
 		default:
 			fmt.Fprintln(e.out, "  pendiente de aprobación humana (gate approve)")
+			fmt.Fprint(e.out, riskgate.HumanBrief(pos[0]).Render())
 		}
 	}
 	if !st.Cleared {

@@ -54,6 +54,9 @@ agrupa los hallazgos duplicados y decide:
   imposible (línea más allá del final del archivo, archivo inexistente citado
   más allá de la línea 1, ruta fuera del worktree) pasa a nota con la marca
   `[sin-anclaje]`: una ubicación inventada no frena la aprobación.
+- **Confianza (BCSX-R23):** un `P1` cuya confianza más alta entre revisores
+  (`[P1|N]`) es menor que 7 pasa a nota con la marca `[confianza-N]`. Sin
+  confianza declarada cuenta como plena; un `P0` bloquea siempre.
 - El historial vive en archivos de la carpeta de la tarea. Borrarlo reinicia
   el contador: no es un control de seguridad, igual que el resto de la
   tubería.

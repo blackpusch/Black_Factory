@@ -85,6 +85,10 @@ conservan en las comprobaciones siguientes de la tarea.
   ciclo y a los motivos que vio la persona: un cambio de código o un motivo
   nuevo (por ejemplo, otro `--hitl`) la invalida. Si el estado cambia mientras
   la persona confirma, `gate approve` no registra nada y pide repetir.
+- En una ruta HITL, `gate approve`, `gate status` y `gate.md` muestran el
+  bloque «Para la persona» de los informes (archivos que mirar primero,
+  esfuerzo, modos de fallo y cumplimiento del documento; BCSX-R24). Es solo
+  información: no cambia la ruta ni lo que se firma.
 - `gate approve` exige una terminal interactiva y escribir «aprobar». Es una
   barrera contra la aprobación accidental de un agente, no un control de
   seguridad: un proceso con una pseudoterminal podría simularla. Los archivos
