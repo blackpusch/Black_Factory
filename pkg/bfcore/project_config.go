@@ -45,6 +45,10 @@ type ProjectConfig struct {
 	// gate approve. Si hay alguna, una aprobación sin firma válida de una de
 	// ellas no vale. Solo cuenta el valor del commit base.
 	ApproverKeys []string `json:"approver_keys,omitempty"`
+
+	// Bastion activa los escáneres de BASTION (gitleaks, opengrep, trivy) en el
+	// paquete de revisión de cada tarea. Solo cuenta el valor del commit base.
+	Bastion bool `json:"bastion,omitempty"`
 }
 
 // Niveles de riesgo por ruta declarables en ProjectConfig.Levels.
@@ -152,6 +156,7 @@ func normalizeAndValidateProjectConfig(cfg ProjectConfig) (ProjectConfig, error)
 	out := ProjectConfig{
 		Maturity:      strings.TrimSpace(cfg.Maturity),
 		FreeProviders: cfg.FreeProviders,
+		Bastion:       cfg.Bastion,
 	}
 	for _, k := range cfg.ApproverKeys {
 		k = strings.TrimSpace(k)
@@ -332,12 +337,13 @@ func LoadProjectConfigFromGit(repo, ref string) (ProjectConfig, error) {
 // Si ninguno define Maturity, fija MaturityProd ("prod"). Levels se toma siempre de base
 // (el archivo) y nunca de overrides. Valida la configuracion resultante.
 func MergeProjectConfig(base, overrides ProjectConfig) (ProjectConfig, error) {
-	// FreeProviders, ApproverKeys y Levels salen siempre de la base: no hay override.
+	// FreeProviders, ApproverKeys, Bastion y Levels salen siempre de la base: no hay override.
 	merged := ProjectConfig{
 		Maturity:      strings.TrimSpace(base.Maturity),
 		Levels:        cloneLevels(base.Levels),
 		FreeProviders: base.FreeProviders,
 		ApproverKeys:  append([]string(nil), base.ApproverKeys...),
+		Bastion:       base.Bastion,
 	}
 	if ov := strings.TrimSpace(overrides.Maturity); ov != "" {
 		merged.Maturity = ov

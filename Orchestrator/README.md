@@ -177,7 +177,7 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   shell), `sidecars` (`[".uid", ".import"]`), `ignore_generated` (`[".godot/**"]`) y
   `free_providers` (`true` permite OpenCode y Grok en `intake` y `retro`; ver
   «Proveedores gratuitos») y `approver_keys` (claves públicas de `bf-llave`: las
-  aprobaciones HITL se firman con Touch ID; ver `6_Filtro_de_Riesgo/README.md`).
+  aprobaciones HITL se firman con Touch ID; ver `6_Filtro_de_Riesgo/README.md`) y `bastion` (`true` activa los escáneres de seguridad; ver `BASTION/README.md`).
 - `levels` asigna niveles A, C y D por ruta. Las rutas sin patrón son B. El gate
   usa los niveles del commit base y detiene la tarea si la configuración es
   ilegible o inválida. A amplía la vía rápida a 40 archivos y 200 KiB, B conserva

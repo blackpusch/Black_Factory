@@ -1,0 +1,296 @@
+package bfcore
+
+import (
+	"bytes"
+	"context"
+	_ "embed" // reglas de opengrep
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+// BCSX-R19: Escáneres de BASTION en el diff
+
+// Versiones fijas de las herramientas de BASTION (BASTION/instalar.sh las
+// instala con su SHA-256). Otra versión es un error: el resultado debe ser
+// reproducible entre el paquete de revisión y el gate.
+var BastionVersions = map[string]string{"gitleaks": "8.30.1", "opengrep": "2.1.0", "trivy": "0.77.0"}
+
+//go:embed bastion/opengrep.yaml
+var bastionRules []byte
+
+// BastionTimeout limita cada herramienta.
+const BastionTimeout = 5 * time.Minute
+
+// BastionFinding es un hallazgo de una herramienta de BASTION. Nunca incluye
+// el valor de un secreto.
+type BastionFinding struct {
+	Tool     string `json:"tool"`
+	Rule     string `json:"rule"`
+	File     string `json:"file"`
+	Line     int    `json:"line,omitempty"`
+	Severity string `json:"severity"`
+	Grave    bool   `json:"grave"` // motivo de HITL en el gate
+	Message  string `json:"message"`
+}
+
+// BastionBinDir es donde se buscan las herramientas: $BF_BASTION_BIN o
+// ~/.blackfactory/bastion/bin.
+func BastionBinDir() (string, error) {
+	if d := strings.TrimSpace(os.Getenv("BF_BASTION_BIN")); d != "" {
+		return d, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".blackfactory", "bastion", "bin"), nil
+}
+
+var versionRe = regexp.MustCompile(`\d+\.\d+\.\d+`)
+
+// RunBastion escanea los archivos cambiados (rutas relativas al worktree,
+// con su contenido actual) con gitleaks, opengrep y trivy, sin red. Falla si
+// falta una herramienta o su versión no es la fijada (fallo cerrado).
+func RunBastion(ctx context.Context, worktree string, files []string) ([]BastionFinding, error) {
+	bin, err := BastionBinDir()
+	if err != nil {
+		return nil, err
+	}
+	tools := map[string]string{}
+	for name, want := range BastionVersions {
+		path := filepath.Join(bin, name)
+		out, err := runTool(ctx, path, "--version")
+		if name == "gitleaks" && err != nil {
+			out, err = runTool(ctx, path, "version")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("BASTION: falta %s %s en %s (instálalo con BASTION/instalar.sh): %w", name, want, bin, err)
+		}
+		if got := versionRe.FindString(string(out)); got != want {
+			return nil, fmt.Errorf("BASTION: %s es la versión %q y se exige %s (BASTION/instalar.sh)", name, got, want)
+		}
+		tools[name] = path
+	}
+	// Copia aislada de los archivos cambiados: solo eso se escanea.
+	scan, err := os.MkdirTemp("", "bf-bastion-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(scan)
+	src := filepath.Join(scan, "src")
+	n := 0
+	for _, f := range files {
+		data, err := os.ReadFile(filepath.Join(worktree, filepath.FromSlash(f)))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // borrado en la tarea
+		}
+		if err != nil {
+			return nil, fmt.Errorf("BASTION: %s: %w", f, err)
+		}
+		dst := filepath.Join(src, filepath.FromSlash(f))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			return nil, err
+		}
+		n++
+	}
+	if n == 0 {
+		return []BastionFinding{}, nil
+	}
+	rules := filepath.Join(scan, "opengrep.yaml")
+	if err := os.WriteFile(rules, bastionRules, 0o644); err != nil {
+		return nil, err
+	}
+	var all []BastionFinding
+
+	report := filepath.Join(scan, "gitleaks.json")
+	if _, err := runTool(ctx, tools["gitleaks"], "dir", src, "--no-banner", "--redact", "--exit-code", "0",
+		"--report-format", "json", "--report-path", report); err != nil {
+		return nil, fmt.Errorf("BASTION: gitleaks: %w", err)
+	}
+	raw, err := os.ReadFile(report)
+	if err != nil {
+		return nil, fmt.Errorf("BASTION: gitleaks sin informe: %w", err)
+	}
+	f, err := ParseGitleaks(raw, src)
+	if err != nil {
+		return nil, err
+	}
+	all = append(all, f...)
+
+	out, err := runTool(ctx, tools["opengrep"], "scan", "--json", "--quiet", "--metrics=off", "--disable-version-check",
+		"--config", rules, src)
+	if err != nil {
+		return nil, fmt.Errorf("BASTION: opengrep: %w", err)
+	}
+	if f, err = ParseOpengrep(out, src); err != nil {
+		return nil, err
+	}
+	all = append(all, f...)
+
+	cache := filepath.Join(bin, "..", "trivy-cache")
+	out, err = runTool(ctx, tools["trivy"], "fs", "--quiet", "--format", "json", "--scanners", "vuln,misconfig",
+		"--skip-db-update", "--skip-java-db-update", "--skip-check-update", "--offline-scan", "--cache-dir", cache, src)
+	if err != nil {
+		return nil, fmt.Errorf("BASTION: trivy (¿base de datos descargada? BASTION/instalar.sh): %w", err)
+	}
+	if f, err = ParseTrivy(out); err != nil {
+		return nil, err
+	}
+	all = append(all, f...)
+	SortBastion(all)
+	return all, nil
+}
+
+func runTool(ctx context.Context, path string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, BastionTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = append(os.Environ(), "SEMGREP_SEND_METRICS=off", "TRIVY_NO_PROGRESS=true", "DO_NOT_TRACK=1")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return out, fmt.Errorf("%w: %s", err, clip(strings.TrimSpace(stderr.String()), 300))
+	}
+	return out, nil
+}
+
+// rel convierte una ruta del escaneo en la ruta relativa al worktree.
+func rel(src, p string) string {
+	if r, err := filepath.Rel(src, p); err == nil && !strings.HasPrefix(r, "..") {
+		return filepath.ToSlash(r)
+	}
+	return filepath.ToSlash(p)
+}
+
+func clip(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
+}
+
+// ParseGitleaks lee el informe JSON de gitleaks. Todo secreto es grave, y el
+// valor nunca se copia.
+func ParseGitleaks(raw []byte, src string) ([]BastionFinding, error) {
+	var items []struct {
+		RuleID      string
+		File        string
+		StartLine   int
+		Description string
+	}
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, fmt.Errorf("BASTION: informe de gitleaks ilegible: %w", err)
+	}
+	out := []BastionFinding{}
+	for _, it := range items {
+		out = append(out, BastionFinding{Tool: "gitleaks", Rule: it.RuleID, File: rel(src, it.File), Line: it.StartLine,
+			Severity: "SECRET", Grave: true, Message: clip(it.Description, 200)})
+	}
+	return out, nil
+}
+
+// ParseOpengrep lee la salida JSON de opengrep: ERROR es grave.
+func ParseOpengrep(raw []byte, src string) ([]BastionFinding, error) {
+	var r struct {
+		Results []struct {
+			CheckID string `json:"check_id"`
+			Path    string `json:"path"`
+			Start   struct {
+				Line int `json:"line"`
+			} `json:"start"`
+			Extra struct {
+				Severity string `json:"severity"`
+				Message  string `json:"message"`
+			} `json:"extra"`
+		} `json:"results"`
+		Errors []struct {
+			Message string `json:"message"`
+			Level   string `json:"level"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, fmt.Errorf("BASTION: salida de opengrep ilegible: %w", err)
+	}
+	for _, e := range r.Errors {
+		if strings.EqualFold(e.Level, "error") {
+			return nil, fmt.Errorf("BASTION: opengrep: %s", clip(e.Message, 300))
+		}
+	}
+	out := []BastionFinding{}
+	for _, it := range r.Results {
+		sev := strings.ToUpper(it.Extra.Severity)
+		out = append(out, BastionFinding{Tool: "opengrep", Rule: it.CheckID, File: rel(src, it.Path), Line: it.Start.Line,
+			Severity: sev, Grave: sev == "ERROR", Message: clip(it.Extra.Message, 200)})
+	}
+	return out, nil
+}
+
+// ParseTrivy lee la salida JSON de trivy fs: CRITICAL y HIGH son graves.
+func ParseTrivy(raw []byte) ([]BastionFinding, error) {
+	var r struct {
+		Results []struct {
+			Target          string
+			Vulnerabilities []struct {
+				VulnerabilityID  string
+				PkgName          string
+				InstalledVersion string
+				Severity         string
+				Title            string
+			}
+			Misconfigurations []struct {
+				ID            string
+				Severity      string
+				Title         string
+				CauseMetadata struct{ StartLine int }
+			}
+		}
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, fmt.Errorf("BASTION: salida de trivy ilegible: %w", err)
+	}
+	grave := func(s string) bool { return s == "CRITICAL" || s == "HIGH" }
+	out := []BastionFinding{}
+	for _, res := range r.Results {
+		for _, v := range res.Vulnerabilities {
+			sev := strings.ToUpper(v.Severity)
+			out = append(out, BastionFinding{Tool: "trivy", Rule: v.VulnerabilityID, File: filepath.ToSlash(res.Target),
+				Severity: sev, Grave: grave(sev), Message: clip(fmt.Sprintf("%s %s: %s", v.PkgName, v.InstalledVersion, v.Title), 200)})
+		}
+		for _, m := range res.Misconfigurations {
+			sev := strings.ToUpper(m.Severity)
+			out = append(out, BastionFinding{Tool: "trivy", Rule: m.ID, File: filepath.ToSlash(res.Target), Line: m.CauseMetadata.StartLine,
+				Severity: sev, Grave: grave(sev), Message: clip(m.Title, 200)})
+		}
+	}
+	return out, nil
+}
+
+// SortBastion ordena los hallazgos de forma estable.
+func SortBastion(f []BastionFinding) {
+	sort.SliceStable(f, func(i, j int) bool {
+		a, b := f[i], f[j]
+		if a.Tool != b.Tool {
+			return a.Tool < b.Tool
+		}
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		return a.Rule < b.Rule
+	})
+}

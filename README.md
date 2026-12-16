@@ -11,7 +11,7 @@ Repositorio oficial: `https://github.com/blackpusch/Black_Factory`
 - [GengiSWAP](GengiSWAP/README.md) (activo) es el primer núcleo, del que nació Black Factory. Ejecuta los chunks de forma determinista.
 - [BCSX](BCSX/README.md) (activo) define la ley de calidad de producto y de producción.
 - [IRIS CORE](IRIS/README.md) (en construcción) es el ojo de Black Factory para la interfaz y la experiencia de usuario (UI/UX). Su motor óptico determinista, `iris-optics` (I2), ya mide capturas; el enganche a `4_Revisores` llega en I4.
-- **Security CORE** está previsto después de IRIS CORE.
+- [BASTION-CORE](BASTION/README.md) (v0) es el núcleo de seguridad: gitleaks, opengrep y trivy, con versión fija, escanean los archivos cambiados de cada tarea en los repositorios que lo activan (`"bastion": true`).
 - **Quality** es una idea en definición.
 
 ## Subdirectories & System Boundaries

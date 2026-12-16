@@ -6,6 +6,7 @@ package reviewers
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -87,6 +88,11 @@ type PacketInfo struct {
 	SoftReasons []string `json:"soft_reasons,omitempty"`
 	// BCSXGuard lista los archivos de reglas cambiados sin actualizar el registro.
 	BCSXGuard []string `json:"bcsx_guard,omitempty"`
+	// BastionScanned indica que el commit base activa BASTION ("bastion": true);
+	// Bastion son los hallazgos de gitleaks, opengrep y trivy en los archivos
+	// cambiados.
+	BastionScanned bool                    `json:"bastion_scanned,omitempty"`
+	Bastion        []bfcore.BastionFinding `json:"bastion,omitempty"`
 }
 
 func git(dir string, args ...string) (string, error) {
@@ -478,6 +484,13 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 		}
 		reg.Reglas = append(reg.Reglas, effReg.Reglas...)
 	}
+	// BCSX-R19: Escáneres de BASTION en el diff
+	var bastion []bfcore.BastionFinding
+	if cfg.Bastion {
+		if bastion, err = bfcore.RunBastion(context.Background(), man.Worktree, s.files); err != nil {
+			return PacketInfo{}, "", err
+		}
+	}
 	// G4, señales, tier, niveles y motivos blandos: una sola fuente de verdad.
 	a := AssessDiff(s.diff, s.files, zones, cfg.Levels)
 	maturity := strings.TrimSpace(man.Maturity)
@@ -502,7 +515,8 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 		Tier: a.Tier, TierReasons: a.TierReasons, UI: a.UI, Required: a.Required, ChangedFiles: s.files, RiskZones: zones, G4Warnings: a.G4Warnings, G4Hits: a.G4Hits, Signals: a.Signals, SignalsCapped: a.SignalsCapped,
 		DiffBytes: len(s.diff), DiffTruncated: len(s.diff) > MaxDiffBytes, CreatedAt: now.Format(time.RFC3339),
 		Level: a.Level, LevelFiles: a.LevelFiles, SoftReasons: a.SoftReasons,
-		BCSXGuard: bfcore.BCSXGuard(reg, s.files),
+		BCSXGuard:      bfcore.BCSXGuard(reg, s.files),
+		BastionScanned: cfg.Bastion, Bastion: bastion,
 	}
 	return info, s.diff, nil
 }
@@ -564,6 +578,23 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 		// más " [prueba]" si el aviso está en una prueba).
 		for _, w := range p.G4Warnings {
 			fmt.Fprintf(&b, "- %s\n", w)
+		}
+	}
+	if p.BastionScanned {
+		b.WriteString("\n## BASTION (gitleaks, opengrep, trivy)\n\n")
+		if len(p.Bastion) == 0 {
+			b.WriteString("- Sin hallazgos en los archivos cambiados.\n")
+		}
+		for _, f := range p.Bastion {
+			grave := ""
+			if f.Grave {
+				grave = " **[grave]**"
+			}
+			loc := f.File
+			if f.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+			}
+			fmt.Fprintf(&b, "- %s %s (%s, %s)%s: %s\n", f.Tool, f.Rule, loc, f.Severity, grave, strings.ReplaceAll(f.Message, "`", "'"))
 		}
 	}
 	b.WriteString(reworkScopeSection(p, taskDir))
