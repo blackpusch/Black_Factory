@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -457,6 +458,13 @@ func (r *run) finish(err error) (Result, error) {
 	case errors.Is(err, ErrNetwork):
 		when = "cuando vuelva la red"
 	default:
+		// Cualquier otro error deja el registro como estaba: sigue siendo
+		// reanudable. Se dice cómo, sin disfrazarlo de pausa por cuota o red.
+		if r.res.TaskDir != "" && r.res.WorkItem != "" && !slices.Contains(Stages(), r.res.Stage) && !strings.Contains(err.Error(), "bf resume ") {
+			hint := "se puede reanudar: bf resume " + r.recordPath()
+			r.res.Message = hint
+			err = fmt.Errorf("%w — %s", err, hint)
+		}
 		return r.res, err
 	}
 	if r.res.Stage != StagePaused {
@@ -842,9 +850,28 @@ func (r *run) reviewAndDecide(ctx context.Context) (approver.Decision, error) {
 		return approver.Decision{}, fmt.Errorf("review packet: %w", err)
 	}
 	r.event("4_Revisores", "packet", fmt.Sprintf("tier-%d", p.Tier), 0, map[string]any{"required": p.Required})
+	// Un informe del mismo paquete con el worktree sin cambios sigue valiendo
+	// (p. ej., tras reanudar por un review submit agotado, cuota o red): solo
+	// se lanzan los revisores que faltan.
+	toRun := p.Required
+	if st, err := reviewers.GetStatus(r.res.TaskDir); err == nil && st.Current {
+		var reused []string
+		for _, role := range p.Required {
+			if !slices.Contains(st.Missing, role) {
+				reused = append(reused, role)
+			}
+		}
+		if len(reused) > 0 {
+			r.logf("revisión: se reutilizan los informes vigentes de %s (paquete %s)", strings.Join(reused, ", "), p.ID)
+		}
+		toRun = st.Missing
+		if len(reused) > 0 {
+			r.event("4_Revisores", "reuse", "ok", 0, map[string]any{"reused": reused, "missing": toRun})
+		}
+	}
 	var wg sync.WaitGroup
-	errs := make([]error, len(p.Required))
-	for i, role := range p.Required {
+	errs := make([]error, len(toRun))
+	for i, role := range toRun {
 		wg.Add(1)
 		go func(i int, role string) {
 			defer wg.Done()
@@ -905,7 +932,7 @@ Tu respuesta final debe ser ÚNICAMENTE el informe, en el formato de _formato.md
 			if attempt >= r.o.MaxRetries {
 				return fmt.Errorf("review submit (%s): %w", role, err)
 			}
-			feedback = "\n\nTu respuesta anterior fue rechazada por el validador: " + err.Error() + "\nRespóndela de nuevo cumpliendo el formato."
+			feedback = retryFeedback(err, out)
 			continue
 		}
 		return nil
@@ -932,7 +959,7 @@ func (r *run) chunkedReviewer(ctx context.Context, p reviewers.PacketInfo, role,
 				if attempt >= r.o.MaxRetries {
 					return fmt.Errorf("review submit (%s, trozo %d): %w", role, i+1, err)
 				}
-				feedback = "\n\nTu respuesta anterior fue rechazada por el validador: " + err.Error() + "\nRespóndela de nuevo cumpliendo el formato."
+				feedback = retryFeedback(err, out)
 				continue
 			}
 			parts = append(parts, out)
