@@ -55,3 +55,6 @@ Orchestrator/bf
 
 # Telemetría de bf (events.jsonl de todos los proyectos): operativa y local
 Orchestrator/telemetria/
+
+# IRIS: binario de iris-optics (go build -o ../iris-optics ./cmd/iris-optics)
+IRIS/iris-optics

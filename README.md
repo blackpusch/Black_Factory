@@ -10,7 +10,7 @@ Repositorio oficial: `https://github.com/blackpusch/Black_Factory`
 
 - [GengiSWAP](GengiSWAP/README.md) (activo) es el primer núcleo, del que nació Black Factory. Ejecuta los chunks de forma determinista.
 - [BCSX](BCSX/README.md) (activo) define la ley de calidad de producto y de producción.
-- **IRIS CORE** (próximo) será el ojo de Black Factory para la interfaz y la experiencia de usuario (UI/UX).
+- [IRIS CORE](IRIS/README.md) (en construcción) es el ojo de Black Factory para la interfaz y la experiencia de usuario (UI/UX). Su motor óptico determinista, `iris-optics` (I2), ya mide capturas; el enganche a `4_Revisores` llega en I4.
 - **Security CORE** está previsto después de IRIS CORE.
 - **Quality** es una idea en definición.
 
@@ -24,6 +24,7 @@ Repositorio oficial: `https://github.com/blackpusch/Black_Factory`
 - `5_Cycle_Approver`: [./5_Cycle_Approver/README.md](./5_Cycle_Approver/README.md) — Consolidación de reportes de revisores y rebote estructurado hacia `3_Builder` hasta un límite de ciclos.
 - `6_Filtro_de_Riesgo`: [./6_Filtro_de_Riesgo/README.md](./6_Filtro_de_Riesgo/README.md) — Compuerta híbrida (reglas deterministas en Go + clasificador) entre vía rápida de bajo riesgo y PR con aprobación humana `[AUTOR]` para cambios críticos (`G3`, BD, auth, core).
 - `Docs`: [./Docs/BLACK_FACTORY_BRAIN.md](./Docs/BLACK_FACTORY_BRAIN.md) — Documentación técnica transversal de arquitectura y protocolos ([`PROYECTO_TUNGSTENO.md`](./Docs/PROYECTO_TUNGSTENO.md)).
+- `IRIS`: [./IRIS/README.md](./IRIS/README.md) — Ojo de UI/UX: `iris-optics` mide capturas `iris-capture/1` (tinta, APCA, retícula, φ, `visual_dna`, diff y SSIM) sin red ni modelos.
 - `GengiSWAP`: [./GengiSWAP/README.md](./GengiSWAP/README.md) — Núcleo de ejecución determinista por chunks (`gengis.exe`), protocolos v2 y plantillas canónicas.
 
 1. [`0_Brain/`](0_Brain/README.md) — Memoria persistente (*The Brain*): estándar OKF/RSC + motor Go `brain` (`brain.exe` en Windows) con índice SQLite FTS5, validación `G4`/enlaces, detección de *drift* Git y servidor MCP `stdio` (`brain mcp`). Bajo **Opción i**, `0_Brain/vault/` permanece *untracked* en `.gitignore`.
@@ -85,11 +86,11 @@ go build -o ..\gengis.exe .\cmd\gengis
 
 ### macOS / Linux
 
-Para comprobar los diez módulos (incluido `pkg/bfcore`) de una vez desde la raíz (gracias a `go.work`):
+Para comprobar los once módulos (incluidos `pkg/bfcore` e `IRIS/optics`) de una vez desde la raíz (gracias a `go.work`):
 
 ```bash
 CGO_ENABLED=0 go vet ./pkg/bfcore/... ./GengiSWAP/engine/... ./0_Brain/engine/... ./1_Intake/engine/... ./2_Spec_Writer/engine/... \
-  ./3_Builder/engine/... ./4_Revisores/engine/... ./5_Cycle_Approver/engine/... ./6_Filtro_de_Riesgo/engine/... ./Orchestrator/engine/...
+  ./3_Builder/engine/... ./4_Revisores/engine/... ./5_Cycle_Approver/engine/... ./6_Filtro_de_Riesgo/engine/... ./Orchestrator/engine/... ./IRIS/optics/...
 ```
 
 Los motores son multiplataforma (`runner_unix.go` ejecuta los comandos de verificación con `sh -c`). En Unix los binarios se compilan sin extensión (`GengiSWAP/gengis`, `0_Brain/brain`, ambos ignorados en `.gitignore`):
