@@ -411,7 +411,7 @@ func Packet(taskDir, vault string, now time.Time) (PacketInfo, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return info, err
 	}
-	md := packetMD(info, taskDir, diff)
+	md := packetMD(info, taskDir, functionContextDiff(info, diff))
 	info.ID = packetID(md, info)
 	md = "<!-- ID del paquete: " + info.ID + " (review submit --packet " + info.ID + ") -->\n" + md
 	js, _ := json.MarshalIndent(info, "", "  ")
@@ -625,8 +625,37 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 	for strings.Contains(diff, fence) {
 		fence += "~"
 	}
-	fmt.Fprintf(&b, "\n## Diff (base..worktree)\n\n%sdiff\n%s\n%s\n", fence, diff, fence)
+	fmt.Fprintf(&b, "\n## Diff (base..worktree)\n\nCada hunk trae la función o el bloque que lo contiene completo (`git diff -W`), si cabe en el límite.\n\n%sdiff\n%s\n%s\n", fence, diff, fence)
 	return b.String()
+}
+
+// functionContextDiff devuelve el diff de packet.md con contexto dinámico:
+// cada hunk de un archivo versionado trae la función o el bloque que lo
+// contiene (git diff -W), y los archivos nuevos van igual que en el diff
+// plano. Solo cambia lo que leen los revisores: G4, señales, niveles y tamaño
+// siguen usando el diff plano. Si no se puede calcular o supera MaxDiffBytes,
+// devuelve el diff plano (idea adaptada de pr-agent, MIT: extend_patch).
+func functionContextDiff(p PacketInfo, plain string) string {
+	base := p.Base
+	if p.EffectiveBase != "" {
+		base = p.EffectiveBase
+	}
+	if p.Worktree == "" || base == "" || len(plain) > MaxDiffBytes {
+		return plain
+	}
+	tracked, err := git(p.Worktree, "diff", "--no-renames", base)
+	if err != nil || !strings.HasPrefix(plain, tracked) {
+		return plain
+	}
+	ctx, err := git(p.Worktree, "diff", "-W", "--no-renames", base)
+	if err != nil {
+		return plain
+	}
+	out := ctx + plain[len(tracked):]
+	if len(out) > MaxDiffBytes {
+		return plain
+	}
+	return out
 }
 
 func evidenceSummary(taskDir string) string {

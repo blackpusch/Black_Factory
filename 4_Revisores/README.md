@@ -172,6 +172,10 @@ sintético o un commit pasado sin necesitar una tarea real.
   que cuentan el origen y el destino), el **contenido** de los archivos sin
   seguimiento (también en G4) y la evidencia de `gengis`. Las rutas se leen con
   `-z`, así que las que no son ASCII aparecen literales.
+- **Contexto dinámico (distopia-core A):** en `packet.md`, cada hunk de un
+  archivo versionado trae la función o el bloque que lo contiene completo
+  (`git diff -W`). G4, las señales, el nivel y el tamaño siguen midiendo el
+  diff plano; si el diff con contexto supera el límite, va el plano.
 - `--vault` es obligatorio y la bóveda debe tener `wiki/risk_zones.md`.
 - Un diff de más de 400 KB no se incluye en el paquete: se listan los archivos
   y se pide revisarlos en el worktree.

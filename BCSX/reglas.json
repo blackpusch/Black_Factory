@@ -314,6 +314,31 @@
         "TestRunShortLaneFallsBack",
         "TestResumeShortPRIsTerminal"
       ]
+    },
+    {
+      "id": "BCSX-R21",
+      "nombre": "Anclaje de hallazgos",
+      "enunciado": "Un hallazgo bloqueante (salvo P0) cuya ubicación es imposible en el worktree (línea mayor que el largo del archivo, archivo inexistente citado más allá de la línea 1, o ruta fuera del worktree) pasa a nota con la marca [sin-anclaje] y no frena la aprobación. Verify recalcula lo mismo.",
+      "origen": "distopia-core, paquete A (pr-agent, MIT)",
+      "archivos": [
+        "5_Cycle_Approver/engine/approver.go"
+      ],
+      "pruebas": [
+        "TestAnchored",
+        "TestDecideAnchorGate"
+      ]
+    },
+    {
+      "id": "BCSX-R22",
+      "nombre": "Huella de código de los hallazgos",
+      "enunciado": "Cada hallazgo guarda en el registro la huella (SHA-256 sin espacios) de la línea de código que cita; entre ciclos, el mismo código citado en otra línea con un resumen algo parecido se reconoce como el mismo hallazgo y conserva su ID y su resultado. Las líneas triviales no tienen huella.",
+      "origen": "distopia-core, paquete A (pr-agent, MIT)",
+      "archivos": [
+        "5_Cycle_Approver/engine/ledger.go"
+      ],
+      "pruebas": [
+        "TestLedgerCodeFingerprintFollowsMovedCode"
+      ]
     }
   ]
 }

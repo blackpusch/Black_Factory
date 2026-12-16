@@ -43,6 +43,7 @@ type Item struct {
 	Line      int      `json:"line"`
 	Reviewers []string `json:"reviewers"`
 	Details   []string `json:"details"` // «resumen — escenario (revisor)», sin repetir
+	Code      string   `json:"-"`       // huella de la línea citada (lineFingerprint)
 }
 
 // Decision es la decisión de un ciclo (cycle/decision.json).
@@ -312,10 +313,14 @@ func evaluate(taskDir string, maxCycles int) (Decision, Ledger, error) {
 	for i := range d.Notes {
 		ptrs = append(ptrs, &d.Notes[i])
 	}
+	for _, it := range ptrs {
+		it.Code = lineFingerprint(p.Worktree, it.File, it.Line)
+	}
 	led := assign(prevLedger, d.Cycle, ptrs)
 	if d.Cycle >= 2 {
 		applyDeltaGate(&d, prevLedger, h, p)
 	}
+	applyAnchorGate(&d, p.Worktree)
 	for _, it := range d.Blocking {
 		if it.State == StateDisputed {
 			d.Disputed = append(d.Disputed, it.ID)
@@ -699,4 +704,57 @@ func inDeltaRanges(ranges map[string][]reviewers.LineRange, file string, line, m
 		}
 	}
 	return false
+}
+
+// anchorTag marca un hallazgo cuya ubicación no existe en el worktree.
+const anchorTag = "[sin-anclaje]"
+
+// BCSX-R21: Anclaje de hallazgos
+
+// applyAnchorGate degrada a nota un hallazgo bloqueante (salvo P0) cuya
+// ubicación es imposible: la línea supera el largo del archivo, el archivo no
+// existe y la línea es mayor que 1 (un archivo que falta se cita en la 1), o
+// la ruta sale del worktree. Un hallazgo en un archivo que no cambió sigue
+// valiendo: solo se descartan ubicaciones inventadas (idea adaptada de
+// pr-agent, MIT: suggestion_checks).
+func applyAnchorGate(d *Decision, worktree string) {
+	if strings.TrimSpace(worktree) == "" {
+		return
+	}
+	var kept []Item
+	moved := false
+	for _, it := range d.Blocking {
+		if it.Severity == "P0" || anchored(worktree, it.File, it.Line) {
+			kept = append(kept, it)
+			continue
+		}
+		if !strings.Contains(it.Summary, anchorTag) {
+			it.Summary += " " + anchorTag
+		}
+		if !contains(it.Details, anchorTag) {
+			it.Details = append(it.Details, anchorTag)
+		}
+		d.Notes = append(d.Notes, it)
+		moved = true
+	}
+	if moved {
+		d.Blocking = kept
+		sortItems(d.Notes)
+	}
+}
+
+func anchored(worktree, file string, line int) bool {
+	clean := filepath.Clean(filepath.FromSlash(file))
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(worktree, clean))
+	if err != nil {
+		return line <= 1
+	}
+	n := strings.Count(string(raw), "\n")
+	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
+		n++
+	}
+	return line <= max(n, 1)
 }
