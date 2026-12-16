@@ -3,5 +3,9 @@
     "A": ["Docs/"],
     "C": ["4_Revisores/", "5_Cycle_Approver/", "6_Filtro_de_Riesgo/", "BCSX/"],
     "D": ["0_Brain/vault/wiki/risk_zones.md", ".blackfactory.json"]
-  }
+  },
+  "free_providers": true,
+  "approver_keys": ["MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXc0fzme1Nn00ixlCao8XSy4DhfFv6tHXc8H7c8BNRaAVHk+mYaZ88fuCW9KAJ3JetG3TUrNSPPaKwI1cEdR9GA=="],
+  "bastion": true,
+  "short_lane": true
 }
