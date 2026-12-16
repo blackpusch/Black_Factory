@@ -81,8 +81,11 @@ type Options struct {
 	// Ask hace una pregunta a una persona (aprobación del plan o decisiones del
 	// Autor cuando no hay AutoDecide). nil = no hay persona disponible.
 	Ask func(question string) (string, error)
-	Now func() time.Time
-	Log io.Writer
+	// OpenPR sube la rama del carril corto y abre un PR en borrador; nil usa
+	// git push y gh pr create --draft.
+	OpenPR func(dir, branch, base, title, body string) (string, error)
+	Now    func() time.Time
+	Log    io.Writer
 }
 
 // Result resume una ejecución.
@@ -94,6 +97,8 @@ type Result struct {
 	Cycles   int      `json:"cycles"`
 	Message  string   `json:"message"`
 	Missing  []string `json:"missing,omitempty"`
+	// PR es la URL del PR en borrador del carril corto.
+	PR string `json:"pr,omitempty"`
 	// ResumeStage es la etapa desde la que continuar tras una pausa.
 	ResumeStage string `json:"resume_stage,omitempty"`
 }
@@ -520,6 +525,12 @@ func Run(ctx context.Context, o Options) (_ Result, err error) {
 // fromIntake tría el WorkItem y crea el documento del carril.
 func (r *run) fromIntake(ctx context.Context) error {
 	if stop, err := r.triage(ctx); err != nil || stop {
+		if err == nil {
+			err = r.save()
+		}
+		return err
+	}
+	if done, err := r.shortLane(ctx); err != nil || done {
 		if err == nil {
 			err = r.save()
 		}
@@ -1143,6 +1154,8 @@ func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
 func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
 	o := r.o
 	switch rec.Stage {
+	case StageShortPR:
+		return r.res, fmt.Errorf("la tarea terminó en el carril corto con el PR %s: no hay nada que reanudar", rec.PR)
 	case StageIntake:
 		return r.res, r.fromIntake(ctx)
 	case StageDocDraft:

@@ -109,6 +109,37 @@ intake con Claude primero y los gratuitos al final):
 
 (`binary` debe ser una ruta absoluta; `~` es solo para el ejemplo.)
 
+## Carril corto (`short_lane`)
+
+Para cambios pequeños, sin spec, builder ni revisores (BCSX-R20). Lo decide
+**una regla determinista, no un agente**, y solo en repositorios cuyo
+`.blackfactory.json` (de `HEAD`) declara `"short_lane": true`.
+
+1. **Antes,** tras el triaje, la tarea entra al carril corto si se cumple todo
+   esto:
+   - es FTD de alcance acotado, sin decisiones abiertas;
+   - tiene entre 1 y 20 `affected_paths`, todas de nivel A o B y fuera de las
+     zonas de riesgo de 0_Brain;
+   - hay `--target` y al menos un `--test`.
+2. **Un solo agente** (rol `chef`) hace el cambio en el worktree
+   `worktrees/corto-<WI>`, en la rama `bf-corto/<WI>` que sale de `--target`.
+   No hace commits: los hace BF, con el trailer `Work-Item`.
+3. **Después,** el intento solo sigue adelante si se cumple todo esto:
+   - las pruebas `--test` pasan;
+   - los archivos quedan dentro de `affected_paths`;
+   - el cambio cabe en los límites de la vía rápida (20 archivos y 100 KiB) y es
+     de nivel A o B;
+   - no hay zonas de riesgo, avisos G4, señales de operaciones sensibles ni, si
+     el repositorio lo activa, hallazgos graves de BASTION.
+4. **Si todo cumple,** BF sube la rama y abre un **PR en borrador** hacia
+   `--target` (`gh pr create --draft`). La etapa queda en `short-pr`, con la URL
+   en `pr`, y `bf` sale con el código 3, porque falta tu revisión: **el merge
+   del PR es la revisión humana**, y BF nunca lo integra solo. `bf resume` de
+   esa ejecución no hace nada.
+5. **Si algo no cumple,** BF borra el worktree y la rama, registra el motivo
+   (`[bf] carril corto descartado: …`) y la tarea sigue por el **carril
+   normal** completo.
+
 ## Consumo, cuota, timeouts y caídas de red
 
 - Cada invocación usa el modo JSON de su CLI y registra en la telemetría de la
@@ -177,7 +208,7 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   shell), `sidecars` (`[".uid", ".import"]`), `ignore_generated` (`[".godot/**"]`) y
   `free_providers` (`true` permite OpenCode y Grok en `intake` y `retro`; ver
   «Proveedores gratuitos») y `approver_keys` (claves públicas de `bf-llave`: las
-  aprobaciones HITL se firman con Touch ID; ver `6_Filtro_de_Riesgo/README.md`) y `bastion` (`true` activa los escáneres de seguridad; ver `BASTION/README.md`).
+  aprobaciones HITL se firman con Touch ID; ver `6_Filtro_de_Riesgo/README.md`) `bastion` (`true` activa los escáneres de seguridad; ver `BASTION/README.md`) y `short_lane` (`true` permite el carril corto; ver «Carril corto»).
 - `levels` asigna niveles A, C y D por ruta. Las rutas sin patrón son B. El gate
   usa los niveles del commit base y detiene la tarea si la configuración es
   ilegible o inválida. A amplía la vía rápida a 40 archivos y 200 KiB, B conserva
