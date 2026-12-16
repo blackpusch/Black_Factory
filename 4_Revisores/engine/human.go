@@ -51,10 +51,10 @@ type Human struct {
 	Effort   int           `json:"effort,omitempty"`   // esfuerzo de revisión 1-5
 	Failures []FailureMode `json:"failure_modes,omitempty"`
 	FTD      []FTDItem     `json:"ftd,omitempty"`
-	// Dropped cuenta las entradas descartadas (formato no válido, por encima
-	// de un límite o, en prioridad, archivos que no están entre los cambiados).
-	// Solo se guarda el número: el texto descartado nunca se muestra.
-	Dropped int `json:"dropped,omitempty"`
+	// Dropped guarda las entradas descartadas (formato no válido, por encima
+	// de un límite o, en prioridad, archivos que no están entre los cambiados)
+	// en review/<rol>.json, para depurar. El gate solo muestra cuántas son.
+	Dropped []string `json:"dropped,omitempty"`
 }
 
 // empty indica que el bloque no trae ninguna entrada válida.
@@ -86,42 +86,51 @@ func ParseHuman(lines []string) *Human {
 	for _, l := range lines {
 		m := reHumanLine.FindStringSubmatch(strings.TrimRight(l, " "))
 		if m == nil {
-			h.Dropped++
+			h.Dropped = append(h.Dropped, strings.TrimSpace(l))
 			continue
 		}
 		val := strings.TrimSpace(m[2])
 		switch m[1] {
 		case "prioridad":
+			added := false
 			for _, f := range strings.Split(val, ",") {
-				f = strings.Trim(strings.TrimSpace(f), "`")
+				f = strings.Trim(strings.TrimSpace(f), "`'\"")
 				switch {
 				case f == "" || slices.Contains(h.Priority, f):
 				case len(h.Priority) == MaxPriorityFiles:
-					h.Dropped++
+					h.Dropped = append(h.Dropped, "prioridad sobrante: "+f)
+					added = true
 				default:
 					h.Priority = append(h.Priority, f)
+					added = true
 				}
+			}
+			if !added {
+				h.Dropped = append(h.Dropped, strings.TrimSpace(l))
 			}
 		case "esfuerzo":
 			n, err := strconv.Atoi(val)
 			if err != nil || n < 1 || n > 5 || h.Effort != 0 {
-				h.Dropped++
+				h.Dropped = append(h.Dropped, strings.TrimSpace(l))
 				continue
 			}
 			h.Effort = n
 		case "fallo":
 			p := reSep.Split(val, 4)
 			if len(p) != 4 || hasEmpty(p) || len(h.Failures) == MaxFailureModes {
-				h.Dropped++
+				h.Dropped = append(h.Dropped, strings.TrimSpace(l))
 				continue
 			}
 			h.Failures = append(h.Failures, FailureMode{What: strings.TrimSpace(p[0]), Where: strings.TrimSpace(p[1]),
 				Trigger: strings.TrimSpace(p[2]), Detected: strings.TrimSpace(p[3])})
 		case "ftd":
 			p := reSep.Split(val, 2)
+			if len(p) == 2 {
+				p[0] = strings.TrimSpace(p[0])
+			}
 			if len(p) != 2 || (p[0] != FTDMet && p[0] != FTDNotMet && p[0] != FTDNeedsHum) || strings.TrimSpace(p[1]) == "" ||
 				len(h.FTD) == MaxFTDItems {
-				h.Dropped++
+				h.Dropped = append(h.Dropped, strings.TrimSpace(l))
 				continue
 			}
 			h.FTD = append(h.FTD, FTDItem{Status: p[0], Item: strings.TrimSpace(p[1])})
@@ -130,15 +139,18 @@ func ParseHuman(lines []string) *Human {
 	return h
 }
 
-// keepChanged descarta (y cuenta en Dropped) los archivos de prioridad que no
-// están entre los cambiados del paquete, en vez de rechazar el informe.
-func (h *Human) keepChanged(changed []string) {
-	kept := h.Priority[:0]
+// FilterPriority conserva solo los archivos de prioridad que están entre los
+// cambiados del paquete y mueve los demás a Dropped, sin invalidar el informe.
+func (h *Human) FilterPriority(changed []string) {
+	if h == nil || len(h.Priority) == 0 {
+		return
+	}
+	var kept []string
 	for _, f := range h.Priority {
 		if slices.Contains(changed, f) {
 			kept = append(kept, f)
 		} else {
-			h.Dropped++
+			h.Dropped = append(h.Dropped, "prioridad fuera del paquete: "+f)
 		}
 	}
 	h.Priority = kept
@@ -160,7 +172,7 @@ type Brief struct {
 	Failures []FailureMode `json:"failure_modes,omitempty"`
 	FTD      []FTDItem     `json:"ftd,omitempty"`
 	From     []string      `json:"from,omitempty"`    // revisores que lo aportaron
-	Dropped  int           `json:"dropped,omitempty"` // entradas descartadas en total
+	Dropped  int           `json:"dropped,omitempty"` // entradas descartadas en total (solo el número)
 }
 
 // MergeBrief une los bloques de varios informes sin repetir.
@@ -168,7 +180,7 @@ func MergeBrief(reports []Report) Brief {
 	var b Brief
 	for _, r := range reports {
 		h := r.Human
-		if h == nil {
+		if h == nil || (h.empty() && len(h.Dropped) == 0) {
 			continue
 		}
 		b.From = append(b.From, r.Reviewer)
@@ -178,7 +190,7 @@ func MergeBrief(reports []Report) Brief {
 			}
 		}
 		b.Effort = max(b.Effort, h.Effort)
-		b.Dropped += h.Dropped
+		b.Dropped += len(h.Dropped)
 		for _, f := range h.Failures {
 			if !slices.Contains(b.Failures, f) {
 				b.Failures = append(b.Failures, f)
@@ -222,7 +234,11 @@ func (b Brief) Render() string {
 		}
 	}
 	if b.Dropped > 0 {
-		fmt.Fprintf(&s, "  Formato: %d %s descartadas del bloque (no se muestran)\n", b.Dropped, map[bool]string{true: "entrada", false: "entradas"}[b.Dropped == 1])
+		if b.Dropped == 1 {
+			s.WriteString("  Aviso: 1 línea de «Para la persona» descartada por formato\n")
+		} else {
+			fmt.Fprintf(&s, "  Aviso: %d líneas de «Para la persona» descartadas por formato\n", b.Dropped)
+		}
 	}
 	return s.String()
 }

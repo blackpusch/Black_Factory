@@ -186,7 +186,7 @@ func Submit(taskDir, packetID, reviewer, reportPath string, now time.Time) (Repo
 
 // ValidateReport aplica a un informe el contrato de formato y exige que sus
 // archivos de los hallazgos estén entre los cambiados del paquete (los de
-// prioridad que no lo estén se descartan, ver Human.keepChanged). No
+// prioridad que no lo estén se descartan, ver Human.FilterPriority). No
 // incluye G4 ni la vigencia del paquete, que comprueba Submit.
 func ValidateReport(p PacketInfo, content string) (verdict string, findings []Finding, human *Human, err error) {
 	verdict, findings, human, err = ParseReportFull(content)
@@ -199,7 +199,7 @@ func ValidateReport(p PacketInfo, content string) (verdict string, findings []Fi
 		}
 	}
 	if human != nil {
-		human.keepChanged(p.ChangedFiles)
+		human.FilterPriority(p.ChangedFiles)
 	}
 	return verdict, findings, human, nil
 }

@@ -62,6 +62,7 @@ func TestParseHumanDropsInvalidEntries(t *testing.T) {
 		{name: "esfuerzo repetido", in: head + "- esfuerzo: 2\n- esfuerzo: 3\n", effort: 2, dropped: 1},
 		{name: "fallo de tres partes", in: head + "- fallo: solo — tres — partes\n", dropped: 1},
 		{name: "fallo real de E6", in: head + "- fallo: a — b — c — d\n" + e6 + "- esfuerzo: 2\n", effort: 2, fails: 1, dropped: 1},
+		{name: "prioridad vacía", in: head + "- prioridad: , ``\n- esfuerzo: 1\n", effort: 1, dropped: 1},
 		{name: "ftd desconocido", in: head + "- ftd: quizá — algo\n- ftd: cumple — x\n", ftd: 1, dropped: 1},
 		{name: "línea libre", in: head + "- otra cosa\n- esfuerzo: 1\n", effort: 1, dropped: 1},
 		{name: "demasiadas prioridades", in: head + "- prioridad: a,b,c,d,e,f,g\n", prio: 5, dropped: 2},
@@ -78,12 +79,17 @@ func TestParseHumanDropsInvalidEntries(t *testing.T) {
 			}
 			continue
 		}
-		if h == nil || h.Effort != c.effort || len(h.Failures) != c.fails || len(h.Priority) != c.prio || len(h.FTD) != c.ftd || h.Dropped != c.dropped {
+		if h == nil || h.Effort != c.effort || len(h.Failures) != c.fails || len(h.Priority) != c.prio || len(h.FTD) != c.ftd || len(h.Dropped) != c.dropped {
 			t.Fatalf("%s: %+v", c.name, h)
 		}
 	}
+	// El incidente completo: el P1|8 del mismo informe se conserva íntegro.
+	v, fs, h, err := ParseReportFull("- [P1|8] a.gd:111 — printerr sin aserción — archivo vacío\n" + head[len("[✅ LGTM]\n"):] + e6)
+	if err != nil || v != VerdictFindings || len(fs) != 1 || fs[0].Severity != "P1" || fs[0].Confidence != 8 || h == nil || len(h.Dropped) != 1 || !strings.HasPrefix(h.Dropped[0], "- fallo: tras crear") {
+		t.Fatalf("%v %+v %+v %v", v, fs, h, err)
+	}
 	// Rayas de más: las sobrantes quedan en la última parte; cada parte, sin espacios.
-	_, _, h, _ := ParseReportFull("[✅ LGTM]\n## Para la persona\n- fallo:  qué  — dónde — cuándo — señal — con raya\n- prioridad: `a.go`, b.go\n")
+	_, _, h, _ = ParseReportFull("[✅ LGTM]\n## Para la persona\n- fallo:  qué  — dónde — cuándo — señal — con raya\n- prioridad: `a.go`, b.go\n")
 	if h == nil || len(h.Failures) != 1 || h.Failures[0].What != "qué" || h.Failures[0].Detected != "señal — con raya" || strings.Join(h.Priority, ",") != "a.go,b.go" {
 		t.Fatalf("%+v", h)
 	}
@@ -108,8 +114,8 @@ func TestMergeBrief(t *testing.T) {
 		t.Fatal("vacío no muestra nada")
 	}
 	// Solo descartes: el bloque se muestra igual, con el número (nunca el texto).
-	d := MergeBrief([]Report{{Reviewer: "quality", Human: &Human{Dropped: 2}}, {Reviewer: "security", Human: &Human{Dropped: 1}}})
-	if d.Empty() || d.Dropped != 3 || !strings.Contains(d.Render(), "3 entradas descartadas") {
+	d := MergeBrief([]Report{{Reviewer: "quality", Human: &Human{Dropped: []string{"x", "y"}}}, {Reviewer: "security", Human: &Human{Dropped: []string{"z"}}}, {Reviewer: "ux", Human: &Human{}}})
+	if d.Empty() || d.Dropped != 3 || strings.Join(d.From, ",") != "quality,security" || !strings.Contains(d.Render(), "Aviso: 3 líneas de «Para la persona» descartadas por formato") {
 		t.Fatalf("%+v\n%s", d, d.Render())
 	}
 }
@@ -129,11 +135,11 @@ func TestSubmitHumanBlockCitesChangedFiles(t *testing.T) {
 	// Un archivo de prioridad que no está entre los cambiados se descarta y se
 	// cuenta; el informe se acepta (antes lo rechazaba entero).
 	rep, err := Submit(b.TaskDir, p.ID, "quality", write("[✅ LGTM]\n## Para la persona\n- prioridad: otro.go\n"), buildtest.Now)
-	if err != nil || rep.Human == nil || len(rep.Human.Priority) != 0 || rep.Human.Dropped != 1 {
+	if err != nil || rep.Human == nil || len(rep.Human.Priority) != 0 || len(rep.Human.Dropped) != 1 {
 		t.Fatalf("debía descartar el archivo no cambiado: %+v %v", rep.Human, err)
 	}
 	rep, err = Submit(b.TaskDir, p.ID, "quality", write("[✅ LGTM]\n## Para la persona\n- prioridad: `src/a.go`, otro.go\n"), buildtest.Now)
-	if err != nil || rep.Human == nil || strings.Join(rep.Human.Priority, ",") != "src/a.go" || rep.Human.Dropped != 1 {
+	if err != nil || rep.Human == nil || strings.Join(rep.Human.Priority, ",") != "src/a.go" || len(rep.Human.Dropped) != 1 {
 		t.Fatalf("%+v %v", rep.Human, err)
 	}
 	rep, err = Submit(b.TaskDir, p.ID, "quality", write("[✅ LGTM]\n## Para la persona\n- prioridad: src/a.go\n- esfuerzo: 1\n"), buildtest.Now)

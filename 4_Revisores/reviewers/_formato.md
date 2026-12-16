@@ -48,7 +48,8 @@ lo que deba bloquear va como hallazgo.
 - `fallo`: hasta 3 formas concretas en que el cambio podría fallar tras
   integrarse, basadas en el código visible, no riesgos genéricos. Son
   **exactamente cuatro partes separadas por « — »**, en este orden y sin
-  juntar dos en una (el «dónde» va en su propia parte, no dentro del «qué»):
+  juntar dos en una (el «dónde» va en su propia parte, no dentro del «qué») y
+  sin rayas (—) dentro de las tres primeras:
 
   ```text
   - fallo: devuelve un id vacío y el jugador no entra online — online_session.gd:_read_device_id — device_id.txt con BOM — nada
