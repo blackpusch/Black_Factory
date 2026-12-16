@@ -120,7 +120,13 @@ func mergeHuman(reps []Report) *Human {
 		return nil
 	}
 	m := MergeBrief(reps)
+	// Dropped no se propaga: Text() no lo escribe y Submit vuelve a leer el
+	// informe fundido. Los descartes de cada trozo se pierden al fundir (son
+	// solo un recuento informativo); sin entradas válidas no hay bloque.
 	h := &Human{Effort: m.Effort, Priority: m.Priority, Failures: m.Failures, FTD: m.FTD}
+	if h.empty() {
+		return nil
+	}
 	if len(h.Priority) > MaxPriorityFiles {
 		h.Priority = h.Priority[:MaxPriorityFiles]
 	}

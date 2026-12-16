@@ -357,16 +357,18 @@
     {
       "id": "BCSX-R24",
       "nombre": "Bloque «Para la persona» del informe",
-      "enunciado": "Un informe puede terminar con el bloque «## Para la persona» (archivos prioritarios entre los cambiados, esfuerzo 1-5, hasta 3 modos de fallo y el cumplimiento de cada punto del documento: cumple, no cumple o persona), validado por review submit. El gate lo muestra en gate approve, gate status y gate.md de una ruta HITL; es informativo y nunca cambia la ruta ni el veredicto.",
+      "enunciado": "Un informe puede terminar con el bloque «## Para la persona» (archivos prioritarios entre los cambiados, esfuerzo 1-5, hasta 3 modos de fallo y el cumplimiento de cada punto del documento: cumple, no cumple o persona), leído por review submit. Es informativo: nunca cambia la ruta ni el veredicto ni invalida el informe; cada entrada mal escrita, por encima de un límite o con un archivo de prioridad no cambiado se descarta (queda en review/<rol>.json) y «fallo» deja las rayas sobrantes en la cuarta parte. El gate lo muestra en gate approve, gate status y gate.md de una ruta HITL, con el número de entradas descartadas.",
       "origen": "distopia-core, paquete B (pr-agent, MIT)",
       "archivos": [
         "4_Revisores/engine/human.go"
       ],
       "pruebas": [
         "TestParseReportHumanBlock",
+        "TestParseHumanDropsInvalidEntries",
         "TestMergeBrief",
         "TestSubmitHumanBlockCitesChangedFiles",
-        "TestGateHumanBrief"
+        "TestGateHumanBrief",
+        "TestGateHumanBriefOnlyDropped"
       ]
     },
     {
