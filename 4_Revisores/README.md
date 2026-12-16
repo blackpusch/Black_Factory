@@ -187,6 +187,10 @@ sintético o un commit pasado sin necesitar una tarea real.
   hallazgos `- [Pn] archivo:línea — resumen — escenario`. Además:
   - los hallazgos solo pueden citar archivos cambiados;
   - el informe no puede contener secretos (G4);
+  - cada hallazgo puede declarar su confianza (`[P1|8]`, de 1 a 10);
+  - el informe puede terminar con el bloque «## Para la persona» (BCSX-R24:
+    prioridad, esfuerzo, modos de fallo y cumplimiento del documento), que el
+    gate muestra a la persona del HITL; sus archivos deben ser cambiados;
   - solo se acepta contra el paquete vigente.
 - Si el worktree cambia (un commit, una edición sin commitear o el contenido
   de un archivo sin seguimiento), el paquete y los informes anteriores dejan de

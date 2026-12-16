@@ -48,4 +48,7 @@ Solo problemas materiales; nada de estilo.
 
 ## Salida
 
-Sigue exactamente [_formato.md](_formato.md).
+Sigue exactamente [_formato.md](_formato.md). Como revisor de calidad, añade
+siempre el bloque «Para la persona», con el cumplimiento de cada punto del
+documento aprobado (`ftd`), los archivos prioritarios, el esfuerzo y hasta tres
+modos de fallo.

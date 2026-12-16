@@ -37,6 +37,8 @@ hasta el código que la hace cumplir.
 | BCSX-R20 | Carril corto determinista | Hoja de ruta, punto 5 (manual) |
 | BCSX-R21 | Anclaje de hallazgos | distopia-core, paquete A (pr-agent, MIT) |
 | BCSX-R22 | Huella de código de los hallazgos | distopia-core, paquete A (pr-agent, MIT) |
+| BCSX-R23 | Confianza mínima para bloquear | distopia-core, paquete B (pr-agent, MIT) |
+| BCSX-R24 | Bloque «Para la persona» del informe | distopia-core, paquete B (pr-agent, MIT) |
 
 ## Cómo se cambia una regla
 

@@ -339,6 +339,35 @@
       "pruebas": [
         "TestLedgerCodeFingerprintFollowsMovedCode"
       ]
+    },
+    {
+      "id": "BCSX-R23",
+      "nombre": "Confianza mínima para bloquear",
+      "enunciado": "Cada hallazgo puede llevar la confianza del revisor (1-10, «[P1|8]»). Un bloqueante (salvo P0) cuya confianza más alta entre revisores es menor que 7 pasa a nota con la marca [confianza-N]; sin confianza declarada cuenta como plena. Verify recalcula lo mismo.",
+      "origen": "distopia-core, paquete B (pr-agent, MIT)",
+      "archivos": [
+        "5_Cycle_Approver/engine/approver.go"
+      ],
+      "pruebas": [
+        "TestDecideConfidenceGate",
+        "TestConsolidateConfidence",
+        "TestParseReportConfidence"
+      ]
+    },
+    {
+      "id": "BCSX-R24",
+      "nombre": "Bloque «Para la persona» del informe",
+      "enunciado": "Un informe puede terminar con el bloque «## Para la persona» (archivos prioritarios entre los cambiados, esfuerzo 1-5, hasta 3 modos de fallo y el cumplimiento de cada punto del documento: cumple, no cumple o persona), validado por review submit. El gate lo muestra en gate approve, gate status y gate.md de una ruta HITL; es informativo y nunca cambia la ruta ni el veredicto.",
+      "origen": "distopia-core, paquete B (pr-agent, MIT)",
+      "archivos": [
+        "4_Revisores/engine/human.go"
+      ],
+      "pruebas": [
+        "TestParseReportHumanBlock",
+        "TestMergeBrief",
+        "TestSubmitHumanBlockCitesChangedFiles",
+        "TestGateHumanBrief"
+      ]
     }
   ]
 }
