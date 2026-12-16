@@ -172,9 +172,17 @@ sintético o un commit pasado sin necesitar una tarea real.
   que cuentan el origen y el destino), el **contenido** de los archivos sin
   seguimiento (también en G4) y la evidencia de `gengis`. Las rutas se leen con
   `-z`, así que las que no son ASCII aparecen literales.
+- **Contexto dinámico (distopia-core A):** en `packet.md`, cada hunk de un
+  archivo versionado trae la función o el bloque que lo contiene completo
+  (`git diff -W`). G4, las señales, el nivel y el tamaño siguen midiendo el
+  diff plano; si el diff con contexto supera el límite, va el plano.
 - `--vault` es obligatorio y la bóveda debe tener `wiki/risk_zones.md`.
-- Un diff de más de 400 KB no se incluye en el paquete: se listan los archivos
-  y se pide revisarlos en el worktree.
+- Un diff de más de 400 KB no se incluye en `packet.md`: se reparte por
+  archivos en trozos de hasta 120 KB (`review/packet-NN.md`, como mucho 8;
+  BCSX-R25). El orquestador hace una pasada de cada revisor por trozo y
+  entrega un solo informe fundido (LGTM solo si todas lo son). Si hacen falta
+  más trozos, o un solo archivo supera el límite, se listan los archivos y se
+  pide revisarlos en el worktree.
 - Cada paquete tiene un **ID** (huella de `packet.md`, del documento aprobado
   y de `wiki/risk_zones.md`). `review submit --packet <ID>` exige el ID del
   paquete que recibió el revisor: un informe de un paquete anterior se
@@ -183,6 +191,10 @@ sintético o un commit pasado sin necesitar una tarea real.
   hallazgos `- [Pn] archivo:línea — resumen — escenario`. Además:
   - los hallazgos solo pueden citar archivos cambiados;
   - el informe no puede contener secretos (G4);
+  - cada hallazgo puede declarar su confianza (`[P1|8]`, de 1 a 10);
+  - el informe puede terminar con el bloque «## Para la persona» (BCSX-R24:
+    prioridad, esfuerzo, modos de fallo y cumplimiento del documento), que el
+    gate muestra a la persona del HITL; sus archivos deben ser cambiados;
   - solo se acepta contra el paquete vigente.
 - Si el worktree cambia (un commit, una edición sin commitear o el contenido
   de un archivo sin seguimiento), el paquete y los informes anteriores dejan de

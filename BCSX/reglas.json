@@ -314,6 +314,75 @@
         "TestRunShortLaneFallsBack",
         "TestResumeShortPRIsTerminal"
       ]
+    },
+    {
+      "id": "BCSX-R21",
+      "nombre": "Anclaje de hallazgos",
+      "enunciado": "Un hallazgo bloqueante (salvo P0) cuya ubicación es imposible en el worktree (línea mayor que el largo del archivo, archivo inexistente citado más allá de la línea 1, o ruta fuera del worktree) pasa a nota con la marca [sin-anclaje] y no frena la aprobación. Verify recalcula lo mismo.",
+      "origen": "distopia-core, paquete A (pr-agent, MIT)",
+      "archivos": [
+        "5_Cycle_Approver/engine/approver.go"
+      ],
+      "pruebas": [
+        "TestAnchored",
+        "TestDecideAnchorGate"
+      ]
+    },
+    {
+      "id": "BCSX-R22",
+      "nombre": "Huella de código de los hallazgos",
+      "enunciado": "Cada hallazgo guarda en el registro la huella (SHA-256 sin espacios) de la línea de código que cita; entre ciclos, el mismo código citado en otra línea con un resumen algo parecido se reconoce como el mismo hallazgo y conserva su ID y su resultado. Las líneas triviales no tienen huella.",
+      "origen": "distopia-core, paquete A (pr-agent, MIT)",
+      "archivos": [
+        "5_Cycle_Approver/engine/ledger.go"
+      ],
+      "pruebas": [
+        "TestLedgerCodeFingerprintFollowsMovedCode"
+      ]
+    },
+    {
+      "id": "BCSX-R23",
+      "nombre": "Confianza mínima para bloquear",
+      "enunciado": "Cada hallazgo puede llevar la confianza del revisor (1-10, «[P1|8]»). Un bloqueante (salvo P0) cuya confianza más alta entre revisores es menor que 7 pasa a nota con la marca [confianza-N]; sin confianza declarada cuenta como plena. Verify recalcula lo mismo.",
+      "origen": "distopia-core, paquete B (pr-agent, MIT)",
+      "archivos": [
+        "5_Cycle_Approver/engine/approver.go"
+      ],
+      "pruebas": [
+        "TestDecideConfidenceGate",
+        "TestConsolidateConfidence",
+        "TestParseReportConfidence"
+      ]
+    },
+    {
+      "id": "BCSX-R24",
+      "nombre": "Bloque «Para la persona» del informe",
+      "enunciado": "Un informe puede terminar con el bloque «## Para la persona» (archivos prioritarios entre los cambiados, esfuerzo 1-5, hasta 3 modos de fallo y el cumplimiento de cada punto del documento: cumple, no cumple o persona), validado por review submit. El gate lo muestra en gate approve, gate status y gate.md de una ruta HITL; es informativo y nunca cambia la ruta ni el veredicto.",
+      "origen": "distopia-core, paquete B (pr-agent, MIT)",
+      "archivos": [
+        "4_Revisores/engine/human.go"
+      ],
+      "pruebas": [
+        "TestParseReportHumanBlock",
+        "TestMergeBrief",
+        "TestSubmitHumanBlockCitesChangedFiles",
+        "TestGateHumanBrief"
+      ]
+    },
+    {
+      "id": "BCSX-R25",
+      "nombre": "Revisión por trozos de un diff grande",
+      "enunciado": "Si el diff supera el límite de packet.md, review packet lo reparte por archivos en trozos de hasta 120 KB (review/packet-NN.md, como mucho 8, y ninguno mayor que el límite; si no, se revisa en el worktree como antes) y borra los de paquetes anteriores. El orquestador hace una pasada del mismo revisor por trozo, valida cada respuesta y entrega un solo informe fundido: LGTM solo si todas lo son; si no, todos los hallazgos sin repetir, de más a menos graves; los bloques «Para la persona» se unen y en el documento gana el estado más grave.",
+      "origen": "distopia-core, paquete C (pr-agent, MIT)",
+      "archivos": [
+        "4_Revisores/engine/chunks.go"
+      ],
+      "pruebas": [
+        "TestSplitDiff",
+        "TestMergeChunkReports",
+        "TestPacketChunks",
+        "TestRunChunkedReview"
+      ]
     }
   ]
 }

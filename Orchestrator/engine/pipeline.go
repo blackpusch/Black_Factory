@@ -888,6 +888,9 @@ Tu respuesta final debe ser ÚNICAMENTE el informe, en el formato de _formato.md
 			prompt += fmt.Sprintf("\n%d. Checklist del lenguaje del diff (aplica la sección de tu rol): %s", 5+i, pack)
 		}
 	}
+	if len(p.Chunks) > 0 {
+		return r.chunkedReviewer(ctx, p, role, man.Worktree, prompt)
+	}
 	feedback := ""
 	for attempt := 0; ; attempt++ {
 		out, err := r.readOnly(ctx, "reviewer:"+role, []string{man.Worktree, r.res.TaskDir, r.o.Vault, r.o.FactoryRoot, filepath.Dir(r.res.Doc)}, prompt+r.lessons("reviewer")+feedback)
@@ -907,6 +910,47 @@ Tu respuesta final debe ser ÚNICAMENTE el informe, en el formato de _formato.md
 		}
 		return nil
 	}
+}
+
+// chunkedReviewer revisa un diff grande por trozos (BCSX-R25): una pasada del
+// mismo revisor por cada review/packet-NN.md, cada respuesta validada (y
+// corregida por el revisor si hace falta) y todas fundidas en un solo informe
+// con reviewers.MergeChunkReports antes de entregarlo.
+func (r *run) chunkedReviewer(ctx context.Context, p reviewers.PacketInfo, role, worktree, prompt string) error {
+	var parts []string
+	for i, chunk := range p.Chunks {
+		chunkPrompt := prompt + fmt.Sprintf("\n\nEl diff es grande y se revisa por trozos. En esta pasada revisa SOLO el trozo %d de %d: %s (el resto lo revisan otras pasadas; si este trozo no tiene hallazgos, responde LGTM).",
+			i+1, len(p.Chunks), filepath.Join(r.res.TaskDir, "review", chunk))
+		feedback := ""
+		for attempt := 0; ; attempt++ {
+			out, err := r.readOnly(ctx, "reviewer:"+role, []string{worktree, r.res.TaskDir, r.o.Vault, r.o.FactoryRoot, filepath.Dir(r.res.Doc)}, chunkPrompt+r.lessons("reviewer")+feedback)
+			if err != nil {
+				return err
+			}
+			out = strings.TrimSpace(out)
+			if _, _, _, err := reviewers.ValidateReport(p, out); err != nil {
+				if attempt >= r.o.MaxRetries {
+					return fmt.Errorf("review submit (%s, trozo %d): %w", role, i+1, err)
+				}
+				feedback = "\n\nTu respuesta anterior fue rechazada por el validador: " + err.Error() + "\nRespóndela de nuevo cumpliendo el formato."
+				continue
+			}
+			parts = append(parts, out)
+			break
+		}
+	}
+	merged, err := reviewers.MergeChunkReports(parts)
+	if err != nil {
+		return err
+	}
+	file := filepath.Join(r.res.TaskDir, "review", role+"_respuesta.md")
+	if err := os.WriteFile(file, []byte(merged), 0o644); err != nil {
+		return err
+	}
+	if _, err := reviewers.Submit(r.res.TaskDir, p.ID, role, file, r.o.Now()); err != nil {
+		return fmt.Errorf("review submit (%s, informe fundido): %w", role, err)
+	}
+	return nil
 }
 
 // langExt asocia extensiones con su checklist en 4_Revisores/reviewers/lang/.

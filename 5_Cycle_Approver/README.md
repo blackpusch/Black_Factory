@@ -50,6 +50,13 @@ agrupa los hallazgos duplicados y decide:
   `decision.json` no coincide (por ejemplo, si se editó a mano). Devuelve la
   decisión recalculada. `6_Filtro_de_Riesgo` debe usar `approver.Verify`, no
   leer el JSON a ciegas.
+- **Anclaje (BCSX-R21):** un bloqueante (salvo `P0`) que cita una ubicación
+  imposible (línea más allá del final del archivo, archivo inexistente citado
+  más allá de la línea 1, ruta fuera del worktree) pasa a nota con la marca
+  `[sin-anclaje]`: una ubicación inventada no frena la aprobación.
+- **Confianza (BCSX-R23):** un `P1` cuya confianza más alta entre revisores
+  (`[P1|N]`) es menor que 7 pasa a nota con la marca `[confianza-N]`. Sin
+  confianza declarada cuenta como plena; un `P0` bloquea siempre.
 - El historial vive en archivos de la carpeta de la tarea. Borrarlo reinicia
   el contador: no es un control de seguridad, igual que el resto de la
   tubería.
@@ -63,7 +70,9 @@ Cada hallazgo recibe un **ID estable** (`F-001`, `F-002`…) en
 - **Emparejamiento:** primero por el ID que cite el revisor («F-003: …»),
   aunque el defecto haya cambiado de archivo; si no, por mismo archivo y
   resumen parecido (aunque cambie la línea, p. ej. de la 40 a la 55); si no,
-  por misma línea con un resumen mínimamente parecido; si no, es nuevo.
+  por misma línea **o mismo código** con un resumen mínimamente parecido;
+  si no, es nuevo. El mismo código se reconoce por la huella de la línea
+  citada (BCSX-R22, `code` en la observación), aunque se haya movido.
   Repetir `cycle decide` sobre el mismo ciclo no duplica nada.
 - **Resultado:** el autor lo registra con evidencia:
   `cycle outcome <dir-tarea> F-003 --status fixed|false|intentional|irrelevant --evidence "…"`

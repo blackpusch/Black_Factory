@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,9 @@ type Finding struct {
 	Line     int    `json:"line"`
 	Summary  string `json:"summary"`
 	Scenario string `json:"scenario"`
+	// Confianza del revisor (1-10) en que el defecto es real e introducido
+	// por el diff; 0 si no la declaró («- [P1|8] …»).
+	Confidence int `json:"confidence,omitempty"`
 }
 
 // Report es el informe validado de un revisor (review/<rol>.json).
@@ -28,6 +32,7 @@ type Report struct {
 	Reviewer    string    `json:"reviewer"`
 	Verdict     string    `json:"verdict"` // LGTM | FINDINGS
 	Findings    []Finding `json:"findings"`
+	Human       *Human    `json:"human,omitempty"` // bloque «Para la persona» (opcional)
 	PacketID    string    `json:"packet_id"`
 	PacketHead  string    `json:"packet_head"`
 	PacketDirty string    `json:"packet_dirty"`
@@ -40,18 +45,43 @@ const (
 	lgtmLine        = "[✅ LGTM]"
 )
 
-var reFinding = regexp.MustCompile(`^- \[(P[0-3])\] (\S+?):(\d+) (?:—|--) (.+?) (?:—|--) (.+)$`)
+var reFinding = regexp.MustCompile(`^- \[(P[0-3])(?:\|(10|[1-9]))?\] (\S+?):(\d+) (?:—|--) (.+?) (?:—|--) (.+)$`)
 
 // ParseReport valida el formato de un informe (contrato binario de EGM):
 // exactamente «[✅ LGTM]», o solo hallazgos «- [Pn] archivo:línea — resumen —
-// escenario de fallo» (con líneas de detalle sangradas opcionales).
+// escenario de fallo» (con líneas de detalle sangradas opcionales). La
+// severidad puede llevar la confianza del revisor: «[P1|8]».
 func ParseReport(content string) (verdict string, findings []Finding, err error) {
+	verdict, findings, _, err = ParseReportFull(content)
+	return verdict, findings, err
+}
+
+// ParseReportFull es ParseReport más el bloque opcional «## Para la persona»
+// del final del informe (ver ParseHuman).
+func ParseReportFull(content string) (verdict string, findings []Finding, human *Human, err error) {
 	var lines []string
 	for _, l := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
 		if strings.TrimSpace(l) != "" {
 			lines = append(lines, l)
 		}
 	}
+	for i, l := range lines {
+		if strings.TrimSpace(l) == HumanHeading {
+			if human, err = ParseHuman(lines[i+1:]); err != nil {
+				return "", nil, nil, err
+			}
+			lines = lines[:i]
+			break
+		}
+	}
+	verdict, findings, err = parseVerdict(lines)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return verdict, findings, human, nil
+}
+
+func parseVerdict(lines []string) (verdict string, findings []Finding, err error) {
 	if len(lines) == 0 {
 		return "", nil, fmt.Errorf("informe vacío")
 	}
@@ -72,11 +102,12 @@ func ParseReport(content string) (verdict string, findings []Finding, err error)
 		if m == nil {
 			return "", nil, fmt.Errorf("línea con formato no válido (se espera «- [Pn] archivo:línea — resumen — escenario de fallo»): %q", l)
 		}
-		n, _ := strconv.Atoi(m[3])
+		n, _ := strconv.Atoi(m[4])
 		if n < 1 {
 			return "", nil, fmt.Errorf("número de línea no válido en %q", l)
 		}
-		findings = append(findings, Finding{Severity: m[1], File: m[2], Line: n, Summary: m[4], Scenario: m[5]})
+		conf, _ := strconv.Atoi(m[2])
+		findings = append(findings, Finding{Severity: m[1], File: m[3], Line: n, Summary: m[5], Scenario: m[6], Confidence: conf})
 	}
 	return VerdictFindings, findings, nil
 }
@@ -142,26 +173,40 @@ func Submit(taskDir, packetID, reviewer, reportPath string, now time.Time) (Repo
 	if g4 := brain.ScanG4(filepath.Base(reportPath), string(raw)); len(g4) > 0 {
 		return Report{}, fmt.Errorf("el informe contiene datos sensibles (G4, línea %d): %s", g4[0].Line, g4[0].Message)
 	}
-	verdict, findings, err := ParseReport(string(raw))
+	verdict, findings, human, err := ValidateReport(p, string(raw))
 	if err != nil {
 		return Report{}, err
 	}
-	changed := map[string]bool{}
-	for _, f := range p.ChangedFiles {
-		changed[f] = true
-	}
-	for _, f := range findings {
-		if !changed[f.File] {
-			return Report{}, fmt.Errorf("el hallazgo cita %s, que no está entre los archivos cambiados del paquete", f.File)
-		}
-	}
-	rep := Report{Reviewer: reviewer, Verdict: verdict, Findings: findings, PacketID: p.ID, PacketHead: p.Head, PacketDirty: p.DirtyHash, SubmittedAt: now.Format(time.RFC3339)}
+	rep := Report{Reviewer: reviewer, Verdict: verdict, Findings: findings, Human: human, PacketID: p.ID, PacketHead: p.Head, PacketDirty: p.DirtyHash, SubmittedAt: now.Format(time.RFC3339)}
 	dir := filepath.Join(taskDir, "review")
 	js, _ := json.MarshalIndent(rep, "", "  ")
 	if err := os.WriteFile(filepath.Join(dir, reviewer+".json"), append(js, '\n'), 0o644); err != nil {
 		return rep, err
 	}
 	return rep, os.WriteFile(filepath.Join(dir, reviewer+".md"), raw, 0o644)
+}
+
+// ValidateReport aplica a un informe el contrato de formato y exige que sus
+// archivos (hallazgos y prioridad) estén entre los cambiados del paquete. No
+// incluye G4 ni la vigencia del paquete, que comprueba Submit.
+func ValidateReport(p PacketInfo, content string) (verdict string, findings []Finding, human *Human, err error) {
+	verdict, findings, human, err = ParseReportFull(content)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	for _, f := range findings {
+		if !slices.Contains(p.ChangedFiles, f.File) {
+			return "", nil, nil, fmt.Errorf("el hallazgo cita %s, que no está entre los archivos cambiados del paquete", f.File)
+		}
+	}
+	if human != nil {
+		for _, f := range human.Priority {
+			if !slices.Contains(p.ChangedFiles, f) {
+				return "", nil, nil, fmt.Errorf("«prioridad» cita %s, que no está entre los archivos cambiados del paquete", f)
+			}
+		}
+	}
+	return verdict, findings, human, nil
 }
 
 // Status resume el estado del panel de revisión.
