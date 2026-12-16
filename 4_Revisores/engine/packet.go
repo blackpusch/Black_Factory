@@ -76,7 +76,10 @@ type PacketInfo struct {
 	SignalsCapped bool                   `json:"signals_capped,omitempty"`
 	DiffBytes     int                    `json:"diff_bytes"`
 	DiffTruncated bool                   `json:"diff_truncated"`
-	CreatedAt     string                 `json:"created_at"`
+	// Trozos del diff cuando no cabe en packet.md (review/packet-NN.md); los
+	// escribe Packet, no Compute.
+	Chunks    []string `json:"chunks,omitempty"`
+	CreatedAt string   `json:"created_at"`
 
 	// Level es el nivel de riesgo por ruta más severo de los archivos cambiados
 	// (D > C > B > A; "B" si no hay archivos), leído de .blackfactory.json en
@@ -411,9 +414,41 @@ func Packet(taskDir, vault string, now time.Time) (PacketInfo, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return info, err
 	}
+	old, _ := filepath.Glob(filepath.Join(dir, "packet-*.md"))
+	for _, f := range old {
+		if err := os.Remove(f); err != nil {
+			return info, err
+		}
+	}
+	var chunks []string
+	if info.DiffTruncated {
+		chunks = SplitDiff(diff, MaxChunkBytes)
+		for _, c := range chunks {
+			if len(c) > MaxDiffBytes { // un solo archivo enorme: se revisa en el worktree
+				chunks = nil
+				break
+			}
+		}
+		if len(chunks) > MaxChunks {
+			chunks = nil
+		}
+		for i := range chunks {
+			info.Chunks = append(info.Chunks, fmt.Sprintf("packet-%02d.md", i+1))
+		}
+	}
 	md := packetMD(info, taskDir, functionContextDiff(info, diff))
 	info.ID = packetID(md, info)
 	md = "<!-- ID del paquete: " + info.ID + " (review submit --packet " + info.ID + ") -->\n" + md
+	for i, c := range chunks {
+		fence := "~~~"
+		for strings.Contains(c, fence) {
+			fence += "~"
+		}
+		body := fmt.Sprintf("# Trozo %d de %d del paquete %s\n\nEl contexto (documento, nivel, señales, evidencia) está en packet.md. Revisa solo los archivos de este trozo; los demás los revisa otra pasada.\n\n%sdiff\n%s\n%s\n", i+1, len(chunks), info.ID, fence, c, fence)
+		if err := os.WriteFile(filepath.Join(dir, info.Chunks[i]), []byte(body), 0o644); err != nil {
+			return info, err
+		}
+	}
 	js, _ := json.MarshalIndent(info, "", "  ")
 	if err := os.WriteFile(filepath.Join(dir, "packet.json"), append(js, '\n'), 0o644); err != nil {
 		return info, err
@@ -616,6 +651,11 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 		diffBase := p.Base
 		if p.EffectiveBase != "" {
 			diffBase = p.EffectiveBase
+		}
+		if len(p.Chunks) > 0 {
+			fmt.Fprintf(&b, "\n## Diff (base..worktree)\n\n**El diff ocupa %d bytes y supera el límite de %d: se reparte en %d trozos** (%s, en la carpeta de este paquete), uno por pasada de revisión.\n",
+				p.DiffBytes, MaxDiffBytes, len(p.Chunks), strings.Join(p.Chunks, ", "))
+			return b.String()
 		}
 		fmt.Fprintf(&b, "\n## Diff (base..worktree)\n\n**El diff ocupa %d bytes y supera el límite de %d: no se incluye.** Revisa cada archivo de la lista directamente en el worktree (`git -C %s diff %s -- <archivo>`). Un LGTM exige haber revisado todos.\n",
 			p.DiffBytes, MaxDiffBytes, p.Worktree, short(diffBase))

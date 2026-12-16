@@ -173,25 +173,9 @@ func Submit(taskDir, packetID, reviewer, reportPath string, now time.Time) (Repo
 	if g4 := brain.ScanG4(filepath.Base(reportPath), string(raw)); len(g4) > 0 {
 		return Report{}, fmt.Errorf("el informe contiene datos sensibles (G4, línea %d): %s", g4[0].Line, g4[0].Message)
 	}
-	verdict, findings, human, err := ParseReportFull(string(raw))
+	verdict, findings, human, err := ValidateReport(p, string(raw))
 	if err != nil {
 		return Report{}, err
-	}
-	if human != nil {
-		for _, f := range human.Priority {
-			if !slices.Contains(p.ChangedFiles, f) {
-				return Report{}, fmt.Errorf("«prioridad» cita %s, que no está entre los archivos cambiados del paquete", f)
-			}
-		}
-	}
-	changed := map[string]bool{}
-	for _, f := range p.ChangedFiles {
-		changed[f] = true
-	}
-	for _, f := range findings {
-		if !changed[f.File] {
-			return Report{}, fmt.Errorf("el hallazgo cita %s, que no está entre los archivos cambiados del paquete", f.File)
-		}
 	}
 	rep := Report{Reviewer: reviewer, Verdict: verdict, Findings: findings, Human: human, PacketID: p.ID, PacketHead: p.Head, PacketDirty: p.DirtyHash, SubmittedAt: now.Format(time.RFC3339)}
 	dir := filepath.Join(taskDir, "review")
@@ -200,6 +184,29 @@ func Submit(taskDir, packetID, reviewer, reportPath string, now time.Time) (Repo
 		return rep, err
 	}
 	return rep, os.WriteFile(filepath.Join(dir, reviewer+".md"), raw, 0o644)
+}
+
+// ValidateReport aplica a un informe el contrato de formato y exige que sus
+// archivos (hallazgos y prioridad) estén entre los cambiados del paquete. No
+// incluye G4 ni la vigencia del paquete, que comprueba Submit.
+func ValidateReport(p PacketInfo, content string) (verdict string, findings []Finding, human *Human, err error) {
+	verdict, findings, human, err = ParseReportFull(content)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	for _, f := range findings {
+		if !slices.Contains(p.ChangedFiles, f.File) {
+			return "", nil, nil, fmt.Errorf("el hallazgo cita %s, que no está entre los archivos cambiados del paquete", f.File)
+		}
+	}
+	if human != nil {
+		for _, f := range human.Priority {
+			if !slices.Contains(p.ChangedFiles, f) {
+				return "", nil, nil, fmt.Errorf("«prioridad» cita %s, que no está entre los archivos cambiados del paquete", f)
+			}
+		}
+	}
+	return verdict, findings, human, nil
 }
 
 // Status resume el estado del panel de revisión.

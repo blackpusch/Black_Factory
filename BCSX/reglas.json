@@ -368,6 +368,21 @@
         "TestSubmitHumanBlockCitesChangedFiles",
         "TestGateHumanBrief"
       ]
+    },
+    {
+      "id": "BCSX-R25",
+      "nombre": "Revisión por trozos de un diff grande",
+      "enunciado": "Si el diff supera el límite de packet.md, review packet lo reparte por archivos en trozos de hasta 120 KB (review/packet-NN.md, como mucho 8, y ninguno mayor que el límite; si no, se revisa en el worktree como antes) y borra los de paquetes anteriores. El orquestador hace una pasada del mismo revisor por trozo, valida cada respuesta y entrega un solo informe fundido: LGTM solo si todas lo son; si no, todos los hallazgos sin repetir, de más a menos graves; los bloques «Para la persona» se unen y en el documento gana el estado más grave.",
+      "origen": "distopia-core, paquete C (pr-agent, MIT)",
+      "archivos": [
+        "4_Revisores/engine/chunks.go"
+      ],
+      "pruebas": [
+        "TestSplitDiff",
+        "TestMergeChunkReports",
+        "TestPacketChunks",
+        "TestRunChunkedReview"
+      ]
     }
   ]
 }
