@@ -33,6 +33,7 @@ hasta el código que la hace cumplir.
 | BCSX-R16 | Banco de trampas y señuelos | AM9 |
 | BCSX-R17 | Guardia del núcleo | AM11c |
 | BCSX-R18 | Firma de la aprobación con la llave de la Mac | Hoja de ruta, punto 2 (manual) |
+| BCSX-R19 | Escáneres de BASTION en el diff | Hoja de ruta, punto 4 (manual) |
 
 ## Cómo se cambia una regla
 

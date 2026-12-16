@@ -328,7 +328,7 @@ func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 		}
 	} else {
 		// BCSX-R05: Motivos blandos en A y B
-		notes = p.SoftReasons
+		notes = append([]string(nil), p.SoftReasons...)
 	}
 	if p.Tier >= 2 {
 		var hard []string
@@ -354,6 +354,22 @@ func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 			add("posibles datos sensibles en el diff (G4)")
 			break
 		}
+	}
+	// BCSX-R19: Escáneres de BASTION en el diff
+	var graves []string
+	for _, f := range p.Bastion {
+		label := fmt.Sprintf("%s %s en %s", f.Tool, f.Rule, f.File)
+		if f.Line > 0 {
+			label += fmt.Sprintf(":%d", f.Line)
+		}
+		if f.Grave {
+			graves = appendUnique(graves, label)
+		} else {
+			notes = appendUnique(notes, "BASTION ("+strings.ToLower(f.Severity)+"): "+label)
+		}
+	}
+	if len(graves) > 0 {
+		add("BASTION, hallazgos graves de seguridad: " + strings.Join(graves, "; "))
 	}
 	// BCSX-R10: G3 en bases de datos y esquemas
 	var db []string
@@ -413,7 +429,7 @@ func samePacket(a, b reviewers.PacketInfo) bool {
 			mat = "prod"
 		}
 		js, _ := json.Marshal([]any{p.Base, p.Head, p.DirtyHash, mat, p.Tier, p.TierReasons, p.UI, p.Required,
-			p.Level, p.LevelFiles, p.SoftReasons, p.BCSXGuard,
+			p.Level, p.LevelFiles, p.SoftReasons, p.BCSXGuard, p.BastionScanned, p.Bastion,
 			p.ChangedFiles, p.RiskZones, p.G4Warnings, p.G4Hits, p.Signals, p.SignalsCapped, p.DiffBytes, p.DiffTruncated})
 		return string(js)
 	}

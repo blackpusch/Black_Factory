@@ -1,0 +1,69 @@
+# Reglas locales de BASTION para opengrep (sin red: nunca --config auto).
+# ERROR = grave (motivo de HITL en el gate); WARNING = nota para el revisor.
+rules:
+  - id: bastion.go.tls-insecure-skip-verify
+    languages: [go]
+    severity: ERROR
+    message: TLS sin verificar el certificado (InsecureSkipVerify true)
+    pattern: "tls.Config{..., InsecureSkipVerify: true, ...}"
+  - id: bastion.go.exec-shell-variable
+    languages: [go]
+    severity: ERROR
+    message: comando de shell construido con datos variables
+    patterns:
+      - pattern-either:
+          - pattern: exec.Command("sh", "-c", $X)
+          - pattern: exec.Command("bash", "-c", $X)
+          - pattern: exec.CommandContext($CTX, "sh", "-c", $X)
+          - pattern: exec.CommandContext($CTX, "bash", "-c", $X)
+      - pattern-not: exec.Command("...", "...", "...")
+      - pattern-not: exec.CommandContext($CTX, "...", "...", "...")
+  - id: bastion.go.sql-concat
+    languages: [go]
+    severity: ERROR
+    message: SQL construido concatenando texto (usa parámetros)
+    pattern-either:
+      - pattern: $DB.Query("..." + $X, ...)
+      - pattern: $DB.Exec("..." + $X, ...)
+      - pattern: $DB.QueryRow("..." + $X, ...)
+      - pattern: $DB.Query(fmt.Sprintf(...), ...)
+      - pattern: $DB.Exec(fmt.Sprintf(...), ...)
+      - pattern: $DB.QueryRow(fmt.Sprintf(...), ...)
+  - id: bastion.go.unsafe
+    languages: [go]
+    severity: WARNING
+    message: uso de unsafe; justifícalo
+    pattern: unsafe.Pointer(...)
+  - id: bastion.go.weak-hash
+    languages: [go]
+    severity: WARNING
+    message: hash débil (MD5 o SHA-1); no sirve para seguridad
+    pattern-either:
+      - pattern: md5.New()
+      - pattern: md5.Sum(...)
+      - pattern: sha1.New()
+      - pattern: sha1.Sum(...)
+  - id: bastion.python.shell-true
+    languages: [python]
+    severity: ERROR
+    message: subprocess con shell=True
+    pattern: subprocess.$F(..., shell=True, ...)
+  - id: bastion.python.yaml-load
+    languages: [python]
+    severity: ERROR
+    message: yaml.load sin SafeLoader
+    patterns:
+      - pattern: yaml.load(...)
+      - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+  - id: bastion.js.eval
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: eval o Function con datos variables
+    pattern-either:
+      - pattern: eval($X)
+      - pattern: new Function(...)
+  - id: bastion.js.inner-html
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: asignación a innerHTML (riesgo de XSS)
+    pattern: $EL.innerHTML = $X
