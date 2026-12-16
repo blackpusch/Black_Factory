@@ -9,6 +9,7 @@ use (
 	./5_Cycle_Approver/engine
 	./6_Filtro_de_Riesgo/engine
 	./GengiSWAP/engine
+	./IRIS/optics
 	./Orchestrator/engine
 	./pkg/bfcore
 )
