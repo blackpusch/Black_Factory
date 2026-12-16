@@ -67,9 +67,7 @@ func ParseReportFull(content string) (verdict string, findings []Finding, human 
 	}
 	for i, l := range lines {
 		if strings.TrimSpace(l) == HumanHeading {
-			if human, err = ParseHuman(lines[i+1:]); err != nil {
-				return "", nil, nil, err
-			}
+			human = ParseHuman(lines[i+1:])
 			lines = lines[:i]
 			break
 		}
@@ -187,7 +185,8 @@ func Submit(taskDir, packetID, reviewer, reportPath string, now time.Time) (Repo
 }
 
 // ValidateReport aplica a un informe el contrato de formato y exige que sus
-// archivos (hallazgos y prioridad) estén entre los cambiados del paquete. No
+// archivos de los hallazgos estén entre los cambiados del paquete (los de
+// prioridad que no lo estén se descartan, ver Human.keepChanged). No
 // incluye G4 ni la vigencia del paquete, que comprueba Submit.
 func ValidateReport(p PacketInfo, content string) (verdict string, findings []Finding, human *Human, err error) {
 	verdict, findings, human, err = ParseReportFull(content)
@@ -200,11 +199,7 @@ func ValidateReport(p PacketInfo, content string) (verdict string, findings []Fi
 		}
 	}
 	if human != nil {
-		for _, f := range human.Priority {
-			if !slices.Contains(p.ChangedFiles, f) {
-				return "", nil, nil, fmt.Errorf("«prioridad» cita %s, que no está entre los archivos cambiados del paquete", f)
-			}
-		}
+		human.keepChanged(p.ChangedFiles)
 	}
 	return verdict, findings, human, nil
 }

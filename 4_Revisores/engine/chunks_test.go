@@ -47,6 +47,12 @@ func TestMergeChunkReports(t *testing.T) {
 	if h.Effort != 4 || len(h.FTD) != 1 || h.FTD[0].Status != FTDNotMet {
 		t.Fatalf("persona: %+v", h)
 	}
+	// Un trozo cuyo bloque solo trae entradas descartadas no deja un
+	// encabezado «Para la persona» vacío en el informe fundido.
+	got, err = MergeChunkReports([]string{"[✅ LGTM]\n## Para la persona\n- esfuerzo: 9\n", "[✅ LGTM]"})
+	if err != nil || strings.Contains(got, HumanHeading) {
+		t.Fatalf("%q %v", got, err)
+	}
 	if _, err := MergeChunkReports([]string{"[✅ LGTM]", "todo bien"}); err == nil || !strings.Contains(err.Error(), "trozo 2") {
 		t.Fatalf("un trozo inválido: %v", err)
 	}

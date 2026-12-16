@@ -32,3 +32,22 @@ func TestGateHumanBrief(t *testing.T) {
 		t.Fatalf("sin panel no hay bloque: %+v", b)
 	}
 }
+
+// Un bloque cuyas entradas se descartaron todas (formato o archivos no
+// cambiados) se muestra igual, con el número: no desaparece del gate.
+func TestGateHumanBriefOnlyDropped(t *testing.T) {
+	t.Parallel()
+	brief := "[✅ LGTM]\n## Para la persona\n- prioridad: otro.go\n- fallo: solo — tres — partes\n"
+	reports := map[string]string{}
+	for _, r := range []string{"quality", "security", "ux", "ui"} {
+		reports[r] = brief
+	}
+	task, _ := pipeline(t, opts{files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/"}, reports: reports})
+	if _, err := Check(task, []string{"revisión asistida"}, now); err != nil {
+		t.Fatal(err)
+	}
+	md, _ := os.ReadFile(filepath.Join(task, "gate", "gate.md"))
+	if !strings.Contains(string(md), "entradas descartadas del bloque") || strings.Contains(string(md), "otro.go") {
+		t.Fatalf("gate.md debía mostrar solo el número de descartes:\n%s", md)
+	}
+}
