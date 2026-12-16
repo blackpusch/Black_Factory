@@ -18,9 +18,9 @@ func TestParseBastionOutputs(t *testing.T) {
 	}
 	og, err := ParseOpengrep([]byte(`{"results":[
 		{"check_id":"bastion.go.sql-concat","path":"/tmp/bf-bastion-1/src/db/q.go","start":{"line":12},"extra":{"severity":"ERROR","message":"SQL"}},
-		{"check_id":"bastion.go.weak-hash","path":"/tmp/bf-bastion-1/src/h.go","start":{"line":4},"extra":{"severity":"WARNING","message":"md5"}}],
+		{"check_id":"var.folders.x.T.bf-bastion-1.bastion.go.weak-hash","path":"/tmp/bf-bastion-1/src/h.go","start":{"line":4},"extra":{"severity":"WARNING","message":"md5"}}],
 		"errors":[{"message":"lenguaje parcial","level":"warn"}]}`), src)
-	if err != nil || len(og) != 2 || !og[0].Grave || og[1].Grave || og[0].File != "db/q.go" {
+	if err != nil || len(og) != 2 || !og[0].Grave || og[1].Grave || og[0].File != "db/q.go" || og[1].Rule != "bastion.go.weak-hash" {
 		t.Fatalf("opengrep: %+v %v", og, err)
 	}
 	if _, err := ParseOpengrep([]byte(`{"results":[],"errors":[{"message":"regla inválida","level":"error"}]}`), src); err == nil {
@@ -60,7 +60,9 @@ if grep -rq AKIA "$src"; then f=$(grep -rl AKIA "$src" | head -1)
 echo "[{\"RuleID\":\"aws\",\"File\":\"$f\",\"StartLine\":1,\"Description\":\"AWS key\"}]" > "$out"
 else echo "[]" > "$out"; fi
 `)
+	// Como opengrep 2.1.0 real: una opción desconocida sale con 2.
 	write("opengrep", `[ "$1" = --version ] && { echo 2.1.0; exit 0; }
+for a; do case "$a" in --metrics*|--disable-version-check) echo "unknown option $a" >&2; exit 2;; esac; done
 for a; do last="$a"; done
 echo "{\"results\":[{\"check_id\":\"bastion.go.weak-hash\",\"path\":\"$last/a.go\",\"start\":{\"line\":2},\"extra\":{\"severity\":\"WARNING\",\"message\":\"md5\"}}],\"errors\":[]}"
 `)
