@@ -1,6 +1,8 @@
 package approver
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -39,6 +41,7 @@ type Observation struct {
 	Line      int      `json:"line"`
 	Summary   string   `json:"summary"`
 	Reviewers []string `json:"reviewers"`
+	Code      string   `json:"code,omitempty"` // huella de la línea de código citada (lineFingerprint)
 }
 
 // LedgerItem es un hallazgo con identificador estable entre rondas.
@@ -204,7 +207,7 @@ func assign(prev Ledger, c int, items []*Item) Ledger {
 	}
 	sort.SliceStable(items, func(i, j int) bool { return sevRank[items[i].Severity] < sevRank[items[j].Severity] })
 	for _, it := range items {
-		obs := Observation{Cycle: c, Severity: it.Severity, File: it.File, Line: it.Line, Summary: it.Summary, Reviewers: it.Reviewers}
+		obs := Observation{Cycle: c, Severity: it.Severity, File: it.File, Line: it.Line, Summary: it.Summary, Reviewers: it.Reviewers, Code: it.Code}
 		match := -1
 		for _, d := range append([]string{it.Summary}, it.Details...) {
 			if m := reFindingID.FindStringSubmatch(d); m != nil {
@@ -222,8 +225,11 @@ func assign(prev Ledger, c int, items []*Item) Ledger {
 					continue
 				}
 				s := similarity(li.last().Summary, it.Summary)
-				if li.last().Line == it.Line && s >= MinLineSimilarity && s < MinSimilarity {
-					s = MinSimilarity // misma línea y resumen algo parecido: el mismo defecto salvo mejor candidato
+				sameCode := it.Code != "" && li.last().Code == it.Code
+				if (li.last().Line == it.Line || sameCode) && s >= MinLineSimilarity && s < MinSimilarity {
+					// misma línea, o el mismo código aunque se haya movido, y resumen
+					// algo parecido: el mismo defecto salvo mejor candidato
+					s = MinSimilarity
 				}
 				if s >= MinSimilarity && s > best {
 					best, match = s, i
@@ -243,6 +249,36 @@ func assign(prev Ledger, c int, items []*Item) Ledger {
 	}
 	return l.prune()
 }
+
+// BCSX-R22: Huella de código de los hallazgos
+
+// lineFingerprint es la huella de la línea citada por un hallazgo: SHA-256 de
+// su texto sin espacios, para reconocer el mismo defecto cuando el código se
+// movió de línea entre ciclos (idea adaptada de pr-agent, MIT:
+// inline_comment_dedup). Las líneas triviales (llaves, vacías, cortas) no
+// tienen huella: se repiten demasiado para identificar nada.
+func lineFingerprint(worktree, file string, line int) string {
+	if strings.TrimSpace(worktree) == "" || line < 1 || !anchored(worktree, file, line) {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(worktree, filepath.Clean(filepath.FromSlash(file))))
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	if line > len(lines) {
+		return ""
+	}
+	text := strings.Join(strings.Fields(lines[line-1]), "")
+	if len(text) < MinFingerprintChars {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:8])
+}
+
+// MinFingerprintChars es el largo mínimo (sin espacios) de una línea con huella.
+const MinFingerprintChars = 12
 
 func writeLedger(taskDir string, l Ledger) error {
 	return writeJSON(filepath.Join(taskDir, "cycle", "ledger.json"), l)
