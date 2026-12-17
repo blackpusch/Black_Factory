@@ -245,7 +245,7 @@ Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
   6_Filtro_de_Riesgo/gate approve <dir-tarea> --by "Ana" --resume
   ```
 
-  Antes de pedirte que escribas «aprobar», `gate` comprueba que el registro
+  Antes de pedirte Touch ID (o «aprobar» sin llave), `gate` comprueba que el registro
   corresponde a la tarea y que puede ejecutar `Orchestrator/bf`. Si falla
   alguna comprobación, la tarea queda sin aprobar. Tras guardar la aprobación,
   `gate` ejecuta `bf resume` y devuelve su código de salida.
