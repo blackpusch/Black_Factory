@@ -92,7 +92,7 @@ func usage(w io.Writer) {
 
 Subcomandos:
   check    Aplica las reglas deterministas (y --hitl del agente) y decide FAST_TRACK o HITL
-  approve  Aprobación humana de una ruta HITL (terminal interactiva y «aprobar»)
+  approve  Aprobación humana de una ruta HITL (terminal interactiva y Touch ID, o «aprobar» sin llave)
            Con --resume ejecuta bf resume tras aprobar y devuelve su código de salida.
   status     Indica si la rama puede integrarse
   integrate  Fusión de prueba con la rama destino + comprobaciones de la tarea y del proyecto; --apply avanza la rama destino
@@ -223,17 +223,20 @@ func cmdApprove(args []string, e env) int {
 	printResult(e.out, pos[0], st.Result)
 	fmt.Fprint(e.out, riskgate.HumanBrief(pos[0]).Render())
 	fmt.Fprintf(e.out, "Vas a aprobar la integración de %s (commit %s) como %q.\n", st.Result.Branch, st.Result.Head, *by)
-	if signer != nil {
-		fmt.Fprintln(e.out, "La aprobación se firma con la llave de la Mac: tras confirmar, pon el dedo en Touch ID.")
-	}
 	if *resume {
 		fmt.Fprintf(e.out, "Después se reanudará: bf resume %s\n", record)
 	}
-	fmt.Fprint(e.out, "Escribe «aprobar» para confirmar: ")
-	line, _ := bufio.NewReader(e.in).ReadString('\n')
-	if strings.TrimSpace(line) != "aprobar" {
-		fmt.Fprintln(e.errOut, "cancelado: no se escribió «aprobar»")
-		return exitError
+	if signer != nil {
+		// Con llave, Touch ID es la confirmación: sin el dedo no hay firma y
+		// cancelar el aviso cancela la aprobación. No se pide «aprobar».
+		fmt.Fprintln(e.out, "Pon el dedo en Touch ID para aprobar (cancela el aviso para no aprobar).")
+	} else {
+		fmt.Fprint(e.out, "Escribe «aprobar» para confirmar: ")
+		line, _ := bufio.NewReader(e.in).ReadString('\n')
+		if strings.TrimSpace(line) != "aprobar" {
+			fmt.Fprintln(e.errOut, "cancelado: no se escribió «aprobar»")
+			return exitError
+		}
 	}
 	a, err := riskgate.ApproveSigned(pos[0], *by, st.Result, e.now(), signer)
 	if err != nil {

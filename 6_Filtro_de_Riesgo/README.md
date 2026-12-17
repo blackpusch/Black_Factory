@@ -89,15 +89,18 @@ conservan en las comprobaciones siguientes de la tarea.
   bloque «Para la persona» de los informes (archivos que mirar primero,
   esfuerzo, modos de fallo y cumplimiento del documento; BCSX-R24). Es solo
   información: no cambia la ruta ni lo que se firma.
-- `gate approve` exige una terminal interactiva y escribir «aprobar». Es una
-  barrera contra la aprobación accidental de un agente, no un control de
-  seguridad: un proceso con una pseudoterminal podría simularla. Los archivos
-  de la carpeta de la tarea tampoco están protegidos contra quien tenga
-  acceso de escritura: el FTD puede ampliar su `covers_paths` porque no tiene
-  `approval_hash`, y borrar `gate/gate.json` descarta los motivos `--hitl`
-  anteriores (un `gate.json` ilegible sí bloquea). La aprobación real es la
-  del PR, salvo que el repositorio exija la firma con la llave de la Mac
-  (siguiente sección): entonces `approval.json` no se puede falsificar.
+- `gate approve` exige una terminal interactiva. Si el repositorio exige la
+  firma con la llave de la Mac, la confirmación es Touch ID: no se escribe
+  nada, y cancelar el aviso cancela la aprobación. Sin llave hay que escribir
+  «aprobar», que es una barrera contra la aprobación accidental de un agente,
+  no un control de seguridad: un proceso con una pseudoterminal podría
+  simularla. Los archivos de la carpeta de la tarea tampoco están protegidos
+  contra quien tenga acceso de escritura: el FTD puede ampliar su
+  `covers_paths` porque no tiene `approval_hash`, y borrar `gate/gate.json`
+  descarta los motivos `--hitl` anteriores (un `gate.json` ilegible sí
+  bloquea). La aprobación real es la del PR, salvo que el repositorio exija la
+  firma con la llave de la Mac (siguiente sección): entonces `approval.json`
+  no se puede falsificar.
 - El motor no abre PRs. La integración local la hace `gate integrate`, que
   solo actúa con `gate status` en `0`.
 
@@ -120,7 +123,7 @@ directorio inmediato se llame `runs`. El JSON debe tener `stage` igual a
 `"hitl"` y un `task_dir` que coincida con la tarea. También busca el ejecutable
 `../Orchestrator/bf` desde el directorio real de `gate`. Si alguna comprobación
 falla, sale con código `1` sin escribir `approval.json` ni ejecutar `bf`.
-Antes de pedirte que escribas «aprobar», muestra el comando con la ruta validada
+Antes de pedirte Touch ID (o «aprobar» sin llave), muestra el comando con la ruta validada
 en una línea propia, `Después se reanudará: bf resume <ruta>`.
 
 Una vez guardada la aprobación, `gate` ejecuta `bf resume <registro>` en la

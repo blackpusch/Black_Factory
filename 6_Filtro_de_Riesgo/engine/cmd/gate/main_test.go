@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -788,9 +789,28 @@ func TestApproveSignsWithMacKey(t *testing.T) {
 		t.Fatalf("sin el ayudante no se aprueba: %d, %s", code, errOut)
 	}
 	writeT(t, root, "6_Filtro_de_Riesgo/bf-llave", "")
-	e.in = strings.NewReader("aprobar\n")
+	// Touch ID cancelado: no se aprueba.
+	e.sign = func(string, string, []byte) (string, error) { return "", errors.New("firma cancelada") }
+	if code := run([]string{"approve", b.TaskDir, "--by", "Black", "--llave", "/x/mi.llave"}, e); code != exitError {
+		t.Fatalf("Touch ID cancelado debe fallar: %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(b.TaskDir, "gate", "approval.json")); !os.IsNotExist(err) {
+		t.Fatalf("Touch ID cancelado escribió approval.json: %v", err)
+	}
+	e.sign = func(helper, keyFile string, msg []byte) (string, error) {
+		gotHelper, gotKey = helper, keyFile
+		h := sha256.Sum256(msg)
+		sig, err := ecdsa.SignASN1(rand.Reader, priv, h[:])
+		return base64.StdEncoding.EncodeToString(sig), err
+	}
+	// Con llave no se pide «aprobar»: la entrada vacía basta y Touch ID confirma.
+	e.in = strings.NewReader("")
+	out.Reset()
 	if code := run([]string{"approve", b.TaskDir, "--by", "Black", "--llave", "/x/mi.llave"}, e); code != exitOK {
 		t.Fatalf("gate approve: %d, %s", code, errOut)
+	}
+	if strings.Contains(out.String(), "Escribe «aprobar»") {
+		t.Fatalf("con llave no debe pedir «aprobar»:\n%s", out)
 	}
 	realGate, _ := filepath.EvalSymlinks(gate)
 	if gotHelper != filepath.Join(filepath.Dir(realGate), "bf-llave") || gotKey != "/x/mi.llave" ||

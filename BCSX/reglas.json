@@ -193,7 +193,7 @@
     {
       "id": "BCSX-R14",
       "nombre": "Aprobación humana presencial",
-      "enunciado": "gate approve exige una terminal interactiva (TTY), confirmación y una firma real, y rechaza firmas de ejemplo. Con --resume valida run_record y localiza bf antes de registrar la aprobación.",
+      "enunciado": "gate approve exige una terminal interactiva (TTY) y confirmación: Touch ID si el repositorio declara approver_keys (no se escribe «aprobar») o escribir «aprobar» si no; exige una firma real y rechaza firmas de ejemplo. Con --resume valida run_record y localiza bf antes de registrar la aprobación.",
       "origen": "Gate v1, AM8 y AM10",
       "archivos": [
         "6_Filtro_de_Riesgo/engine/riskgate.go",
@@ -204,7 +204,8 @@
         "TestApproveBindsToShownState",
         "TestApproveResumeWithoutTTY",
         "TestApproveResumeRejectsInvalidInput",
-        "TestApproveResume"
+        "TestApproveResume",
+        "TestApproveSignsWithMacKey"
       ]
     },
     {
