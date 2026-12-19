@@ -49,6 +49,10 @@ debe existir: si no, `triage` falla en lugar de omitir las zonas de riesgo.
      con «condiciona». En otro caso, `false`.
    - `affected_paths`: lista inline (`[src/a/, src/b.go]`) con las rutas que
      probablemente se tocarán. El motor las cruza con `wiki/risk_zones.md`.
+     Cada ruta debe existir en el repositorio, salvo un archivo nuevo con
+     extensión dentro de un directorio existente. Un directorio que aún no
+     existe se rechaza: si el pedido crea un paquete nuevo, lista sus archivos
+     (`[server/store/progress.go]`), no `server/store/`.
 4. **Ejecutar `intake triage`** con `--vault`. El motor asigna el carril y
    escribe `lane`, `lane_reason`, `risk_zones` y `triaged_at`. **No edites esos
    campos a mano.**

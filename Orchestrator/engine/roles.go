@@ -202,7 +202,7 @@ Responde SOLO con un objeto JSON con estas claves: authorizes_change ("yes" | "n
 		if strings.EqualFold(strings.TrimSpace(a.AuthorizesChange), intake.AuthYes) || len(a.AffectedPaths) > 0 {
 			if issues := bfcore.ValidateRepoCoverPaths(r.o.Repo, a.AffectedPaths); len(issues) > 0 {
 				if attempt < r.o.MaxRetries {
-					feedback = "\n\nLas rutas en affected_paths no son válidas respecto al repositorio real; corrígelas usando rutas existentes:\n" + bfcore.FormatRepoPathIssues(issues)
+					feedback = "\n\nLas rutas en affected_paths no son válidas respecto al repositorio real; corrígelas usando rutas existentes o, para lo que se crea, archivos nuevos con extensión dentro de un directorio existente (nunca un directorio que aún no existe):\n" + bfcore.FormatRepoPathIssues(issues)
 					continue
 				}
 				return true, fmt.Errorf("triaje: affected_paths inválidos:\n%s", bfcore.FormatRepoPathIssues(issues))
