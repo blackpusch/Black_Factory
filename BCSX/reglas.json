@@ -386,6 +386,22 @@
         "TestPacketChunks",
         "TestRunChunkedReview"
       ]
+    },
+    {
+      "id": "BCSX-R26",
+      "nombre": "Comprobación del pedido antes de bf run",
+      "enunciado": "bf check --request-file (o --request) comprueba el pedido sin leer models.json ni llamar a agentes: G4 sobre el texto, las rutas relativas que menciona contra la validación del triaje (con --repo; un directorio que aún no existe se rechaza) y las zonas de riesgo que tocan (con --project y la bóveda). Avisa de líneas que empiezan por «## ». Sale con 1 si el pedido está vacío, tiene hallazgos G4 o rutas que el triaje rechazaría; --json da el informe en JSON.",
+      "origen": "M4a de The Game (2026-12-19): dos paradas en intake por el pedido",
+      "archivos": [
+        "Orchestrator/engine/request_check.go",
+        "Orchestrator/engine/cmd/bf/main.go"
+      ],
+      "pruebas": [
+        "TestRequestPaths",
+        "TestCheckRequestFindsNewDirAndRiskZones",
+        "TestCheckRequestG4AndEmpty",
+        "TestCheckRequestFile"
+      ]
     }
   ]
 }

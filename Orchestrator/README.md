@@ -200,6 +200,28 @@ Orchestrator/bf run --request "Añade la media a calc" --repo /ruta/app --vault 
 Orchestrator/bf resume /ruta/app.blackfactory/runs/WI-….json
 ```
 
+### Comprobar el pedido antes de lanzarlo (`bf check --request-file`)
+
+```bash
+Orchestrator/bf check --request-file pedido.txt --repo /ruta/app --project app [--vault 0_Brain/vault] [--json]
+```
+
+Comprueba solo el pedido, sin leer `models.json` ni llamar a ningún agente
+(BCSX-R26), y avisa así de lo que haría parar la corrida en intake:
+
+- **G4** sobre el texto (rutas personales, tokens, correos…).
+- **Rutas**: las rutas relativas que menciona (con una barra y que acaban en
+  `/` o en un archivo con extensión) pasan por la misma validación que el
+  triaje. Un directorio que aún no existe se rechaza: para un paquete nuevo,
+  nombra sus archivos (`server/store/progress.go`), no `server/store/`.
+- **Zonas de riesgo** de la bóveda que tocan esas rutas, con la ruta que activa
+  cada una. Incluye las rutas que el pedido excluye, así que es orientativo.
+- Aviso por cada línea que empieza por `## `.
+
+Sale con `0` si no hay errores y con `1` si el pedido está vacío, tiene
+hallazgos G4 o rutas que el triaje rechazaría. No sustituye la lectura del
+pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
+
 ### Configuración por proyecto (`.blackfactory.json`) y banderas CLI
 
 - Opcionalmente, la raíz del repositorio destino puede declarar `.blackfactory.json`

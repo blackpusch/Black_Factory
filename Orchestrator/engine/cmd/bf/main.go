@@ -7,6 +7,8 @@
 //	bf resume <runs/WI-….json>   (reutiliza repo, bóveda, config, --target, --test,
 //	          --auto-decide y --max-cycles de la corrida; una bandera dada los sustituye)
 //	bf check  [--config models.json]   (comprueba CLIs y familias de modelos)
+//	bf check  --request-file pedido.txt [--repo <repo>] [--project <p>] [--vault <v>] [--json]
+//	          (comprueba el pedido sin agentes: G4, rutas del triaje, zonas de riesgo)
 //	bf stats  <workdir>                 (consumo por proveedor y rol)
 //	bf retro  <workdir> [--pin|--discard|--activate L-NNN]  (lecciones aprendidas)
 //	bf pendientes [--vault V] [--import <dir-tarea> --project P | --close P-NNN --by A --evidence E]
@@ -112,6 +114,7 @@ Subcomandos:
   run     Ejecuta la tubería 1_Intake → 6_Filtro_de_Riesgo para una petición
   resume  Continúa una ejecución detenida (runs/<WI>.json)
   check   Comprueba las CLI de agentes y que los revisores no sean de la familia del constructor
+          Con --request-file comprueba solo el pedido, sin agentes (G4, rutas del triaje, zonas de riesgo)
   stats   Consumo por proveedor y por rol (tokens, coste, duración) de la telemetría de la factoría [--project p]
   retro   Destila lecciones de las tareas terminadas (--pin/--discard/--activate L-NNN para decidir sobre una)
   pendientes  Lista las notas P2/P3 abiertas, importa una tarea o cierra una nota con evidencia
@@ -176,7 +179,7 @@ func (p pipeline) run(ctx context.Context, args []string, in io.Reader, out, err
 	}
 	cfgPath := fs.String("config", filepath.Join(root, "Orchestrator", "workflows", "models.json"), "proveedor por rol")
 	request := fs.String("request", "", "petición")
-	requestFile := fs.String("request-file", "", "run: archivo con el texto de la petición (en lugar de --request)")
+	requestFile := fs.String("request-file", "", "run/check: archivo con el texto de la petición (en lugar de --request)")
 	title := fs.String("title", "", "título del WorkItem")
 	repo := fs.String("repo", "", "repositorio destino")
 	vault := fs.String("vault", defaultVault, "bóveda de 0_Brain")
@@ -195,7 +198,7 @@ func (p pipeline) run(ctx context.Context, args []string, in io.Reader, out, err
 	tasksFlag := fs.Bool("tasks", false, "stats: resumen por tarea de los eventos task_closed (retrabajo, etapa final, coste)")
 	postIntegrate := fs.Bool("post-integrate", false, "stats: defectos post-integración (fix:/hotfix:/revert: sobre archivos de tareas integradas)")
 	windowDays := fs.Int("window-days", orchestrator.DefaultDefectWindowDays, "stats --post-integrate: ventana en días tras integrar")
-	jsonOut := fs.Bool("json", false, "stats --tasks / --post-integrate: salida JSON")
+	jsonOut := fs.Bool("json", false, "stats --tasks / --post-integrate, check --request-file: salida JSON")
 	byFile := fs.Bool("by-file", false, "stats --post-integrate: muestra también la atribución por archivo (apoyo)")
 	var extraRepos multi
 	fs.Var(&extraRepos, "target-repo", "stats --post-integrate: repositorio destino adicional (repetible)")
@@ -246,6 +249,24 @@ func (p pipeline) run(ctx context.Context, args []string, in io.Reader, out, err
 		if !explicit["repo"] && r.Repo != "" {
 			*repo = r.Repo
 		}
+	}
+	// BCSX-R26: Comprobación del pedido antes de bf run
+	if sub == "check" && (explicit["request"] || explicit["request-file"]) {
+		name := *requestFile
+		if name == "" {
+			name = "--request"
+		}
+		c := orchestrator.CheckRequest(*request, *repo, *vault, *project)
+		if *jsonOut {
+			js, _ := json.MarshalIndent(c, "", "  ")
+			fmt.Fprintln(out, string(js))
+		} else {
+			orchestrator.PrintRequestCheck(out, name, c)
+		}
+		if c.Errors() > 0 {
+			return exitError
+		}
+		return exitOK
 	}
 	if sub == "retro" && *pin+*discard+*activate != "" {
 		return lessonStatus(*vault, *pin, *discard, *activate, out, errOut)
