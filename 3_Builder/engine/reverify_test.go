@@ -1,11 +1,15 @@
 package builder
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
+
+	ring "gengiswap/ring"
 )
 
 func TestRunChecksReusesCommandsInOrder(t *testing.T) {
@@ -50,6 +54,129 @@ func TestRunChecksReusesCommandsInOrder(t *testing.T) {
 		if repeat.ExitCode != first.ExitCode || !slices.Equal(repeat.Failures, first.Failures) ||
 			repeat.FailuresTruncated != first.FailuresTruncated || outputs[i+2] != outputs[i] {
 			t.Errorf("el resultado de %s no coincide con el de %s", repeat.Chunk, first.Chunk)
+		}
+	}
+}
+
+func TestRunChecksWithKnownReusesEvidence(t *testing.T) {
+	t.Parallel()
+	ev := ring.Evidence{ExitCode: 7, Output: "fallo", Failures: []string{"TestA"}, FailuresTruncated: true}
+	checks := []CheckResult{{Chunk: "uno", Command: " echo prueba "}, {Chunk: "dos", Command: "echo prueba"}}
+	results, outputs, err := RunChecksWithKnown(t.TempDir(), checks, map[string]ring.Evidence{"echo prueba": ev})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range checks {
+		r := results[i]
+		if !r.Reused || r.Chunk != c.Chunk || r.Command != c.Command || r.ExitCode != ev.ExitCode ||
+			!slices.Equal(r.Failures, ev.Failures) || !r.FailuresTruncated || outputs[i] != ev.Output {
+			t.Fatalf("evidencia incorrecta en %d: %+v, %q", i, r, outputs[i])
+		}
+	}
+	results[0].Failures[0] = "otro"
+	if ev.Failures[0] != "TestA" || results[1].Failures[0] != "TestA" {
+		t.Fatal("las líneas de fallo deben ser copias independientes")
+	}
+}
+
+func TestEvidenceAtHeadFiltersLastAttempts(t *testing.T) {
+	t.Parallel()
+	chunks := []ring.Chunk{
+		{},
+		{Attempts: []ring.Attempt{
+			{CommitRef: "B", QAPassed: true, Evidence: []ring.Evidence{{Command: "anterior"}}},
+			{CommitRef: "B", QAPassed: false, Evidence: []ring.Evidence{{Command: "sin QA"}}},
+		}},
+		{Attempts: []ring.Attempt{{CommitRef: "B", QAPassed: true, Evidence: []ring.Evidence{
+			{Command: "fallo", ExitCode: 1},
+			{Command: "timeout", TimedOut: true},
+			{Command: " suite ", Output: "primera"},
+			{Command: "suite", Output: "segunda"},
+		}}}},
+	}
+	known := evidenceAtHead(chunks, "B")
+	if len(known) != 1 || known["suite"].Output != "primera" {
+		t.Fatalf("evidencia inesperada: %+v", known)
+	}
+}
+
+func TestReverifyReusesOnlyEvidenceAtHead(t *testing.T) {
+	t.Parallel()
+	repo, taskDir := newRepo(t), t.TempDir()
+	head := func() string {
+		t.Helper()
+		ref, err := git(repo, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	a := head()
+	runGit(t, repo, "commit", "--allow-empty", "-qm", "B")
+	b := head()
+	manifest, err := json.Marshal(Manifest{Worktree: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "build.json"), manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		c1    = "echo C1 >> .git/contador"
+		c2    = "echo C2 >> .git/contador"
+		suite = "echo C_suite >> .git/contador"
+	)
+	writeState(t, taskDir, []ring.Chunk{
+		{ID: "uno", VerifyCommands: []string{c1}, Attempts: []ring.Attempt{{
+			CommitRef: a, QAPassed: true, Evidence: []ring.Evidence{{Command: c1}},
+		}}},
+		{ID: "dos", VerifyCommands: []string{c2, suite}, Attempts: []ring.Attempt{{
+			CommitRef: b, QAPassed: true, Evidence: []ring.Evidence{
+				{Command: " " + c2 + " ", Output: "C2 en B"}, {Command: suite, Output: "suite en B"},
+			},
+		}}},
+	}, nil)
+
+	checkRuns := func(want ...string) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(repo, ".git", "contador"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Fields(string(raw)); !slices.Equal(got, want) {
+			t.Fatalf("ejecuciones %v, esperaba %v", got, want)
+		}
+	}
+	rv, outputs, err := Reverify(taskDir, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRuns("C1")
+	if len(rv.Results) != 3 || rv.Results[0].Reused || !rv.Results[1].Reused || !rv.Results[2].Reused ||
+		!slices.Equal(outputs, []string{"", "C2 en B", "suite en B"}) {
+		t.Fatalf("resultados en B: %+v, %q", rv, outputs)
+	}
+	raw, err := os.ReadFile(filepath.Join(taskDir, "reverify.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved Reverification
+	if err := json.Unmarshal(raw, &saved); err != nil || !saved.Passed || saved.Head != b {
+		t.Fatalf("reverify.json en B: %+v, %v", saved, err)
+	}
+
+	runGit(t, repo, "commit", "--allow-empty", "-qm", "C manual")
+	rv, _, err = Reverify(taskDir, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRuns("C1", "C1", "C2", "C_suite")
+	if !rv.Passed || rv.Head != head() || len(rv.Results) != 3 {
+		t.Fatalf("resultados en C: %+v", rv)
+	}
+	for _, r := range rv.Results {
+		if r.Reused {
+			t.Errorf("se reutilizó %q en C", r.Command)
 		}
 	}
 }

@@ -1108,6 +1108,7 @@ type Record struct {
 	Repo       string   `json:"repo,omitempty"`
 	Vault      string   `json:"vault,omitempty"`
 	Config     string   `json:"config,omitempty"`
+	Telemetry  string   `json:"telemetry,omitempty"`
 	Target     string   `json:"target,omitempty"`
 	Tests      []string `json:"tests,omitempty"`
 	AutoDecide bool     `json:"auto_decide,omitempty"`
@@ -1156,6 +1157,7 @@ func (r *run) save() error {
 		Repo:            r.o.Repo,
 		Vault:           r.o.Vault,
 		Config:          r.o.ConfigPath,
+		Telemetry:       r.o.Telemetry,
 		Target:          r.o.Target,
 		Tests:           r.o.Tests,
 		AutoDecide:      r.o.AutoDecide,
@@ -1167,7 +1169,7 @@ func (r *run) save() error {
 // Resume continúa una ejecución detenida (spec aprobada, aprobación HITL
 // registrada o construcción interrumpida).
 //
-// Si Options no trae repo, bóveda o directorio de trabajo, se toman del record
+// Si Options no trae repo, bóveda, telemetría o directorio de trabajo, se toman del record
 // (el directorio, de la ruta del record). La herencia del resto de parámetros
 // (config, rama destino, pruebas, --auto-decide, --max-cycles) la decide quien
 // llama, que sabe qué banderas se dieron explícitamente: ver ApplyRecordDefaults.
@@ -1184,6 +1186,9 @@ func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
 	}
 	if o.WorkDir == "" {
 		o.WorkDir = WorkDirFromRecord(recordPath)
+	}
+	if o.Telemetry == "" && rec.Telemetry != "" {
+		o.Telemetry = rec.Telemetry
 	}
 	if err := o.defaults(); err != nil {
 		return Result{}, err
@@ -1314,7 +1319,7 @@ func ProjectFromRepo(repo string) string {
 
 // ApplyRecordDefaults completa o con los parámetros guardados en rec, salvo los
 // que explicit marca como dados por la persona (nombres de bandera: repo, vault,
-// workdir, config, target, test, auto-decide, max-cycles).
+// workdir, config, telemetry, target, test, auto-decide, max-cycles).
 func ApplyRecordDefaults(o *Options, rec Record, recordPath string, explicit map[string]bool) {
 	if !explicit["repo"] && rec.Repo != "" {
 		o.Repo = rec.Repo
@@ -1327,6 +1332,9 @@ func ApplyRecordDefaults(o *Options, rec Record, recordPath string, explicit map
 	}
 	if !explicit["config"] && rec.Config != "" {
 		o.ConfigPath = rec.Config
+	}
+	if !explicit["telemetry"] && rec.Telemetry != "" {
+		o.Telemetry = rec.Telemetry
 	}
 	if !explicit["target"] {
 		o.Target = rec.Target

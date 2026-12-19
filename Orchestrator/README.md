@@ -41,10 +41,11 @@ paquete con ID, ciclos, filtro de riesgo).
   y `WaitDelay` de 5 s. Si un rol supera su timeout o agota cuota, `bf` recorre su
   cadena `fallback`/`fallbacks` (tras limpiar archivos fuera de alcance si era el
   `chef`) o pausa la ejecución.
-- **Prompts grandes en `agy`**: cuando el prompt supera el límite de argumentos
-  del sistema operativo (`agyMaxPrompt`), `CLIAgent.Run` lo vuelca a un archivo
-  temporal `.bf-prompt-*.tmp` dentro del directorio de trabajo y lo limpia al
-  terminar la invocación.
+- **Prompts grandes en `agy`**. Cuando el prompt supera el límite de argumentos
+  del sistema operativo (`agyMaxPrompt`), `CLIAgent.Run` elimina primero los
+  archivos regulares `.bf-prompt-*.tmp` que quedaron en el directorio de trabajo.
+  Conserva los enlaces simbólicos y los directorios. Luego escribe el prompt en
+  un nuevo temporal con ese patrón y lo elimina al terminar la invocación.
 - **Cuentas distinguibles**: el nombre de un agente (el que aparece en los
   registros `[bf]`, en el actor de la telemetría y en la salida de `bf check`)
   es `<provider>:<model>` (o `<provider>`). Si `binary` no está vacío y su base
@@ -183,9 +184,10 @@ El chunk de integración (el que `3_Builder` crea con un ID terminado en
 por `--test`. Tras la respuesta del Preparador, `bf` las añade de forma
 determinista (sin depender del modelo) y sin duplicar las que ya estén. Así una
 regresión en otro paquete aparece dentro del anillo como feedback de QA y el
-Chef la corrige en un reintento, en vez de descubrirse al final. Coste: esas
-pruebas se ejecutan tres veces, en el QA de ese chunk, en `build reverify` y en
-`gate integrate`. Una prueba que contiene un acento grave no se puede incrustar
+Chef la corrige en un reintento, en vez de descubrirse al final. Si el HEAD
+limpio sigue siendo el que aprobó el QA del chunk de integración, `build reverify`
+reutiliza los resultados de esas pruebas. `gate integrate` vuelve a ejecutarlas
+sobre la fusión. Una prueba que contiene un acento grave no se puede incrustar
 en el chunk: se omite con un aviso en el registro y sigue ejecutándose en
 `gate integrate`. Sin `--test`, los chunks no cambian.
 
@@ -299,7 +301,9 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
 ## Estado (`--workdir`, por defecto `<repo>/../<repo>.blackfactory`)
 
 - `wi/`, `gengis/gengis_task/`, `worktrees/`: artefactos de los motores.
-- `runs/<WI>.json`: registro de la ejecución (para `bf resume`).
+- El registro de la ejecución en `runs/<WI>.json` conserva la ruta de telemetría.
+  `bf resume` y `gate approve --resume` siguen escribiendo en el mismo archivo,
+  salvo que se indique otra ruta con `bf resume --telemetry`.
 - En cada parada HITL, `bf` crea o reescribe `<dir-tarea>/gate/run_record`
   con la ruta absoluta de ese registro y un salto de línea. Así
   `gate approve` con `--resume` localiza la ejecución.
@@ -312,6 +316,8 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
 - Un único `events.jsonl` para toda la factoría, ignorado por git: un evento
   por etapa y por invocación de agente (proyecto, rol, agente, resultado,
   duración, tokens), la base para medir intervenciones, ciclos y lead time.
+- `Usage.Model` conserva el modelo que informa la CLI. Si el JSON omite `model`
+  o lo devuelve vacío, `CLIAgent.Run` usa el modelo configurado en `CLIAgent.Model`.
 - El evento `gate` registra la ruta, el nivel máximo de los archivos cambiados (`level`),
   los motivos de revisión humana (`reasons`) y las notas informativas del filtro
   (`soft_notes`) tanto en vía rápida como en HITL.

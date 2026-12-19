@@ -24,7 +24,7 @@ type CheckResult struct {
 	Chunk    string `json:"chunk"`
 	Command  string `json:"command"`
 	ExitCode int    `json:"exit_code"`
-	// Reused indica que el resultado procede de una entrada anterior del mismo comando.
+	// Reused indica que el resultado procede del anillo o de una entrada anterior del mismo comando.
 	Reused bool `json:"reused,omitempty"`
 	// Failures son las líneas de fallo de la salida (qué prueba falló), si las hay.
 	Failures []string `json:"failures,omitempty"`
@@ -37,8 +37,7 @@ type CheckResult struct {
 	DiagnosisNote string `json:"diagnosis_note,omitempty"`
 }
 
-// Reverification registra los comandos de verificación de la tarea ejecutados
-// sobre un commit posterior al anillo (reverify.json).
+// Reverification registra los resultados de la tarea sobre el HEAD actual (reverify.json).
 type Reverification struct {
 	Head    string        `json:"head"`
 	Results []CheckResult `json:"results"`
@@ -49,13 +48,19 @@ type Reverification struct {
 // VerifyCommands devuelve los comandos de verificación de los chunks vigentes
 // de la tarea (los de .ring/state.json, incluidos los subchunks de un RESPLIT).
 func VerifyCommands(taskDir string) ([]CheckResult, error) {
+	checks, _, err := readChecks(taskDir)
+	return checks, err
+}
+
+// readChecks obtiene los comandos y sus chunks de la misma lectura del estado.
+func readChecks(taskDir string) ([]CheckResult, []ring.Chunk, error) {
 	var st ring.State
 	raw, err := os.ReadFile(filepath.Join(taskDir, ".ring", "state.json"))
 	if err != nil {
-		return nil, fmt.Errorf("leyendo .ring/state.json: %w", err)
+		return nil, nil, fmt.Errorf("leyendo .ring/state.json: %w", err)
 	}
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var out []CheckResult
 	for _, c := range st.Chunks {
@@ -64,15 +69,44 @@ func VerifyCommands(taskDir string) ([]CheckResult, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, errors.New("la tarea no tiene comandos de verificación")
+		return nil, nil, errors.New("la tarea no tiene comandos de verificación")
 	}
-	return out, nil
+	return out, st.Chunks, nil
+}
+
+func evidenceAtHead(chunks []ring.Chunk, head string) map[string]ring.Evidence {
+	known := make(map[string]ring.Evidence)
+	for _, c := range chunks {
+		if len(c.Attempts) == 0 {
+			continue
+		}
+		att := c.Attempts[len(c.Attempts)-1]
+		if !att.QAPassed || att.CommitRef != head {
+			continue
+		}
+		for _, ev := range att.Evidence {
+			if ev.ExitCode != 0 || ev.TimedOut {
+				continue
+			}
+			key := strings.TrimSpace(ev.Command)
+			if _, exists := known[key]; !exists {
+				known[key] = ev
+			}
+		}
+	}
+	return known
 }
 
 // RunChecks ejecuta en dir cada comando distinto una vez, en orden de aparición,
 // con el mismo intérprete que gengis (sh -c, o cmd.exe en Windows). Devuelve
 // un resultado y una salida por entrada, incluidas las repeticiones.
 func RunChecks(dir string, checks []CheckResult) ([]CheckResult, []string, error) {
+	return RunChecksWithKnown(dir, checks, nil)
+}
+
+// RunChecksWithKnown funciona como RunChecks y reutiliza la evidencia de known
+// para los comandos que ya se verificaron, identificados con strings.TrimSpace.
+func RunChecksWithKnown(dir string, checks []CheckResult, known map[string]ring.Evidence) ([]CheckResult, []string, error) {
 	runner := ring.ShellRunner{Dir: dir, Timeout: ReverifyTimeout}
 	out := make([]CheckResult, len(checks))
 	outputs := make([]string, len(checks))
@@ -88,11 +122,20 @@ func RunChecks(dir string, checks []CheckResult) ([]CheckResult, []string, error
 			continue
 		}
 		first[key] = i
-		ev, err := runner.Run(context.Background(), c.Command)
-		if err != nil {
-			return nil, nil, fmt.Errorf("no se pudo ejecutar %q: %w", c.Command, err)
+		ev, reused := known[key]
+		if reused {
+			ev.Failures = slices.Clone(ev.Failures)
+		} else {
+			var err error
+			ev, err = runner.Run(context.Background(), c.Command)
+			if err != nil {
+				return nil, nil, fmt.Errorf("no se pudo ejecutar %q: %w", c.Command, err)
+			}
 		}
-		out[i] = CheckResult{Chunk: c.Chunk, Command: c.Command, ExitCode: ev.ExitCode, Failures: ev.Failures, FailuresTruncated: ev.FailuresTruncated}
+		out[i] = CheckResult{
+			Chunk: c.Chunk, Command: c.Command, ExitCode: ev.ExitCode, Reused: reused,
+			Failures: ev.Failures, FailuresTruncated: ev.FailuresTruncated,
+		}
 		outputs[i] = ev.Output
 	}
 	return out, outputs, nil
@@ -103,9 +146,8 @@ func gitOut(dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// Reverify ejecuta en el worktree todos los comandos de verificación de la
-// tarea sobre el HEAD actual y lo registra en reverify.json. Exige un worktree
-// limpio: lo que no está commiteado no se puede ligar a la evidencia.
+// Reverify verifica la tarea sobre el HEAD limpio y registra los resultados
+// en reverify.json. Reutiliza la evidencia válida del anillo para ese commit.
 func Reverify(taskDir string, now time.Time) (Reverification, []string, error) {
 	var man Manifest
 	raw, err := os.ReadFile(filepath.Join(taskDir, "build.json"))
@@ -122,11 +164,12 @@ func Reverify(taskDir string, now time.Time) (Reverification, []string, error) {
 	if err != nil {
 		return Reverification{}, nil, err
 	}
-	checks, err := VerifyCommands(taskDir)
+	checks, chunks, err := readChecks(taskDir)
 	if err != nil {
 		return Reverification{}, nil, err
 	}
-	res, outputs, err := RunChecks(man.Worktree, checks)
+	known := evidenceAtHead(chunks, head)
+	res, outputs, err := RunChecksWithKnown(man.Worktree, checks, known)
 	if err != nil {
 		return Reverification{}, nil, err
 	}

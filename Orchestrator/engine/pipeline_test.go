@@ -239,6 +239,58 @@ func TestHITLRunRecord(t *testing.T) {
 	}
 }
 
+func TestResumeHITLInheritsTelemetry(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(`{"levels":{"C":["src/"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", ".blackfactory.json")
+	git(t, repo, "commit", "-qm", "nivel C en src")
+	agents, _ := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	telemetry := filepath.Join(t.TempDir(), "runner.jsonl")
+	o.Telemetry = telemetry
+	res, err := Run(t.Context(), o)
+	if err != nil || res.Stage != StageHITL {
+		t.Fatalf("esperaba HITL: %+v %v\n%s", res, err, log.String())
+	}
+	id := strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")
+	record := filepath.Join(work, "runs", id+".json")
+	if rec, err := ReadRecord(record); err != nil || rec.Telemetry != telemetry {
+		t.Fatalf("telemetría guardada = %q, %v, quiero %q", rec.Telemetry, err, telemetry)
+	}
+	st, err := riskgate.GetStatus(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := riskgate.Approve(res.TaskDir, "Ana", st.Result, fixedNow); err != nil {
+		t.Fatal(err)
+	}
+
+	// Otro binario, sin --telemetry ni una llamada previa a ApplyRecordDefaults.
+	o.FactoryRoot, o.Telemetry = t.TempDir(), ""
+	if resumed, err := Resume(t.Context(), o, record); err != nil || resumed.Stage != StageIntegrated {
+		t.Fatalf("reanudación tras aprobar: %+v %v\n%s", resumed, err, log.String())
+	}
+	events, err := os.ReadFile(telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(bytes.TrimSpace(events), []byte("\n"))
+	var tc TaskClosed
+	if err := json.Unmarshal(lines[len(lines)-1], &tc); err != nil {
+		t.Fatal(err)
+	}
+	if tc.Event != EventTaskClosed || tc.WorkItemID != id || tc.FinalStage != StageIntegrated || tc.QAAttempts <= 0 || tc.GateRoute != GateRouteHuman {
+		t.Fatalf("cierre incompleto en %s: %+v", telemetry, tc)
+	}
+}
+
 func TestHITLRewritesRunRecord(t *testing.T) {
 	work, task := t.TempDir(), t.TempDir()
 	for _, id := range []string{"WI-1", "WI-2"} {
@@ -451,6 +503,45 @@ func TestRunProjectTestsInIntegrationChunk(t *testing.T) {
 				t.Errorf("aviso inesperado o ausente:\n%s", log.String())
 			}
 		})
+	}
+}
+
+func TestRunReusesProjectTestAtHeadAndRerunsOnMerge(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	// Los dos worktrees comparten el registro sin ensuciar el árbol de trabajo.
+	const suite = `git rev-parse HEAD >> "$(git rev-parse --git-common-dir)/ejecuciones"`
+	o.Tests = []string{suite}
+	res, err := Run(t.Context(), o)
+	if err != nil || res.Stage != StageIntegrated {
+		t.Fatalf("integración: %+v %v\n%s", res, err, log.String())
+	}
+	raw, err := os.ReadFile(filepath.Join(res.TaskDir, "reverify.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rv builder.Reverification
+	if err := json.Unmarshal(raw, &rv); err != nil {
+		t.Fatal(err)
+	}
+	if !rv.Passed || !slices.ContainsFunc(rv.Results, func(c builder.CheckResult) bool {
+		return strings.HasSuffix(c.Chunk, "_integracion") && c.Command == suite && c.Reused && c.ExitCode == 0
+	}) {
+		t.Fatalf("reverify debía reutilizar la prueba del proyecto: %+v", rv)
+	}
+	runs, err := os.ReadFile(filepath.Join(repo, ".git", "ejecuciones"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{rv.Head, git(t, repo, "rev-parse", "main")}
+	if got := strings.Fields(string(runs)); !slices.Equal(got, want) {
+		t.Fatalf("ejecuciones de --test en %v, esperaba QA e integración en %v", got, want)
 	}
 }
 
@@ -712,6 +803,22 @@ func TestApplyRecordDefaultsRespectsExplicitFlags(t *testing.T) {
 	ApplyRecordDefaults(&o, rec, path, map[string]bool{"repo": true, "target": true, "auto-decide": true, "test": true, "workdir": true})
 	if o.Repo != "/otro" || o.Target != "" || o.AutoDecide || o.Tests[0] != "go test ./..." || o.WorkDir != "/wd" || o.MaxCycles != 4 {
 		t.Fatalf("las banderas explícitas deben ganar: %+v", o)
+	}
+}
+
+func TestApplyRecordDefaultsTelemetry(t *testing.T) {
+	t.Parallel()
+	rec := Record{Telemetry: "runner.jsonl"}
+	path := filepath.Join("runs", "WI-1.json")
+	o := Options{Telemetry: DefaultTelemetry("otro-binario")}
+	ApplyRecordDefaults(&o, rec, path, map[string]bool{"telemetry": false})
+	if o.Telemetry != rec.Telemetry {
+		t.Errorf("sin --telemetry: obtuve %q, quiero %q", o.Telemetry, rec.Telemetry)
+	}
+	o = Options{Telemetry: "manual.jsonl"}
+	ApplyRecordDefaults(&o, rec, path, map[string]bool{"telemetry": true})
+	if o.Telemetry != "manual.jsonl" {
+		t.Errorf("--telemetry explícito se sustituyó por %q", o.Telemetry)
 	}
 }
 
