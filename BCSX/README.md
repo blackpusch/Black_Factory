@@ -40,6 +40,7 @@ hasta el código que la hace cumplir.
 | BCSX-R23 | Confianza mínima para bloquear | distopia-core, paquete B (pr-agent, MIT) |
 | BCSX-R24 | Bloque «Para la persona» del informe | distopia-core, paquete B (pr-agent, MIT) |
 | BCSX-R25 | Revisión por trozos de un diff grande | distopia-core, paquete C (pr-agent, MIT) |
+| BCSX-R26 | Comprobación del pedido antes de bf run | M4a de The Game (2026-12-19): dos paradas en intake por el pedido |
 
 ## Cómo se cambia una regla
 

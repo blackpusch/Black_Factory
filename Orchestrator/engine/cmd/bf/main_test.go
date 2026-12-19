@@ -741,3 +741,30 @@ func TestRetroAgentForFreeProviders(t *testing.T) {
 		t.Fatalf("solo gratuitos y sin repo: %v", err)
 	}
 }
+
+// bf check --request-file solo comprueba el pedido: no lee models.json ni
+// llama a agentes, y sale con 1 si el triaje o G4 lo rechazarían.
+func TestCheckRequestFile(t *testing.T) {
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	if err := os.MkdirAll(filepath.Join(repo, "server", "match"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	good := filepath.Join(dir, "ok.txt")
+	bad := filepath.Join(dir, "mal.txt")
+	if err := os.WriteFile(good, []byte("Crea server/store/progress.go.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad, []byte("Crea server/store/.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noCfg := filepath.Join(dir, "no-existe.json")
+	var out, errOut bytes.Buffer
+	if code := run(context.Background(), []string{"check", "--request-file", good, "--repo", repo, "--config", noCfg}, strings.NewReader(""), &out, &errOut); code != exitOK || !strings.Contains(out.String(), "resultado: OK") {
+		t.Fatalf("ok: %d\n%s%s", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	if code := run(context.Background(), []string{"check", "--request-file", bad, "--repo", repo, "--config", noCfg, "--json"}, strings.NewReader(""), &out, &errOut); code != exitError || !strings.Contains(out.String(), `"path_issues"`) {
+		t.Fatalf("mal: %d\n%s%s", code, out.String(), errOut.String())
+	}
+}
