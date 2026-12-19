@@ -30,6 +30,8 @@ type RepoPathIssue struct {
 	Reason     string   `json:"reason"`
 	NearestDir string   `json:"nearest_dir,omitempty"`
 	Available  []string `json:"available,omitempty"`
+	// Hint explica cómo corregir la ruta cuando no basta con elegir una existente.
+	Hint string `json:"hint,omitempty"`
 }
 
 // String formatea el problema con su ruta, motivo y sugerencias de entradas reales si existen.
@@ -44,6 +46,10 @@ func (i RepoPathIssue) String() string {
 			b.WriteString(fmt.Sprintf("; bajo «%s» existen: ", dirLabel))
 		}
 		b.WriteString(strings.Join(i.Available, ", "))
+	}
+	if i.Hint != "" {
+		b.WriteString("; ")
+		b.WriteString(i.Hint)
 	}
 	return b.String()
 }
@@ -123,9 +129,21 @@ func validateSingleCoverPath(repoRoot, rawPath string) (RepoPathIssue, bool) {
 		}, false
 	}
 
-	// Caso A: directorio explicito inexistente.
+	// Caso A: directorio explicito inexistente. Se rechaza (atrapa directorios
+	// inventados como «client/tests/»), pero si su padre existe puede ser un
+	// paquete nuevo: el aviso indica cómo expresarlo (archivos con extensión).
 	if isExplicitDir {
-		return buildMissingPathIssue(repoRoot, rawPath, norm, trimmed), false
+		issue := buildMissingPathIssue(repoRoot, rawPath, norm, trimmed)
+		if parent := path.Dir(trimmed); parent != "" {
+			pAbs := repoRoot
+			if parent != "." {
+				pAbs = filepath.Join(repoRoot, filepath.FromSlash(parent))
+			}
+			if pInfo, pErr := os.Lstat(pAbs); pErr == nil && pInfo.IsDir() {
+				issue.Hint = fmt.Sprintf("si es un directorio nuevo, lista sus archivos nuevos con extensión (por ejemplo «%s/archivo.ext»), no el directorio", trimmed)
+			}
+		}
+		return issue, false
 	}
 
 	// Caso B: ruta sin barra final y sin extension (salvo nombres estandar sin extension).

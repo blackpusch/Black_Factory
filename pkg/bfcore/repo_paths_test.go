@@ -146,3 +146,24 @@ func TestValidateRepoCoverPaths_CapsSuggestionsAt15(t *testing.T) {
 		t.Fatalf("expected 15 capped suggestions, got %d (%v)", len(issues[0].Available), issues[0].Available)
 	}
 }
+
+// Un directorio nuevo sigue rechazándose (atrapa inventados como «client/tests/»),
+// pero si su padre existe el motivo explica cómo listar un paquete nuevo; un
+// archivo nuevo con extensión en ese directorio sí es válido.
+func TestValidateRepoCoverPaths_NewDirHintsFiles(t *testing.T) {
+	root := setupTestRepoTree(t)
+
+	issues := ValidateRepoCoverPaths(root, []string{"client/store/", "client/nope/deep/"})
+	if len(issues) != 2 {
+		t.Fatalf("expected 2 issues, got %d:\n%s", len(issues), FormatRepoPathIssues(issues))
+	}
+	if want := "«client/store/archivo.ext»"; !strings.Contains(issues[0].String(), want) || issues[0].Hint == "" {
+		t.Errorf("issue[0] should hint %s, got: %s", want, issues[0].String())
+	}
+	if issues[1].Hint != "" {
+		t.Errorf("issue[1] has no existing parent and must not hint, got: %s", issues[1].Hint)
+	}
+	if got := ValidateRepoCoverPaths(root, []string{"client/store/progress.gd"}); len(got) != 0 {
+		t.Fatalf("a new file in a new dir under an existing one must pass, got:\n%s", FormatRepoPathIssues(got))
+	}
+}
