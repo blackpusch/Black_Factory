@@ -32,13 +32,14 @@ const BastionTimeout = 5 * time.Minute
 // BastionFinding es un hallazgo de una herramienta de BASTION. Nunca incluye
 // el valor de un secreto.
 type BastionFinding struct {
-	Tool     string `json:"tool"`
-	Rule     string `json:"rule"`
-	File     string `json:"file"`
-	Line     int    `json:"line,omitempty"`
-	Severity string `json:"severity"`
-	Grave    bool   `json:"grave"` // motivo de HITL en el gate
-	Message  string `json:"message"`
+	Tool        string `json:"tool"`
+	Rule        string `json:"rule"`
+	File        string `json:"file"`
+	Line        int    `json:"line,omitempty"`
+	Severity    string `json:"severity"`
+	Grave       bool   `json:"grave"` // motivo de HITL en el gate
+	Preexisting bool   `json:"preexisting,omitempty"`
+	Message     string `json:"message"`
 }
 
 // BastionBinDir es donde se buscan las herramientas: $BF_BASTION_BIN o
@@ -152,6 +153,110 @@ func RunBastion(ctx context.Context, worktree string, files []string) ([]Bastion
 	all = append(all, f...)
 	SortBastion(all)
 	return all, nil
+}
+
+// RunBastionDiff compara los hallazgos actuales con los del commit base.
+// Cada aparición en la base cubre una sola aparición actual, salvo secretos,
+// que siempre conservan la gravedad que les asigna ParseGitleaks.
+func RunBastionDiff(ctx context.Context, worktree, baseCommit string, files []string) ([]BastionFinding, error) {
+	for _, file := range files {
+		if !filepath.IsLocal(file) {
+			return nil, fmt.Errorf("BASTION: ruta no local %q", file)
+		}
+	}
+	current, err := RunBastion(ctx, worktree, files)
+	baseCommit = strings.TrimSpace(baseCommit)
+	if err != nil || len(current) == 0 || baseCommit == "" {
+		return current, err
+	}
+
+	dir, err := os.MkdirTemp("", "bf-bastion-base-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	// Solo se materializan rutas de entrada, nunca rutas arbitrarias del informe.
+	wanted := make(map[string]bool)
+	for _, f := range current {
+		wanted[f.File] = true
+	}
+	var paths []string
+	for _, file := range files {
+		path := filepath.ToSlash(filepath.Clean(file))
+		if wanted[path] {
+			paths = append(paths, path)
+			delete(wanted, path)
+		}
+	}
+	baseFiles, err := copyBastionBase(ctx, worktree, baseCommit, dir, paths)
+	if err != nil {
+		return nil, err
+	}
+	if len(baseFiles) == 0 {
+		return current, nil
+	}
+	base, err := RunBastion(ctx, dir, baseFiles)
+	if err != nil {
+		return nil, err
+	}
+
+	type fingerprint struct{ tool, rule, file, message string }
+	key := func(f BastionFinding) fingerprint {
+		k := fingerprint{tool: f.Tool, rule: f.Rule, file: f.File}
+		if f.Tool == "opengrep" || f.Tool == "gitleaks" {
+			k.message = f.Message // los parsers ya normalizan los espacios con clip
+		}
+		return k
+	}
+	counts := make(map[fingerprint]int)
+	for _, f := range base {
+		counts[key(f)]++
+	}
+	for i, f := range current {
+		k := key(f)
+		if f.Tool != "gitleaks" && counts[k] > 0 {
+			counts[k]--
+			current[i].Preexisting = true
+			current[i].Grave = false
+		}
+	}
+	return current, nil
+}
+
+func copyBastionBase(ctx context.Context, worktree, baseCommit, dir string, paths []string) ([]string, error) {
+	git := func(args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "git", append([]string{"-C", worktree}, args...)...)
+	}
+	// Fija el commit antes de distinguir archivos nuevos de una base inválida.
+	out, err := git("rev-parse", "--verify", "--end-of-options", baseCommit+"^{commit}").Output()
+	if err != nil {
+		return nil, fmt.Errorf("BASTION: commit base inválido %q: %w", baseCommit, err)
+	}
+	commit := strings.TrimSpace(string(out))
+	var copied []string
+	for _, path := range paths {
+		obj := commit + ":" + path
+		if err := git("cat-file", "-e", "--", obj).Run(); err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && ctx.Err() == nil {
+				continue // sin archivo en la base, todos sus hallazgos son nuevos
+			}
+			return nil, fmt.Errorf("BASTION: comprobando %s: %w", obj, err)
+		}
+		data, err := git("show", obj, "--").Output()
+		if err != nil {
+			return nil, fmt.Errorf("BASTION: leyendo %s: %w", obj, err)
+		}
+		dst := filepath.Join(dir, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(dst, data, 0o600); err != nil {
+			return nil, err
+		}
+		copied = append(copied, path)
+	}
+	return copied, nil
 }
 
 func runTool(ctx context.Context, path string, args ...string) ([]byte, error) {

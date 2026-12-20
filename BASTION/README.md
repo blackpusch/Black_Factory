@@ -1,13 +1,13 @@
 # BASTION-CORE: el núcleo de seguridad de Black Factory
 
 BASTION suma escáneres de seguridad open source al ciclo de cada tarea
-(BCSX-R19). La v0 es el stack mínimo que decidió el autor:
+(BCSX-R19). El paquete de revisión aplica estos umbrales en modo diferencial.
 
 | Herramienta | Versión fija | Qué busca | Grave (HITL) |
 |---|---|---|---|
 | gitleaks | 8.30.1 | secretos (claves de API, contraseñas) | todo hallazgo |
-| opengrep | 2.1.0 | fallos de seguridad en el código, con las reglas locales de [`pkg/bfcore/bastion/opengrep.yaml`](../pkg/bfcore/bastion/opengrep.yaml) | severidad `ERROR` |
-| trivy | 0.77.0 | dependencias vulnerables e IaC (Dockerfile, Terraform, Kubernetes…) | `CRITICAL` y `HIGH` |
+| opengrep | 2.1.0 | fallos de seguridad en el código, con las reglas locales de [`pkg/bfcore/bastion/opengrep.yaml`](../pkg/bfcore/bastion/opengrep.yaml) | `ERROR` nuevo |
+| trivy | 0.77.0 | dependencias vulnerables e IaC (Dockerfile, Terraform, Kubernetes…) | `CRITICAL` y `HIGH` nuevos |
 
 Nuclei y ZAP quedan fuera porque atacan servicios vivos.
 
@@ -31,6 +31,29 @@ Nuclei y ZAP quedan fuera porque atacan servicios vivos.
   no es la fijada o su salida es ilegible, el paquete y el gate se detienen con
   un error que remite a `instalar.sh`.
 
+## Modo diferencial frente a BaseCommit
+
+`RunBastionDiff` escanea cada archivo cambiado completo. Si encuentra
+hallazgos, vuelve a escanear en otra carpeta temporal solo los archivos
+afectados que existían en el commit registrado en `build.json` como
+`base_commit`. Sin hallazgos se ahorra la lectura de la base. Si falta la ruta
+en la base, todos los hallazgos de ese archivo cuentan como nuevos.
+
+La comparación usa la herramienta, la regla y la ruta. Para opengrep también
+cuenta el mensaje normalizado. El número de línea puede cambiar. Cada
+aparición en la base cubre una sola aparición actual. Por ejemplo, si una
+vulnerabilidad `HIGH` de trivy aparecía una vez en `go.sum` y ahora aparece
+dos veces, la primera queda como nota y la segunda exige HITL.
+
+El paquete muestra `[preexistente]` en `packet.md` y guarda
+`"preexisting": true` y `"grave": false` en `packet.json` para las
+coincidencias de opengrep y trivy. El filtro las muestra como notas, por
+ejemplo `BASTION (preexistente, high): trivy CVE-1 en go.sum`.
+**Todo secreto de gitleaks exige HITL**, incluso si ya estaba en la base.
+Siempre conserva la marca de grave y queda sin la de preexistente.
+
+El carril corto sigue usando `RunBastion` sin comparación con la base.
+
 ## Instalación (la hace la persona, una vez)
 
 ```bash
@@ -47,11 +70,5 @@ los binarios.
 una. Si la base cambia entre el paquete y el gate, los hallazgos pueden cambiar,
 y el gate exige repetir la revisión.
 
-## Límites de la v0
-
-- Se escanea el archivo cambiado entero, no solo las líneas añadidas, así que un
-  fallo que ya existía en ese archivo también aparece.
-- Las vulnerabilidades de trivy se refieren al lockfile cambiado, incluidas las
-  que ya estaban antes de la tarea.
-- Solo macOS para `instalar.sh`. El código de BF funciona en cualquier
-  plataforma si las herramientas están en `BF_BASTION_BIN`.
+`instalar.sh` solo funciona en macOS. El código de BF funciona en cualquier
+plataforma si las herramientas están en `BF_BASTION_BIN`.

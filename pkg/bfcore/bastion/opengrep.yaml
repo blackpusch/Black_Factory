@@ -1,4 +1,4 @@
-# Reglas locales de BASTION para opengrep (sin red: nunca --config auto).
+# Reglas locales de BASTION para opengrep (sin red).
 # ERROR = grave (motivo de HITL en el gate); WARNING = nota para el revisor.
 rules:
   - id: bastion.go.tls-insecure-skip-verify
@@ -43,6 +43,53 @@ rules:
       - pattern: md5.Sum(...)
       - pattern: sha1.New()
       - pattern: sha1.Sum(...)
+  - id: bastion.go.http-listen-and-serve
+    languages: [go]
+    severity: WARNING
+    message: http.ListenAndServe no limita la lectura de cabeceras (configura http.Server con ReadHeaderTimeout)
+    pattern: http.ListenAndServe(...)
+  - id: bastion.go.http-client-no-timeout
+    languages: [go]
+    severity: WARNING
+    message: cliente HTTP sin límite de tiempo (configura Timeout o limita cada petición por contexto)
+    pattern-either:
+      - patterns:
+          - pattern: http.Client{...}
+          - pattern-not: "http.Client{..., Timeout: $T, ...}"
+      - pattern: "http.Client{..., Timeout: 0, ...}"
+      - pattern: http.Get(...)
+      - pattern: http.Head(...)
+      - pattern: http.Post(...)
+      - pattern: http.PostForm(...)
+  - id: bastion.go.exec-no-context
+    languages: [go]
+    severity: WARNING
+    message: comando potencialmente bloqueante sin contexto (usa exec.CommandContext con un plazo)
+    # Invocaciones sin argumentos, intérpretes, esperas y herramientas de red.
+    pattern-either:
+      - pattern: exec.Command($CMD)
+      - patterns:
+          - pattern: exec.Command($CMD, ...)
+          - metavariable-regex:
+              metavariable: $CMD
+              regex: '^"(?:[^"]*/)?(?:sh|bash|zsh|python3?|node|sleep|curl|wget|ssh|scp|rsync|nc|ping)"$'
+  - id: bastion.go.zip-slip
+    languages: [go]
+    severity: ERROR
+    message: la ruta de una entrada ZIP puede salir del destino (valida el nombre antes de unirlo)
+    pattern-either:
+      - pattern: "filepath.Join(..., ($F : *zip.File).Name)"
+      - patterns:
+          - pattern-inside: |
+              for $I, $F := range $ZIP.File {
+                ...
+              }
+          - pattern: filepath.Join(..., $F.Name)
+  - id: bastion.shell.download-pipe-shell
+    languages: [generic]
+    severity: ERROR
+    message: descarga ejecutada directamente por el shell (verifica el archivo antes de ejecutarlo)
+    pattern-regex: '(?m)^[ \t]*(?:RUN[ \t]+)?(?:curl|wget)[ \t]+[^|;\r\n]*\|[ \t]*(?:sudo[ \t]+)?(?:/bin/)?(?:ba)?sh\b'
   - id: bastion.python.shell-true
     languages: [python]
     severity: ERROR
@@ -55,6 +102,20 @@ rules:
     patterns:
       - pattern: yaml.load(...)
       - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+  - id: bastion.python.download-pipe-shell
+    languages: [python]
+    severity: ERROR
+    message: descarga ejecutada directamente por el shell desde Python
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.$F($CMD, ...)
+          - pattern: subprocess.$F(["sh", "-c", $CMD], ...)
+          - pattern: subprocess.$F(["bash", "-c", $CMD], ...)
+          - pattern: os.system($CMD)
+      - metavariable-regex:
+          metavariable: $CMD
+          regex: >-
+            ^[frFR]*["']\s*(?:curl|wget)\s+[^|;\r\n]*\|\s*(?:sudo\s+)?(?:/bin/)?(?:ba)?sh\b
   - id: bastion.js.eval
     languages: [javascript, typescript]
     severity: ERROR
@@ -67,3 +128,12 @@ rules:
     severity: WARNING
     message: asignación a innerHTML (riesgo de XSS)
     pattern: $EL.innerHTML = $X
+  - id: bastion.js.exec-template
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: child_process.exec interpola datos en el shell (usa execFile con argumentos separados)
+    patterns:
+      - pattern: child_process.exec($CMD, ...)
+      - metavariable-regex:
+          metavariable: $CMD
+          regex: '^`[^`]*(?<!\\)\$\{'

@@ -284,7 +284,7 @@
     {
       "id": "BCSX-R19",
       "nombre": "Escáneres de BASTION en el diff",
-      "enunciado": "Si el .blackfactory.json del commit base declara \"bastion\": true, el paquete de revisión escanea los archivos cambiados con gitleaks, opengrep (reglas locales incrustadas) y trivy, en las versiones fijadas y sin red. Los hallazgos van al paquete; los graves (secretos, opengrep ERROR, trivy CRITICAL o HIGH) son motivo de HITL y el resto, notas. Si falta una herramienta o su versión no coincide, la tarea se detiene.",
+      "enunciado": "Si el .blackfactory.json del commit base declara \"bastion\": true, el paquete de revisión escanea los archivos cambiados con gitleaks, opengrep (reglas locales incrustadas) y trivy, en las versiones fijadas y sin red. El paquete compara los hallazgos con el BaseCommit de la tarea y marca como preexistente una aparición actual por cada coincidencia de opengrep o trivy en la base. Los secretos de gitleaks siempre exigen HITL, incluso si ya estaban en la base. También exigen HITL los hallazgos nuevos de opengrep ERROR y trivy CRITICAL o HIGH. El resto, incluidos los preexistentes, va a notas. Si falta una herramienta o su versión no coincide, la tarea se detiene.",
       "origen": "Hoja de ruta, punto 4 (manual)",
       "archivos": [
         "pkg/bfcore/bastion.go",
@@ -294,10 +294,14 @@
       "pruebas": [
         "TestParseBastionOutputs",
         "TestRunBastion",
+        "TestRunBastionDiff",
         "TestBastionConfigOnlyFromBase",
         "TestBastionRulesEmbedded",
+        "TestPacketMDBastionPreexisting",
         "TestGateBastionRules",
-        "TestGateBastionEndToEnd"
+        "TestGateBastionPreexisting",
+        "TestGateBastionEndToEnd",
+        "TestGateBastionEndToEndDiff"
       ]
     },
     {

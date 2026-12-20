@@ -364,6 +364,8 @@ func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 		}
 		if f.Grave {
 			graves = appendUnique(graves, label)
+		} else if f.Preexisting {
+			notes = appendUnique(notes, "BASTION (preexistente, "+strings.ToLower(f.Severity)+"): "+label)
 		} else {
 			notes = appendUnique(notes, "BASTION ("+strings.ToLower(f.Severity)+"): "+label)
 		}

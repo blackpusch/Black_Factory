@@ -522,7 +522,8 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 	// BCSX-R19: Escáneres de BASTION en el diff
 	var bastion []bfcore.BastionFinding
 	if cfg.Bastion {
-		if bastion, err = bfcore.RunBastion(context.Background(), man.Worktree, s.files); err != nil {
+		ctx := context.Background()
+		if bastion, err = bfcore.RunBastionDiff(ctx, man.Worktree, s.base, s.files); err != nil {
 			return PacketInfo{}, "", err
 		}
 	}
@@ -621,15 +622,18 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 			b.WriteString("- Sin hallazgos en los archivos cambiados.\n")
 		}
 		for _, f := range p.Bastion {
-			grave := ""
+			marks := ""
 			if f.Grave {
-				grave = " **[grave]**"
+				marks = " **[grave]**"
+			}
+			if f.Preexisting {
+				marks += " [preexistente]"
 			}
 			loc := f.File
 			if f.Line > 0 {
 				loc = fmt.Sprintf("%s:%d", f.File, f.Line)
 			}
-			fmt.Fprintf(&b, "- %s %s (%s, %s)%s: %s\n", f.Tool, f.Rule, loc, f.Severity, grave, strings.ReplaceAll(f.Message, "`", "'"))
+			fmt.Fprintf(&b, "- %s %s (%s, %s)%s: %s\n", f.Tool, f.Rule, loc, f.Severity, marks, strings.ReplaceAll(f.Message, "`", "'"))
 		}
 	}
 	b.WriteString(reworkScopeSection(p, taskDir))

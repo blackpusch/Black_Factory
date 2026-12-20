@@ -97,6 +97,20 @@ junto a cada señal y a cada aviso G4 en pruebas. 6_Filtro_de_Riesgo compara
 Si el diff toca la interfaz (html, css, jsx, tsx, vue, svelte, plantillas o
 `components/`), se añaden `ux` y `ui`.
 
+### BASTION en el paquete de revisión
+
+Si el `.blackfactory.json` del commit base declara `"bastion": true`,
+`compute` ejecuta [BASTION en modo diferencial](../BASTION/README.md)
+sobre los archivos cambiados. La comparación usa el `base_commit` original
+de `build.json`, incluso cuando una fusión de la rama destino cambia la base
+efectiva del diff.
+
+Cada coincidencia de opengrep o trivy con la base aparece con
+`[preexistente]` en `packet.md` y con `preexisting: true` y `grave: false`
+en la lista `bastion` de `packet.json`. El filtro la muestra como nota.
+Los hallazgos graves nuevos y todos los secretos de gitleaks llevan
+`[grave]` y exigen HITL.
+
 ### Niveles por ruta A-D (`levels`, `Level`, `LevelFiles`)
 
 `.blackfactory.json` puede declarar niveles de riesgo por ruta en `levels`:

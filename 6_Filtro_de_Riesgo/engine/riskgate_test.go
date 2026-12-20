@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	approver "blackfactory/approver"
 	builder "blackfactory/builder"
 	"blackfactory/builder/buildtest"
+	bfcore "blackfactory/pkg/bfcore"
 	reviewers "blackfactory/reviewers"
 )
 
@@ -121,6 +123,104 @@ func TestGateBCSXGuard(t *testing.T) {
 		if !containsStr(reasons, reason) || len(notes) != 0 {
 			t.Errorf("nivel %s: motivos %q, notas %q", level, reasons, notes)
 		}
+	}
+}
+
+func TestGateBastionPreexisting(t *testing.T) {
+	t.Parallel()
+	p := reviewers.PacketInfo{Level: reviewers.LevelB, BastionScanned: true, Bastion: []bfcore.BastionFinding{
+		{Tool: "opengrep", Rule: "bastion.test", File: "a.go", Line: 4, Severity: "ERROR", Preexisting: true},
+	}}
+	const note = "BASTION (preexistente, error): opengrep bastion.test en a.go:4"
+	route, reasons, notes := BenchRoute(p)
+	if route != RouteFast || len(reasons) != 0 || len(notes) != 1 || notes[0] != note {
+		t.Errorf("hallazgo previo: ruta %s, motivos %q, notas %q", route, reasons, notes)
+	}
+
+	// Grave tiene prioridad incluso si el secreto llega marcado como preexistente.
+	p.Bastion = append(p.Bastion, bfcore.BastionFinding{
+		Tool: "gitleaks", Rule: "aws", File: "app.env", Line: 3, Severity: "SECRET", Grave: true, Preexisting: true,
+	})
+	route, reasons, notes = BenchRoute(p)
+	const reason = "BASTION, hallazgos graves de seguridad: gitleaks aws en app.env:3"
+	if route != RouteHITL || !containsStr(reasons, reason) || len(notes) != 1 || notes[0] != note {
+		t.Errorf("con secreto grave: ruta %s, motivos %q, notas %q", route, reasons, notes)
+	}
+}
+
+// El paquete y el recálculo del gate deben comparar con el mismo BaseCommit.
+func TestGateBastionEndToEndDiff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("scripts POSIX")
+	}
+	bin := t.TempDir()
+	tool := func(name, body string) {
+		t.Helper()
+		script := "#!/bin/sh\nset -eu\n" +
+			"if [ \"$1\" = --version ]; then echo " + bfcore.BastionVersions[name] + "; exit 0; fi\n" + body
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tool("gitleaks", `src=$2
+while [ "$1" != --report-path ]; do shift; done
+if grep -q 'secreto' "$src/src/a.txt"; then
+  echo '[{"RuleID":"test","File":"src/a.txt","StartLine":1}]' > "$2"
+else
+  echo '[]' > "$2"
+fi
+`)
+	tool("opengrep", `for src; do :; done
+if grep -q 'error' "$src/src/a.txt"; then
+  echo '{"results":[{"check_id":"bastion.test","path":"src/a.txt","start":{"line":1},"extra":{"severity":"ERROR","message":"fallo"}}]}'
+else
+  echo '{"results":[]}'
+fi
+`)
+	tool("trivy", `for src; do :; done
+if grep -q 'alto' "$src/src/a.txt"; then
+  echo '{"Results":[{"Target":"src/a.txt","Misconfigurations":[{"ID":"CFG-1","Severity":"HIGH"}]}]}'
+else
+  echo '{"Results":[]}'
+fi
+`)
+	t.Setenv("BF_BASTION_BIN", bin)
+
+	const highNote = "BASTION (preexistente, high): trivy CFG-1 en src/a.txt"
+	const errorNote = "BASTION (preexistente, error): opengrep bastion.test en src/a.txt:1"
+	for _, tc := range []struct {
+		name, base, current, route, grave string
+		notes                             []string
+	}{
+		{"solo previos", "alto error", "alto error", RouteFast, "", []string{highNote, errorNote}},
+		{"error nuevo", "alto", "alto error", RouteHITL, "opengrep bastion.test en src/a.txt:1", []string{highNote}},
+		{"alto nuevo", "error", "alto error", RouteHITL, "trivy CFG-1 en src/a.txt", []string{errorNote}},
+		{"secreto previo", "secreto", "secreto", RouteHITL, "gitleaks test en src/a.txt:1", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, _ := pipeline(t, opts{
+				initFiles: map[string]string{".blackfactory.json": `{"bastion":true}`, "src/a.txt": tc.base + "\n"},
+				files:     map[string]string{"src/a.txt": tc.current + "\ncambio\n", "src/b.txt": "nuevo\n"},
+				covers:    []string{"src/"},
+				// HEAD^ ya contiene los hallazgos nuevos de la tarea.
+				extra: map[string]string{"src/b.txt": "otro cambio\n"},
+			})
+			r, err := Check(task, nil, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Route != tc.route || len(r.SoftNotes) != len(tc.notes) {
+				t.Fatalf("ruta %s, motivos %q, notas %q", r.Route, r.Reasons, r.SoftNotes)
+			}
+			for _, note := range tc.notes {
+				if !containsStr(r.SoftNotes, note) {
+					t.Errorf("falta %q en %q", note, r.SoftNotes)
+				}
+			}
+			if tc.grave != "" && !containsStr(r.Reasons, "BASTION, hallazgos graves de seguridad: "+tc.grave) {
+				t.Errorf("falta el motivo de HITL por %q en %q", tc.grave, r.Reasons)
+			}
+		})
 	}
 }
 
