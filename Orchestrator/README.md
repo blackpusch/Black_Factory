@@ -363,6 +363,50 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
   `ready`) no se tocan. Es reversible: la etapa anterior queda en
   `resume_stage` y `bf resume` la retoma.
 
+### Coste estimado por modelo (`pricing`)
+
+Para estimar el coste de llamadas sin importe informado (por ejemplo, de
+`codex` o `agy`), añade la clave opcional `"pricing"` en la raíz de
+`workflows/models.json`, junto a `roles`. Las tarifas se expresan en
+**USD por 1.000.000 de tokens** de cada tipo. El ejemplo usa modelos y tarifas
+ficticios.
+
+```json
+{
+  "pricing": {
+    "demo-*": { "input_per_m": 1, "output_per_m": 3 },
+    "demo-pro": {
+      "input_per_m": 2,
+      "cache_read_per_m": 0.5,
+      "cache_write_per_m": 3,
+      "output_per_m": 5,
+      "reasoning_per_m": 7
+    }
+  }
+}
+```
+
+Escribe las claves en minúsculas. `bf` convierte el modelo efectivo a minúsculas
+y busca primero una coincidencia exacta. Si falta, elige el prefijo más largo
+entre las claves con el comodín `*` al final. Así, `DEMO-PRO` usa `demo-pro`
+y `demo-mini` usa `demo-*`. Cada tarifa omitida vale cero.
+
+Para cada tipo de token, `bf` multiplica la cantidad por su tarifa y divide
+la suma de los productos entre 1.000.000. En el ejemplo, 100.000 tokens de
+entrada y 10.000 de salida con `DEMO-PRO` cuestan unos 0,25 USD.
+
+El evento de agente conserva en `cost_usd` el importe informado por la CLI.
+Solo si `cost_usd` es cero y la estimación es positiva, `bf` añade
+`cost_estimated_usd` y deja `cost_usd` en cero. Sin `pricing`, con la tabla
+vacía, sin tarifa aplicable o sin tokens, se omite la estimación. El cierre
+`task_closed` suma las estimaciones por separado y redondea el resultado a
+cuatro decimales. Las estimaciones no cambian `cost_source` ni `unpriced_calls`.
+
+`bf stats` muestra la estimación por agente, por rol y en `TOTAL`.
+`bf stats --tasks` la muestra por tarea y en el total del informe. Ambos
+añaden un texto como `(+ ~0.2500 USD estimados)` junto al coste informado
+solo cuando la estimación es positiva. Sin estimaciones, el formato se conserva.
+
 ## Integración
 
 - `gate integrate` integra **un solo commit** por tarea (squash), con el título

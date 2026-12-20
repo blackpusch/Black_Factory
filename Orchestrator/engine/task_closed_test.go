@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,5 +46,29 @@ func TestSummarizeTaskFromTelemetry(t *testing.T) {
 	empty := SummarizeTask(filepath.Join(t.TempDir(), "no-existe.jsonl"), "p", "WI-9.md", StageAborted, 0, now)
 	if empty.GateRoute != GateRouteNone || empty.HadRework || empty.CostSource != CostReported || empty.DurationSec != 0 {
 		t.Fatalf("resumen sin telemetría: %+v", empty)
+	}
+}
+
+func TestSummarizeTaskEstimatedCost(t *testing.T) {
+	t.Parallel()
+	tel := filepath.Join(t.TempDir(), "events.jsonl")
+	appendEvent(tel, map[string]any{"project": "p", "work_item": "WI-1.md", "model": "opus", "outcome": "ok", "cost_usd": 1.25})
+	reported := SummarizeTask(tel, "p", "WI-1.md", StageIntegrated, 0, time.Time{})
+	if reported.CostUSD != 1.25 || reported.CostSource != CostReported || reported.CostEstimatedUSD != 0 {
+		t.Fatalf("solo coste informado: %+v", reported)
+	}
+	raw, err := json.Marshal(reported)
+	if err != nil || strings.Contains(string(raw), "cost_estimated_usd") {
+		t.Fatalf("cierre sin estimación: %s, %v", raw, err)
+	}
+
+	// Redondear cada llamada antes de sumar daría 0.1234 en vez de 0.1235.
+	for _, est := range []float64{0.12344, 0.00004} {
+		appendEvent(tel, map[string]any{"project": "p", "work_item": "WI-1.md", "model": "gpt", "outcome": "ok",
+			"cost_usd": 0, "cost_estimated_usd": est})
+	}
+	tc := SummarizeTask(tel, "p", "WI-1.md", StageIntegrated, 0, time.Time{})
+	if tc.CostEstimatedUSD != 0.1235 || tc.CostUSD != 1.25 || tc.CostSource != CostPartial || tc.UnpricedCalls != 2 {
+		t.Fatalf("costes del cierre mixto: %+v", tc)
 	}
 }

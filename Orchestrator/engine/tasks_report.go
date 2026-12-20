@@ -16,12 +16,13 @@ import (
 
 // TasksReport resume las tareas cerradas.
 type TasksReport struct {
-	Tasks        []TaskClosed   `json:"tasks"`
-	ByStage      map[string]int `json:"by_stage"`
-	Finished     int            `json:"finished"`      // tareas no abandonadas (integradas, abortadas, escaladas)
-	WithRework   int            `json:"with_rework"`   // de ellas, con retrabajo
-	CostReported float64        `json:"cost_reported"` // suma de cost_usd (solo lo informado)
-	Partial      int            `json:"partial"`       // tareas con llamadas sin coste informado
+	Tasks            []TaskClosed   `json:"tasks"`
+	ByStage          map[string]int `json:"by_stage"`
+	Finished         int            `json:"finished"`      // tareas no abandonadas (integradas, abortadas, escaladas)
+	WithRework       int            `json:"with_rework"`   // de ellas, con retrabajo
+	CostReported     float64        `json:"cost_reported"` // suma de cost_usd (solo lo informado)
+	CostEstimatedUSD float64        `json:"cost_estimated_usd,omitempty"`
+	Partial          int            `json:"partial"` // tareas con llamadas sin coste informado
 }
 
 // TaskStats lee los task_closed de la telemetría (filtrando por proyecto si se da).
@@ -61,6 +62,7 @@ func TaskStats(telemetry, project string) (TasksReport, error) {
 		rep.Tasks = append(rep.Tasks, tc)
 		rep.ByStage[tc.FinalStage]++
 		rep.CostReported += tc.CostUSD
+		rep.CostEstimatedUSD += tc.CostEstimatedUSD
 		if tc.CostSource != CostReported {
 			rep.Partial++
 		}
@@ -84,7 +86,7 @@ func PrintTasksReport(w io.Writer, rep TasksReport) {
 		if t.HadRework {
 			rework = "sí"
 		}
-		cost := fmt.Sprintf("%.2f", t.CostUSD)
+		cost := fmt.Sprintf("%.2f", t.CostUSD) + estimatedCostSuffix(t.CostEstimatedUSD)
 		if t.CostSource != CostReported {
 			cost += fmt.Sprintf(" (+%d sin coste)", t.UnpricedCalls)
 		}
@@ -105,7 +107,8 @@ func PrintTasksReport(w io.Writer, rep TasksReport) {
 	if rep.Finished > 0 {
 		rate = fmt.Sprintf("%.0f %%", 100*float64(rep.WithRework)/float64(rep.Finished))
 	}
-	fmt.Fprintf(w, "\nRETRABAJO: %d de %d terminadas (%s; sin contar abandonadas) · COSTE informado: %.2f USD", rep.WithRework, rep.Finished, rate, rep.CostReported)
+	fmt.Fprintf(w, "\nRETRABAJO: %d de %d terminadas (%s; sin contar abandonadas) · COSTE informado: %.2f USD%s",
+		rep.WithRework, rep.Finished, rate, rep.CostReported, estimatedCostSuffix(rep.CostEstimatedUSD))
 	if rep.Partial > 0 {
 		fmt.Fprintf(w, " (%d tarea(s) con llamadas sin coste informado)", rep.Partial)
 	}

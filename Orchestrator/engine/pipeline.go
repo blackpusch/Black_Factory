@@ -58,6 +58,7 @@ type Options struct {
 	Project         string // proyecto en la bóveda
 	WorkDir         string // estado de bf: wi/, gengis/gengis_task, worktrees/, runs/
 	Telemetry       string // events.jsonl de la factoría (por defecto DefaultTelemetry)
+	Pricing         map[string]ModelPricing
 	ConfigPath      string // models.json usado (se guarda en runs/<WI>.json para bf resume)
 	derivedProject  bool   // el proyecto se dedujo del nombre del repositorio
 	Author          string
@@ -153,6 +154,12 @@ func (o *Options) defaults() error {
 	}
 	if o.Telemetry == "" {
 		o.Telemetry = DefaultTelemetry(o.FactoryRoot)
+	} else {
+		abs, err := filepath.Abs(o.Telemetry)
+		if err != nil {
+			return err
+		}
+		o.Telemetry = abs
 	}
 	for _, r := range RequiredRoles {
 		if o.Agents[r] == nil {
@@ -442,6 +449,11 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 	extra := map[string]any{"role": role, "family": a.Family(), "model": u.Model,
 		"tokens_in": u.Input, "tokens_out": u.Output, "tokens_cache_read": u.CacheRead, "tokens_cache_write": u.CacheWrite,
 		"tokens_reasoning": u.Reasoning, "cost_usd": u.CostUSD, "prompt_bytes": len(req.Prompt)}
+	if u.CostUSD == 0 {
+		if est, ok := EstimateCostUSD(r.o.Pricing, u.Model, u); ok && est > 0 {
+			extra["cost_estimated_usd"] = est
+		}
+	}
 	for k, v := range req.Meta {
 		extra[k] = v
 	}

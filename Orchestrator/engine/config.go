@@ -36,13 +36,23 @@ func (rc RoleConfig) AllFallbacks() []RoleConfig {
 	return out
 }
 
+// ModelPricing expresa las tarifas en USD por millón de tokens de cada tipo.
+type ModelPricing struct {
+	InputPerM      float64 `json:"input_per_m,omitempty"`
+	CacheReadPerM  float64 `json:"cache_read_per_m,omitempty"`
+	CacheWritePerM float64 `json:"cache_write_per_m,omitempty"`
+	OutputPerM     float64 `json:"output_per_m,omitempty"`
+	ReasoningPerM  float64 `json:"reasoning_per_m,omitempty"`
+}
+
 // Config es workflows/models.json.
 type Config struct {
 	Roles                         map[string]RoleConfig `json:"roles"`
 	EnforceDistinctReviewerFamily bool                  `json:"enforce_distinct_reviewer_family"`
 	// StaleAfterDays: días sin actividad tras los que una corrida detenida en una
 	// etapa intermedia pasa a abandoned (0 = DefaultStaleAfterDays; <0 = nunca).
-	StaleAfterDays int `json:"stale_after_days,omitempty"`
+	StaleAfterDays int                     `json:"stale_after_days,omitempty"`
+	Pricing        map[string]ModelPricing `json:"pricing,omitempty"`
 }
 
 // Roles obligatorios del pipeline.
@@ -59,6 +69,34 @@ func LoadConfig(path string) (Config, error) {
 		return c, fmt.Errorf("%s: %w", path, err)
 	}
 	return c, nil
+}
+
+// EstimateCostUSD usa la tarifa exacta del modelo en minúsculas o el prefijo
+// más largo con comodín final. Sin tarifa o sin tokens devuelve (0, false).
+func EstimateCostUSD(pricing map[string]ModelPricing, model string, u Usage) (float64, bool) {
+	if len(pricing) == 0 || (u.Input == 0 && u.CacheRead == 0 && u.CacheWrite == 0 && u.Output == 0 && u.Reasoning == 0) {
+		return 0, false
+	}
+	model = strings.ToLower(model)
+	rate, ok := pricing[model]
+	if !ok {
+		longest := -1 // "*" también es válido, con prefijo de longitud cero.
+		for key, candidate := range pricing {
+			prefix, wildcard := strings.CutSuffix(key, "*")
+			if wildcard && len(prefix) > longest && strings.HasPrefix(model, prefix) {
+				rate = candidate
+				longest = len(prefix)
+			}
+		}
+		if longest < 0 {
+			return 0, false
+		}
+	}
+	return (float64(u.Input)*rate.InputPerM +
+		float64(u.CacheRead)*rate.CacheReadPerM +
+		float64(u.CacheWrite)*rate.CacheWritePerM +
+		float64(u.Output)*rate.OutputPerM +
+		float64(u.Reasoning)*rate.ReasoningPerM) / 1e6, true
 }
 
 func cliAgent(rc RoleConfig) (Agent, error) {

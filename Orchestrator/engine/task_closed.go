@@ -53,20 +53,21 @@ type TaskTokens struct {
 
 // TaskClosed es el evento de cierre por tarea.
 type TaskClosed struct {
-	Event         string     `json:"event"`
-	Timestamp     string     `json:"timestamp"`
-	WorkItemID    string     `json:"work_item_id"`
-	TargetRepo    string     `json:"target_repo"`
-	FinalStage    string     `json:"final_stage"`
-	GateRoute     string     `json:"gate_route"`
-	DurationSec   int64      `json:"duration_sec"`
-	QAAttempts    int        `json:"qa_attempts"`
-	ReviewCycles  int        `json:"review_cycles"`
-	HadRework     bool       `json:"had_rework"`
-	TotalTokens   TaskTokens `json:"total_tokens"`
-	CostUSD       float64    `json:"cost_usd"`
-	CostSource    string     `json:"cost_source"`
-	UnpricedCalls int        `json:"unpriced_calls"`
+	Event            string     `json:"event"`
+	Timestamp        string     `json:"timestamp"`
+	WorkItemID       string     `json:"work_item_id"`
+	TargetRepo       string     `json:"target_repo"`
+	FinalStage       string     `json:"final_stage"`
+	GateRoute        string     `json:"gate_route"`
+	DurationSec      int64      `json:"duration_sec"`
+	QAAttempts       int        `json:"qa_attempts"`
+	ReviewCycles     int        `json:"review_cycles"`
+	HadRework        bool       `json:"had_rework"`
+	TotalTokens      TaskTokens `json:"total_tokens"`
+	CostUSD          float64    `json:"cost_usd"`
+	CostEstimatedUSD float64    `json:"cost_estimated_usd,omitempty"`
+	CostSource       string     `json:"cost_source"`
+	UnpricedCalls    int        `json:"unpriced_calls"`
 	// Campos comunes al resto de la telemetría (filtros por proyecto y tarea).
 	TS       string `json:"ts"`
 	Project  string `json:"project"`
@@ -127,6 +128,7 @@ func SummarizeTask(telemetry, project, workItem, finalStage string, cycles int, 
 				tc.TotalTokens.Output += int64(evNum(ev, "tokens_out"))
 				cost := evNum(ev, "cost_usd")
 				tc.CostUSD += cost
+				tc.CostEstimatedUSD += evNum(ev, "cost_estimated_usd")
 				if cost == 0 && evStr(ev, "outcome") == "ok" {
 					tc.UnpricedCalls++
 				}
@@ -136,12 +138,17 @@ func SummarizeTask(telemetry, project, workItem, finalStage string, cycles int, 
 	if tc.UnpricedCalls > 0 {
 		tc.CostSource = CostPartial
 	}
-	tc.CostUSD = float64(int64(tc.CostUSD*10000+0.5)) / 10000
+	tc.CostUSD = roundCostUSD(tc.CostUSD)
+	tc.CostEstimatedUSD = roundCostUSD(tc.CostEstimatedUSD)
 	if !first.IsZero() && now.After(first) {
 		tc.DurationSec = int64(now.Sub(first).Seconds())
 	}
 	tc.HadRework = qaFailed || tc.ReviewCycles > 1
 	return tc
+}
+
+func roundCostUSD(cost float64) float64 {
+	return float64(int64(cost*10000+0.5)) / 10000
 }
 
 // EmitTaskClosed añade el evento de cierre a la telemetría (nunca falla la tubería).

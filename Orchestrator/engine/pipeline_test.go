@@ -239,6 +239,33 @@ func TestHITLRunRecord(t *testing.T) {
 	}
 }
 
+func TestTelemetryRelativeBecomesAbsolute(t *testing.T) {
+	agents, _ := mockFactory(t, "FTD", false)
+	o := opts("repo", "vault", t.TempDir(), agents, &bytes.Buffer{})
+	o.Telemetry = filepath.Join("logs", "events.jsonl")
+	want, err := filepath.Abs(o.Telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.defaults(); err != nil {
+		t.Fatal(err)
+	}
+	if o.Telemetry != want {
+		t.Fatalf("Telemetry tras defaults = %q, quiero %q", o.Telemetry, want)
+	}
+	r := run{o: o, res: Result{WorkItem: "WI-1.md"}}
+	if err := r.save(); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := ReadRecord(r.recordPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Telemetry != want {
+		t.Errorf("Telemetry en el registro = %q, quiero %q", rec.Telemetry, want)
+	}
+}
+
 func TestResumeHITLInheritsTelemetry(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -819,6 +846,56 @@ func TestApplyRecordDefaultsTelemetry(t *testing.T) {
 	ApplyRecordDefaults(&o, rec, path, map[string]bool{"telemetry": true})
 	if o.Telemetry != "manual.jsonl" {
 		t.Errorf("--telemetry explícito se sustituyó por %q", o.Telemetry)
+	}
+}
+
+type usageAgent struct {
+	MockAgent
+	usage Usage
+}
+
+func (a usageAgent) Run(context.Context, AgentRequest) (AgentResult, error) {
+	return AgentResult{Usage: a.usage}, nil
+}
+
+func TestInvokeCostEstimated(t *testing.T) {
+	pricing := map[string]ModelPricing{"modelo": {InputPerM: 2, OutputPerM: 5}}
+	for _, tc := range []struct {
+		name      string
+		pricing   map[string]ModelPricing
+		reported  float64
+		estimated float64
+	}{
+		{"estimado", pricing, 0, 0.00325},
+		{"informado", pricing, 0.08, 0},
+		{"sin tarifas", nil, 0, 0},
+		{"tarifa cero", map[string]ModelPricing{"modelo": {}}, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			r := run{o: Options{Telemetry: path, Pricing: tc.pricing, Now: time.Now, Log: &bytes.Buffer{}}}
+			a := usageAgent{usage: Usage{Model: "modelo", Input: 1000, Output: 250, CostUSD: tc.reported}}
+			if _, err := r.invoke(t.Context(), "spec", a, AgentRequest{}); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ev map[string]any
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				t.Fatal(err)
+			}
+			if ev["cost_usd"] != tc.reported {
+				t.Errorf("cost_usd = %v, quiero %v", ev["cost_usd"], tc.reported)
+			}
+			got, present := ev["cost_estimated_usd"]
+			if tc.estimated == 0 && present {
+				t.Errorf("cost_estimated_usd inesperado: %v", got)
+			} else if tc.estimated > 0 && got != tc.estimated {
+				t.Errorf("cost_estimated_usd = %v, quiero %v", got, tc.estimated)
+			}
+		})
 	}
 }
 
