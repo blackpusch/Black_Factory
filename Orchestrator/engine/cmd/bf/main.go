@@ -434,7 +434,8 @@ func (p pipeline) run(ctx context.Context, args []string, in io.Reader, out, err
 		FactoryRoot: root, Request: *request, Title: *title, Repo: *repo, Vault: *vault, Project: *project,
 		WorkDir: *workdir, Telemetry: *telemetry, ConfigPath: absPath(*cfgPath), Author: *author, Target: *target, Tests: tests, AutoDecide: *autoDecide, MaxCycles: *maxCycles,
 		Maturity: strings.TrimSpace(*maturity), Formatters: parsedFormatters, Sidecars: sidecars, IgnoreGenerated: ignoreGen,
-		Agents: agents, Fallbacks: fallbacks, FallbackChains: fallbackChains, EnforceDistinct: cfg.EnforceDistinctReviewerFamily, Now: time.Now, Log: errOut,
+		Pricing: cfg.Pricing,
+		Agents:  agents, Fallbacks: fallbacks, FallbackChains: fallbackChains, EnforceDistinct: cfg.EnforceDistinctReviewerFamily, Now: time.Now, Log: errOut,
 		Ask: func(q string) (string, error) {
 			fmt.Fprintf(out, "%s: ", q)
 			line, err := reader.ReadString('\n')

@@ -12,7 +12,7 @@ import (
 
 type statRow struct {
 	Calls, In, Out, CacheRead, CacheWrite, Reasoning, Quota, Errors int
-	Cost                                                            float64
+	Cost, CostEstimatedUSD                                          float64
 	DurationMs                                                      int64
 }
 
@@ -24,9 +24,8 @@ func (s *statRow) add(ev map[string]any) {
 	s.CacheRead += num("tokens_cache_read")
 	s.CacheWrite += num("tokens_cache_write")
 	s.Reasoning += num("tokens_reasoning")
-	if c, ok := ev["cost_usd"].(float64); ok {
-		s.Cost += c
-	}
+	s.Cost += evNum(ev, "cost_usd")
+	s.CostEstimatedUSD += evNum(ev, "cost_estimated_usd")
 	if d, ok := ev["duration_ms"].(float64); ok {
 		s.DurationMs += int64(d)
 	}
@@ -36,6 +35,13 @@ func (s *statRow) add(ev map[string]any) {
 	case "error":
 		s.Errors++
 	}
+}
+
+func estimatedCostSuffix(usd float64) string {
+	if usd > 0 {
+		return fmt.Sprintf(" (+ ~%.4f USD estimados)", usd)
+	}
+	return ""
 }
 
 // Stats resume el consumo de los agentes registrado en events.jsonl: por
@@ -92,15 +98,16 @@ func Stats(path, project string, w io.Writer) error {
 		fmt.Fprintf(tw, "%s\tllamadas\tentrada\tsalida\tcaché leída\trazonamiento\tcoste USD\tminutos\tcuota/errores\n", title)
 		for _, k := range keys {
 			r := m[k]
-			fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%d\t%.4f\t%.1f\t%d/%d\n", k, r.Calls, r.In, r.Out, r.CacheRead, r.Reasoning, r.Cost, float64(r.DurationMs)/60000, r.Quota, r.Errors)
+			fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%d\t%.4f%s\t%.1f\t%d/%d\n", k, r.Calls, r.In, r.Out, r.CacheRead, r.Reasoning,
+				r.Cost, estimatedCostSuffix(r.CostEstimatedUSD), float64(r.DurationMs)/60000, r.Quota, r.Errors)
 		}
 		tw.Flush()
 		fmt.Fprintln(w)
 	}
 	print("AGENTE", byAgent)
 	print("ROL", byRole)
-	fmt.Fprintf(w, "TOTAL: %d llamadas · %d tokens de entrada · %d de salida · %d de caché leída · %.4f USD informados (solo claude informa coste)\n",
-		total.Calls, total.In, total.Out, total.CacheRead, total.Cost)
+	fmt.Fprintf(w, "TOTAL: %d llamadas · %d tokens de entrada · %d de salida · %d de caché leída · %.4f USD informados%s (solo claude informa coste)\n",
+		total.Calls, total.In, total.Out, total.CacheRead, total.Cost, estimatedCostSuffix(total.CostEstimatedUSD))
 	return sc.Err()
 }
 

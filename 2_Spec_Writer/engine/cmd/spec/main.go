@@ -1,14 +1,15 @@
 // Comando spec: CLI del equipo 2_Spec_Writer de Black Factory.
 //
 //	spec new     <WorkItem.md> --vault V [--project P] [--author A] [--branch B] [--json]
-//	spec gate    <doc.md> [--content-only] [--json]
-//	spec approve <spec.md> --by "<persona>"      (solo en terminal interactiva)
+//	spec gate    <doc.md> [--repo R] [--llave <bf-llave>] [--content-only] [--json]
+//	spec approve <spec.md> --by "<persona>" [--repo R] [--llave <bf-llave>] (solo en terminal interactiva)
 //
 // Códigos de salida: 0 ok, 1 error o gate fallido, 2 uso incorrecto.
 package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -16,6 +17,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -82,8 +84,8 @@ func usage(w io.Writer) {
 
 Subcomandos:
   new      Genera el documento FTD o la spec ASDD de un WorkItem triado en la bóveda de 0_Brain
-  gate     Comprueba un documento (secciones, evidencia, 4 respuestas, decisiones, aprobación, G4)
-  approve  Registra la aprobación humana de una spec ASDD (solo en terminal interactiva)
+  gate     Comprueba un documento y, con --repo, la firma exigida por el repositorio
+  approve  Aprueba una spec ASDD en terminal interactiva (con --repo y approver_keys usa Touch ID)
   promote  Promueve un FTD en curso a spec ASDD (mismo WorkItem; conserva el trabajo hecho)
 
 Códigos de salida: 0 ok, 1 error o gate fallido, 2 uso incorrecto.
@@ -147,16 +149,18 @@ func cmdNew(args []string, e env) int {
 }
 
 func cmdGate(args []string, e env) int {
-	flags, pos := splitArgs(args, nil)
+	flags, pos := splitArgs(args, map[string]bool{"repo": true, "llave": true})
 	fs := flag.NewFlagSet("gate", flag.ContinueOnError)
 	fs.SetOutput(e.errOut)
+	repo := fs.String("repo", "", "repositorio con las llaves de aprobación en HEAD")
+	fs.String("llave", "", "compatible con approve; el gate solo usa las claves públicas de HEAD")
 	contentOnly := fs.Bool("content-only", false, "spec: comprobar solo el contenido (lista para aprobar)")
 	asJSON := fs.Bool("json", false, "salida JSON")
 	if err := fs.Parse(flags); err != nil || len(pos) != 1 {
-		fmt.Fprintln(e.errOut, "uso: spec gate <doc.md> [--content-only] [--json]")
+		fmt.Fprintln(e.errOut, "uso: spec gate <doc.md> [--repo R] [--llave <bf-llave>] [--content-only] [--json]")
 		return exitUsage
 	}
-	r, err := specwriter.Gate(pos[0], *contentOnly)
+	r, err := specwriter.GateForRepo(pos[0], *contentOnly, *repo)
 	if err != nil {
 		fmt.Fprintln(e.errOut, "error:", err)
 		return exitError
@@ -180,39 +184,66 @@ func cmdGate(args []string, e env) int {
 var errNotHuman = errors.New("spec approve requiere una terminal interactiva: la aprobación la hace una persona, nunca un agente")
 
 func cmdApprove(args []string, e env) int {
-	flags, pos := splitArgs(args, map[string]bool{"by": true})
+	flags, pos := splitArgs(args, map[string]bool{"by": true, "repo": true, "llave": true})
 	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
 	fs.SetOutput(e.errOut)
 	by := fs.String("by", "", "persona que aprueba")
+	repo := fs.String("repo", "", "repositorio con las llaves de aprobación en HEAD")
+	llave := fs.String("llave", "", "ruta al ejecutable bf-llave (por defecto 6_Filtro_de_Riesgo/bf-llave)")
 	if err := fs.Parse(flags); err != nil || len(pos) != 1 || strings.TrimSpace(*by) == "" {
-		fmt.Fprintln(e.errOut, "uso: spec approve <spec.md> --by \"<persona>\"")
+		fmt.Fprintln(e.errOut, `uso: spec approve <spec.md> --by "<persona>" [--repo R] [--llave <bf-llave>]`)
 		return exitUsage
 	}
 	if !e.isTTY {
 		fmt.Fprintln(e.errOut, "error:", errNotHuman)
 		return exitError
 	}
-	r, err := specwriter.Gate(pos[0], true)
-	if err != nil {
-		fmt.Fprintln(e.errOut, "error:", err)
-		return exitError
+	prompt := fmt.Sprintf("Vas a aprobar %s como %q.\n", pos[0], *by)
+	sign := func(msg []byte) (string, error) {
+		fmt.Fprintln(e.out, prompt+"Confirma con Touch ID para aprobar la spec.")
+		return signWithLlave(*llave, msg, e.errOut)
 	}
-	if !r.OK {
-		fmt.Fprintf(e.errOut, "error: la spec no supera el gate de contenido (%d problema(s)); revisa con spec gate --content-only\n", len(r.Issues))
-		return exitError
+	confirm := func() error {
+		fmt.Fprint(e.out, prompt+"Escribe «aprobar» para confirmar: ")
+		line, _ := bufio.NewReader(e.in).ReadString('\n')
+		if strings.TrimSpace(line) != "aprobar" {
+			return errors.New("cancelado: no se escribió «aprobar»")
+		}
+		return nil
 	}
-	fmt.Fprintf(e.out, "Vas a aprobar %s como %q.\nEscribe «aprobar» para confirmar: ", pos[0], *by)
-	line, _ := bufio.NewReader(e.in).ReadString('\n')
-	if strings.TrimSpace(line) != "aprobar" {
-		fmt.Fprintln(e.errOut, "cancelado: no se escribió «aprobar»")
-		return exitError
-	}
-	if err := specwriter.Approve(pos[0], *by, e.now()); err != nil {
+	if err := specwriter.ApproveWithConfirmation(pos[0], *by, *repo, e.now, sign, confirm); err != nil {
 		fmt.Fprintln(e.errOut, "error:", err)
 		return exitError
 	}
 	fmt.Fprintf(e.out, "%s: aprobada por %s\n", pos[0], *by)
 	return exitOK
+}
+
+// El ayudante se busca a partir del binario de spec, no en el repo que se aprueba.
+func signWithLlave(helper string, msg []byte, errOut io.Writer) (string, error) {
+	if helper == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		exe, err = filepath.EvalSymlinks(exe)
+		if err != nil {
+			return "", err
+		}
+		helper = filepath.Join(filepath.Dir(exe), "..", "6_Filtro_de_Riesgo", "bf-llave")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("no se pudo localizar la llave: %w", err)
+	}
+	cmd := exec.Command(helper, "firmar", filepath.Join(home, ".blackfactory", "llave", "aprobador.llave"))
+	cmd.Stdin = bytes.NewReader(msg)
+	cmd.Stderr = errOut
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("bf-llave: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func cmdPromote(args []string, e env) int {

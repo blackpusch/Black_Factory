@@ -50,7 +50,7 @@ type LineRange struct {
 
 // PacketInfo es la parte estructurada del paquete (review/packet.json).
 type PacketInfo struct {
-	ID            string                 `json:"id"` // huella del paquete entregado (packet.md + documento aprobado + zonas de riesgo)
+	ID            string                 `json:"id"` // huella del paquete entregado, el documento aprobado y las zonas de riesgo
 	TaskDir       string                 `json:"task_dir"`
 	Doc           string                 `json:"doc"`
 	Project       string                 `json:"project,omitempty"` // proyecto del documento en la bóveda: decide qué zonas aplican
@@ -96,6 +96,7 @@ type PacketInfo struct {
 	// cambiados.
 	BastionScanned bool                    `json:"bastion_scanned,omitempty"`
 	Bastion        []bfcore.BastionFinding `json:"bastion,omitempty"`
+	Iris           []IrisMeasurement       `json:"iris,omitempty"`
 }
 
 func git(dir string, args ...string) (string, error) {
@@ -341,7 +342,7 @@ var (
 	reTier2 = regexp.MustCompile(`(?i)(auth|passw|jwt|crypt|csrf|xsrf|permission|rbac|(^|[/_.-])acl([/_.-]|$)|session|secret|credential|token|billing|payment|migrat|alembic|dockerfile|docker-compose|\.circleci/|\.github/|\.gitlab-ci|jenkinsfile|(^|/)\.env|\.pem$|\.key$|\.tf$|terraform|helm/|k8s/|kubernetes|webhook|idempot|dedup)`)
 	// Manifiestos de dependencias: riesgo de cadena de suministro.
 	reDeps   = regexp.MustCompile(`(?i)(^|/)(requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|pipfile(\.lock)?|package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|go\.(mod|sum)|gemfile(\.lock)?|cargo\.(toml|lock)|pom\.xml|build\.gradle(\.kts)?|composer\.(json|lock))$`)
-	reUIFile = regexp.MustCompile(`(?i)(\.(html?|css|scss|sass|less|jsx|tsx|vue|svelte|jinja2?|j2|hbs|ejs|erb)$|(^|/)(templates|components|views|pages|static|public)/)`)
+	reUIFile = regexp.MustCompile(`(?i)(\.(html?|css|scss|sass|less|jsx|tsx|vue|svelte|jinja2?|j2|hbs|ejs|erb|tscn|gdshader)$|(^|/)(templates|components|views|pages|static|public|scenes|ui)/)`)
 )
 
 // classify calcula nivel de riesgo, motivos, interfaz y revisores obligatorios.
@@ -437,7 +438,10 @@ func Packet(taskDir, vault string, now time.Time) (PacketInfo, error) {
 		}
 	}
 	md := packetMD(info, taskDir, functionContextDiff(info, diff))
-	info.ID = packetID(md, info)
+	info.ID, err = packetID(md, info)
+	if err != nil {
+		return info, err
+	}
 	md = "<!-- ID del paquete: " + info.ID + " (review submit --packet " + info.ID + ") -->\n" + md
 	for i, c := range chunks {
 		fence := "~~~"
@@ -449,25 +453,33 @@ func Packet(taskDir, vault string, now time.Time) (PacketInfo, error) {
 			return info, err
 		}
 	}
-	js, _ := json.MarshalIndent(info, "", "  ")
+	js, err := json.MarshalIndent(info, "", "  ")
+	if err != nil {
+		return info, fmt.Errorf("generando packet.json: %w", err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "packet.json"), append(js, '\n'), 0o644); err != nil {
 		return info, err
 	}
 	return info, os.WriteFile(filepath.Join(dir, "packet.md"), []byte(md), 0o644)
 }
 
-// packetID identifica el paquete que recibe el panel: su texto, el documento
-// aprobado y las zonas de riesgo. Si cambia cualquiera, los informes previos
-// quedan obsoletos.
-func packetID(md string, p PacketInfo) string {
+// packetID incluye las mediciones completas porque el texto solo las resume.
+// Si cambia el paquete, el documento o las zonas, caducan los informes previos.
+func packetID(md string, p PacketInfo) (string, error) {
 	h := sha256.New()
 	h.Write([]byte(md))
+	if len(p.Iris) > 0 {
+		h.Write([]byte("\x00iris\x00"))
+		if err := json.NewEncoder(h).Encode(p.Iris); err != nil {
+			return "", fmt.Errorf("IRIS: mediciones inválidas: %w", err)
+		}
+	}
 	for _, f := range []string{p.Doc, filepath.Join(p.Vault, "wiki", "risk_zones.md")} {
 		raw, _ := os.ReadFile(f)
 		h.Write([]byte("\x00" + f + "\x00"))
 		h.Write(raw)
 	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
+	return hex.EncodeToString(h.Sum(nil))[:16], nil
 }
 
 // Compute calcula el paquete desde git y la bóveda sin escribir nada. Sirve
@@ -522,9 +534,14 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 	// BCSX-R19: Escáneres de BASTION en el diff
 	var bastion []bfcore.BastionFinding
 	if cfg.Bastion {
-		if bastion, err = bfcore.RunBastion(context.Background(), man.Worktree, s.files); err != nil {
+		ctx := context.Background()
+		if bastion, err = bfcore.RunBastionDiff(ctx, man.Worktree, s.base, s.files); err != nil {
 			return PacketInfo{}, "", err
 		}
+	}
+	iris, err := measureIris(taskDir, man.Worktree, s.base)
+	if err != nil {
+		return PacketInfo{}, "", fmt.Errorf("IRIS: %w", err)
 	}
 	// G4, señales, tier, niveles y motivos blandos: una sola fuente de verdad.
 	a := AssessDiff(s.diff, s.files, zones, cfg.Levels)
@@ -552,6 +569,7 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 		Level: a.Level, LevelFiles: a.LevelFiles, SoftReasons: a.SoftReasons,
 		BCSXGuard:      bfcore.BCSXGuard(reg, s.files),
 		BastionScanned: cfg.Bastion, Bastion: bastion,
+		Iris: iris,
 	}
 	return info, s.diff, nil
 }
@@ -621,17 +639,21 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 			b.WriteString("- Sin hallazgos en los archivos cambiados.\n")
 		}
 		for _, f := range p.Bastion {
-			grave := ""
+			marks := ""
 			if f.Grave {
-				grave = " **[grave]**"
+				marks = " **[grave]**"
+			}
+			if f.Preexisting {
+				marks += " [preexistente]"
 			}
 			loc := f.File
 			if f.Line > 0 {
 				loc = fmt.Sprintf("%s:%d", f.File, f.Line)
 			}
-			fmt.Fprintf(&b, "- %s %s (%s, %s)%s: %s\n", f.Tool, f.Rule, loc, f.Severity, grave, strings.ReplaceAll(f.Message, "`", "'"))
+			fmt.Fprintf(&b, "- %s %s (%s, %s)%s: %s\n", f.Tool, f.Rule, loc, f.Severity, marks, strings.ReplaceAll(f.Message, "`", "'"))
 		}
 	}
+	writeIrisMD(&b, p.Iris)
 	b.WriteString(reworkScopeSection(p, taskDir))
 	b.WriteString(priorFindings(taskDir))
 	b.WriteString("\n## Estado de la construcción\n\n")

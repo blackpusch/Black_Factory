@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	brain "blackfactory/brain"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 )
 
 var now = time.Date(2026, 11, 26, 15, 0, 0, 0, time.UTC)
@@ -17,7 +17,7 @@ var now = time.Date(2026, 11, 26, 15, 0, 0, 0, time.UTC)
 func newVault(t *testing.T) string {
 	t.Helper()
 	v := filepath.Join(t.TempDir(), "vault")
-	if err := brain.InitVault(v, filepath.Join("..", "..", "0_Brain", "schemas")); err != nil {
+	if err := bfcore.InitVault(v, filepath.Join("..", "..", "0_Brain", "schemas")); err != nil {
 		t.Fatal(err)
 	}
 	return v
@@ -131,8 +131,8 @@ func TestFTD_Lifecycle(t *testing.T) {
 		}
 	}
 	// La bóveda sigue siendo válida para brain verify con el documento nuevo.
-	if rep, err := brain.ValidateVault(vault); err != nil || !rep.OK {
-		t.Fatalf("brain ValidateVault: %v %+v", err, rep.Issues)
+	if rep, err := bfcore.ValidateVault(vault); err != nil || !rep.OK {
+		t.Fatalf("bfcore.ValidateVault: %v %+v", err, rep.Issues)
 	}
 
 	r := mustGate(t, p, false)
@@ -201,8 +201,8 @@ func TestASDD_SpecGateAndApproval(t *testing.T) {
 	if r := mustGate(t, p, false); !r.OK || r.Status != StatusApproved {
 		t.Fatalf("spec aprobada debía pasar: %+v", r)
 	}
-	if rep, err := brain.ValidateVault(vault); err != nil || !rep.OK {
-		t.Fatalf("brain ValidateVault: %v %+v", err, rep.Issues)
+	if rep, err := bfcore.ValidateVault(vault); err != nil || !rep.OK {
+		t.Fatalf("bfcore.ValidateVault: %v %+v", err, rep.Issues)
 	}
 }
 
@@ -266,7 +266,7 @@ func TestGateIgnoresFencedRequestContent(t *testing.T) {
 	if !hasIssue(r, "## Intent") || !hasIssue(r, "## Checklist") {
 		t.Fatalf("el contenido de la petición citada no debe contar como propio: %+v", r.Issues)
 	}
-	if rep, _ := brain.ValidateVault(vault); !rep.OK {
+	if rep, _ := bfcore.ValidateVault(vault); !rep.OK {
 		t.Fatalf("los enlaces dentro de la petición citada no deben romper la bóveda: %+v", rep.Issues)
 	}
 }
@@ -362,7 +362,7 @@ func TestLinksInTitleAndDecisionsKeepVaultValid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep, _ := brain.ValidateVault(vault); !rep.OK {
+	if rep, _ := bfcore.ValidateVault(vault); !rep.OK {
 		t.Fatalf("enlaces del título/decisiones no deben romper la bóveda: %+v", rep.Issues)
 	}
 	replaceSection(t, p, "## Out of scope", "Ver [otra spec](no-existe.md).")
@@ -512,7 +512,7 @@ func TestPromoteFTDToSpecKeepsWork(t *testing.T) {
 	if r := mustGate(t, res.Spec, true); !r.OK {
 		t.Fatalf("spec promovida completa: %+v", r.Issues)
 	}
-	if rep, _ := brain.ValidateVault(vault); !rep.OK {
+	if rep, _ := bfcore.ValidateVault(vault); !rep.OK {
 		t.Fatalf("la bóveda debe seguir válida: %+v", rep.Issues)
 	}
 }

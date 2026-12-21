@@ -11,10 +11,15 @@ pero se trabaja pieza a pieza.
 | I1. Contrato `iris-capture/1` y driver de Godot | hecho, en `iris-lab` (fuera del repo) |
 | **I2. `iris-optics` v0** | **este módulo** |
 | I3. Driver de Godot integrado en el proyecto | pendiente |
-| I4. Enganche en `4_Revisores` | pendiente |
+| I4. Enganche en `4_Revisores` | hecho |
 | I5. `visual_dna.json` en el repo de cada proyecto, con el mapa en 0_Brain | pendiente |
 | I6. Juicio dual y fusión de UI y UX | pendiente |
 | I7. Taller de Piezas | pendiente |
+
+Si la tarea incluye capturas en `iris/`, [`4_Revisores`](../4_Revisores/README.md#medición-óptica-iris)
+guarda las mediciones en `packet.json` y las resume en `packet.md`.
+Al comprobar la revisión, `6_Filtro_de_Riesgo` recalcula las mediciones y
+rechaza el paquete si difieren de las guardadas.
 
 ## `iris-optics` (I2)
 

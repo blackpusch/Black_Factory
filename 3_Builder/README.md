@@ -92,12 +92,13 @@ spec ASDD aprobada ── build plan ── plan ──┤
   IDs `F-NNN`), cuya verificación son todos los comandos de la tarea, reabre
   la tarea en `.ring/state.json` y lo registra en `build.json`. Es la vía
   preferida; `build reverify` queda para correcciones hechas fuera de gengis.
-- `build reverify <dir-tarea>` ejecuta en el worktree, con el mismo intérprete
-  que `gengis`, todos los comandos de verificación de la tarea sobre el HEAD
-  actual y guarda el resultado (sin la salida) en `reverify.json`. Exige un
-  worktree limpio.
-- En cada llamada a `RunChecks`, tanto `build reverify` como `gate integrate`
-  ejecutan cada comando una sola vez, en orden de primera aparición. La
+- `build reverify <dir-tarea>` exige un worktree limpio y guarda los resultados
+  del HEAD actual (sin la salida) en `reverify.json`. Con `RunChecksWithKnown`
+  reutiliza la primera evidencia de cada comando con código 0 y sin timeout
+  si procede del último intento de un chunk en `.ring/state.json` con QA
+  aprobado y `CommitRef == HEAD`, y ejecuta los demás con el intérprete de `gengis`.
+- `RunChecks` y `RunChecksWithKnown` ejecutan cada comando como máximo una
+  vez por llamada, en orden de primera aparición. La
   comparación es exacta tras quitar los espacios de los extremos con
   `strings.TrimSpace`. Cada entrada conserva su chunk, su comando y su posición.
   Las repeticiones reciben el mismo código de salida, las líneas de fallo, el

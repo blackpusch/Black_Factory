@@ -14,7 +14,7 @@ y formularios quedan para versiones posteriores.
 ├── README.md
 ├── schemas/workitem.template.md   (plantilla del WorkItem; coincide con intake.Template)
 ├── skills/intake-triage/SKILL.md  (procedimiento del agente)
-├── engine/                        (módulo Go blackfactory/intake; usa 0_Brain/engine como librería)
+├── engine/                        (módulo Go blackfactory/intake, usa pkg/bfcore para OKF, G4 y zonas de riesgo sin SQLite)
 │   ├── workitem.go  (parseo y validación: esquema, valores permitidos, coherencia y G4)
 │   ├── triage.go    (regla de carril)
 │   ├── risk.go      (zonas de riesgo desde wiki/risk_zones.md de la bóveda)

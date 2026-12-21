@@ -20,8 +20,8 @@ import (
 	"time"
 
 	"blackfactory/approver"
-	"blackfactory/brain"
 	"blackfactory/builder/buildtest"
+	"blackfactory/pkg/bfcore"
 	"blackfactory/reviewers"
 )
 
@@ -310,7 +310,7 @@ func benchRepo(t *testing.T) (repo, vault string) {
 	vault = filepath.Join(base, "vault")
 	_, file, _, _ := runtime.Caller(0)
 	schemas := filepath.Join(filepath.Dir(file), "..", "..", "..", "..", "0_Brain", "schemas")
-	if err := brain.InitVault(vault, schemas); err != nil {
+	if err := bfcore.InitVault(vault, schemas); err != nil {
 		t.Fatal(err)
 	}
 	repo = filepath.Join(base, "app")

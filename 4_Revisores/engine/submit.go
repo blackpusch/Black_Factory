@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	brain "blackfactory/brain"
+	bfcore "blackfactory/pkg/bfcore"
 )
 
 // Finding es un hallazgo de un revisor.
@@ -168,7 +168,7 @@ func Submit(taskDir, packetID, reviewer, reportPath string, now time.Time) (Repo
 	if err != nil {
 		return Report{}, err
 	}
-	if g4 := brain.ScanG4(filepath.Base(reportPath), string(raw)); len(g4) > 0 {
+	if g4 := bfcore.ScanG4(filepath.Base(reportPath), string(raw)); len(g4) > 0 {
 		return Report{}, fmt.Errorf("el informe contiene datos sensibles (G4, línea %d): %s", g4[0].Line, g4[0].Message)
 	}
 	verdict, findings, human, err := ValidateReport(p, string(raw))

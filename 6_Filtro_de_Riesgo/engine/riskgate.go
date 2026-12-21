@@ -21,7 +21,6 @@ import (
 	"time"
 
 	approver "blackfactory/approver"
-	brain "blackfactory/brain"
 	builder "blackfactory/builder"
 	bfcore "blackfactory/pkg/bfcore"
 	reviewers "blackfactory/reviewers"
@@ -157,7 +156,7 @@ func reasonsHash(r Result) string {
 // unboundedCover indica si un patrón de covers_paths abarca todo el repo
 // (todos sus segmentos son comodines: «*», «**», «**/*», «*/**»…).
 func unboundedCover(c string) bool {
-	n := brain.NormalizeCoverPath(c)
+	n := bfcore.NormalizeCoverPath(c)
 	if n == "" {
 		return false
 	}
@@ -364,6 +363,8 @@ func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 		}
 		if f.Grave {
 			graves = appendUnique(graves, label)
+		} else if f.Preexisting {
+			notes = appendUnique(notes, "BASTION (preexistente, "+strings.ToLower(f.Severity)+"): "+label)
 		} else {
 			notes = appendUnique(notes, "BASTION ("+strings.ToLower(f.Severity)+"): "+label)
 		}
@@ -397,7 +398,7 @@ func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 
 func inCoverWithSidecars(f string, covers, sidecars []string) bool {
 	for _, c := range covers {
-		if brain.MatchCoverPath(c, f) {
+		if bfcore.MatchCoverPath(c, f) {
 			return true
 		}
 	}
@@ -414,7 +415,7 @@ func inCoverWithSidecars(f string, covers, sidecars []string) bool {
 			continue
 		}
 		for _, c := range covers {
-			if brain.MatchCoverPath(c, base) {
+			if bfcore.MatchCoverPath(c, base) {
 				return true
 			}
 		}
@@ -429,7 +430,7 @@ func samePacket(a, b reviewers.PacketInfo) bool {
 			mat = "prod"
 		}
 		js, _ := json.Marshal([]any{p.Base, p.Head, p.DirtyHash, mat, p.Tier, p.TierReasons, p.UI, p.Required,
-			p.Level, p.LevelFiles, p.SoftReasons, p.BCSXGuard, p.BastionScanned, p.Bastion,
+			p.Level, p.LevelFiles, p.SoftReasons, p.BCSXGuard, p.BastionScanned, p.Bastion, p.Iris,
 			p.ChangedFiles, p.RiskZones, p.G4Warnings, p.G4Hits, p.Signals, p.SignalsCapped, p.DiffBytes, p.DiffTruncated})
 		return string(js)
 	}
@@ -449,11 +450,11 @@ func containsStr(s []string, x string) bool {
 func coversWidened(initial, now []string) []string {
 	had := map[string]bool{}
 	for _, c := range initial {
-		had[brain.NormalizeCoverPath(c)] = true
+		had[bfcore.NormalizeCoverPath(c)] = true
 	}
 	var out []string
 	for _, c := range now {
-		if !had[brain.NormalizeCoverPath(c)] {
+		if !had[bfcore.NormalizeCoverPath(c)] {
 			out = append(out, c)
 		}
 	}
@@ -468,7 +469,7 @@ func docCovers(doc string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("no se puede leer el documento: %w", err)
 	}
-	d, err := brain.ParseDocument(filepath.Base(doc), string(raw))
+	d, err := bfcore.ParseDocument(filepath.Base(doc), string(raw))
 	if err != nil {
 		return nil, err
 	}

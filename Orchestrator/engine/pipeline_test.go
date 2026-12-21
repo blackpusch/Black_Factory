@@ -3,6 +3,12 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -239,6 +245,85 @@ func TestHITLRunRecord(t *testing.T) {
 	}
 }
 
+func TestTelemetryRelativeBecomesAbsolute(t *testing.T) {
+	agents, _ := mockFactory(t, "FTD", false)
+	o := opts("repo", "vault", t.TempDir(), agents, &bytes.Buffer{})
+	o.Telemetry = filepath.Join("logs", "events.jsonl")
+	want, err := filepath.Abs(o.Telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.defaults(); err != nil {
+		t.Fatal(err)
+	}
+	if o.Telemetry != want {
+		t.Fatalf("Telemetry tras defaults = %q, quiero %q", o.Telemetry, want)
+	}
+	r := run{o: o, res: Result{WorkItem: "WI-1.md"}}
+	if err := r.save(); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := ReadRecord(r.recordPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Telemetry != want {
+		t.Errorf("Telemetry en el registro = %q, quiero %q", rec.Telemetry, want)
+	}
+}
+
+func TestResumeHITLInheritsTelemetry(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(`{"levels":{"C":["src/"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", ".blackfactory.json")
+	git(t, repo, "commit", "-qm", "nivel C en src")
+	agents, _ := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	telemetry := filepath.Join(t.TempDir(), "runner.jsonl")
+	o.Telemetry = telemetry
+	res, err := Run(t.Context(), o)
+	if err != nil || res.Stage != StageHITL {
+		t.Fatalf("esperaba HITL: %+v %v\n%s", res, err, log.String())
+	}
+	id := strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")
+	record := filepath.Join(work, "runs", id+".json")
+	if rec, err := ReadRecord(record); err != nil || rec.Telemetry != telemetry {
+		t.Fatalf("telemetría guardada = %q, %v, quiero %q", rec.Telemetry, err, telemetry)
+	}
+	st, err := riskgate.GetStatus(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := riskgate.Approve(res.TaskDir, "Ana", st.Result, fixedNow); err != nil {
+		t.Fatal(err)
+	}
+
+	// Otro binario, sin --telemetry ni una llamada previa a ApplyRecordDefaults.
+	o.FactoryRoot, o.Telemetry = t.TempDir(), ""
+	if resumed, err := Resume(t.Context(), o, record); err != nil || resumed.Stage != StageIntegrated {
+		t.Fatalf("reanudación tras aprobar: %+v %v\n%s", resumed, err, log.String())
+	}
+	events, err := os.ReadFile(telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(bytes.TrimSpace(events), []byte("\n"))
+	var tc TaskClosed
+	if err := json.Unmarshal(lines[len(lines)-1], &tc); err != nil {
+		t.Fatal(err)
+	}
+	if tc.Event != EventTaskClosed || tc.WorkItemID != id || tc.FinalStage != StageIntegrated || tc.QAAttempts <= 0 || tc.GateRoute != GateRouteHuman {
+		t.Fatalf("cierre incompleto en %s: %+v", telemetry, tc)
+	}
+}
+
 func TestHITLRewritesRunRecord(t *testing.T) {
 	work, task := t.TempDir(), t.TempDir()
 	for _, id := range []string{"WI-1", "WI-2"} {
@@ -454,6 +539,45 @@ func TestRunProjectTestsInIntegrationChunk(t *testing.T) {
 	}
 }
 
+func TestRunReusesProjectTestAtHeadAndRerunsOnMerge(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	// Los dos worktrees comparten el registro sin ensuciar el árbol de trabajo.
+	const suite = `git rev-parse HEAD >> "$(git rev-parse --git-common-dir)/ejecuciones"`
+	o.Tests = []string{suite}
+	res, err := Run(t.Context(), o)
+	if err != nil || res.Stage != StageIntegrated {
+		t.Fatalf("integración: %+v %v\n%s", res, err, log.String())
+	}
+	raw, err := os.ReadFile(filepath.Join(res.TaskDir, "reverify.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rv builder.Reverification
+	if err := json.Unmarshal(raw, &rv); err != nil {
+		t.Fatal(err)
+	}
+	if !rv.Passed || !slices.ContainsFunc(rv.Results, func(c builder.CheckResult) bool {
+		return strings.HasSuffix(c.Chunk, "_integracion") && c.Command == suite && c.Reused && c.ExitCode == 0
+	}) {
+		t.Fatalf("reverify debía reutilizar la prueba del proyecto: %+v", rv)
+	}
+	runs, err := os.ReadFile(filepath.Join(repo, ".git", "ejecuciones"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{rv.Head, git(t, repo, "rev-parse", "main")}
+	if got := strings.Fields(string(runs)); !slices.Equal(got, want) {
+		t.Fatalf("ejecuciones de --test en %v, esperaba QA e integración en %v", got, want)
+	}
+}
+
 func TestRunStopsOnConsulta(t *testing.T) {
 	t.Parallel()
 	repo, vault, work := setup(t)
@@ -643,12 +767,8 @@ func TestApplyHelpersSanitize(t *testing.T) {
 	}
 }
 
-func TestASDDStopsForApprovalThenResumes(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("comandos POSIX en los chunks de prueba")
-	}
-	repo, vault, work := setup(t)
+func approveASDDWithoutSignature(t *testing.T, repo, vault, work string, log *bytes.Buffer) (Options, Result, string) {
+	t.Helper()
 	agents, _ := mockFactory(t, "FTD", false)
 	agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
 		return `{"authorizes_change":"yes","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["src/"],"open_decisions":["Formato de la línea — condiciona: el test de aceptación"]}`, nil
@@ -659,8 +779,7 @@ func TestASDDStopsForApprovalThenResumes(t *testing.T) {
 		}
 		return `{"what_user_can_do":"Leer dos líneas.","expected_result":"El archivo tiene la línea dos.","reference":"ejemplo acordado","must_respect":"El formato actual.","proves":"grep de la línea.","out_of_scope":"Otras líneas."}`, nil
 	}}
-	var log bytes.Buffer
-	o := opts(repo, vault, work, agents, &log)
+	o := opts(repo, vault, work, agents, log)
 	res, err := Run(context.Background(), o)
 	if err != nil || res.Stage != StageSpecApproval {
 		t.Fatalf("ASDD debe detenerse para la aprobación humana: %+v %v\n%s", res, err, log.String())
@@ -675,6 +794,63 @@ func TestASDDStopsForApprovalThenResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	return o, res, rec
+}
+
+func TestASDDRequiresSignatureFromRepo(t *testing.T) {
+	t.Parallel()
+	repo, vault, work := setup(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := base64.StdEncoding.EncodeToString(der)
+	if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(`{"approver_keys":["`+pub+`"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", ".blackfactory.json")
+	git(t, repo, "commit", "-qm", "Exigir firma de aprobación")
+	var log bytes.Buffer
+	o, res, rec := approveASDDWithoutSignature(t, repo, vault, work, &log)
+	if !strings.Contains(res.Message, "--repo") || !strings.Contains(res.Message, repo) {
+		t.Errorf("la parada debe indicar el repositorio que exige la firma: %s", res.Message)
+	}
+	o.Repo = "" // Resume recupera el repositorio del registro.
+	stopped, err := Resume(context.Background(), o, rec)
+	if err == nil || !strings.Contains(err.Error(), "approval_sig") || stopped.Stage != StageSpecApproval || stopped.Doc != res.Doc {
+		t.Fatalf("una spec sin firma no debe pasar al plan: %+v %v\n%s", stopped, err, log.String())
+	}
+	t.Run("reanudar el mismo registro tras firmar", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("comandos POSIX en los chunks de prueba")
+		}
+		sign := func(msg []byte) (string, error) {
+			hash := sha256.Sum256(msg)
+			sig, err := ecdsa.SignASN1(rand.Reader, key, hash[:])
+			return base64.StdEncoding.EncodeToString(sig), err
+		}
+		if err := specwriter.ApproveSigned(res.Doc, "Ana", fixedNow, repo, sign); err != nil {
+			t.Fatal(err)
+		}
+		done, err := Resume(context.Background(), o, rec)
+		if err != nil || done.Stage != StageIntegrated || !strings.Contains(filepath.ToSlash(done.Doc), "/plans/") {
+			t.Fatalf("la spec firmada debe pasar al plan y completar la integración: %+v %v\n%s", done, err, log.String())
+		}
+	})
+}
+
+func TestASDDStopsForApprovalThenResumes(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	var log bytes.Buffer
+	o, _, rec := approveASDDWithoutSignature(t, repo, vault, work, &log)
 	// El record guarda los parámetros de la corrida para que bf resume no
 	// tenga que repetirlos.
 	saved, err := ReadRecord(rec)
@@ -712,6 +888,72 @@ func TestApplyRecordDefaultsRespectsExplicitFlags(t *testing.T) {
 	ApplyRecordDefaults(&o, rec, path, map[string]bool{"repo": true, "target": true, "auto-decide": true, "test": true, "workdir": true})
 	if o.Repo != "/otro" || o.Target != "" || o.AutoDecide || o.Tests[0] != "go test ./..." || o.WorkDir != "/wd" || o.MaxCycles != 4 {
 		t.Fatalf("las banderas explícitas deben ganar: %+v", o)
+	}
+}
+
+func TestApplyRecordDefaultsTelemetry(t *testing.T) {
+	t.Parallel()
+	rec := Record{Telemetry: "runner.jsonl"}
+	path := filepath.Join("runs", "WI-1.json")
+	o := Options{Telemetry: DefaultTelemetry("otro-binario")}
+	ApplyRecordDefaults(&o, rec, path, map[string]bool{"telemetry": false})
+	if o.Telemetry != rec.Telemetry {
+		t.Errorf("sin --telemetry: obtuve %q, quiero %q", o.Telemetry, rec.Telemetry)
+	}
+	o = Options{Telemetry: "manual.jsonl"}
+	ApplyRecordDefaults(&o, rec, path, map[string]bool{"telemetry": true})
+	if o.Telemetry != "manual.jsonl" {
+		t.Errorf("--telemetry explícito se sustituyó por %q", o.Telemetry)
+	}
+}
+
+type usageAgent struct {
+	MockAgent
+	usage Usage
+}
+
+func (a usageAgent) Run(context.Context, AgentRequest) (AgentResult, error) {
+	return AgentResult{Usage: a.usage}, nil
+}
+
+func TestInvokeCostEstimated(t *testing.T) {
+	pricing := map[string]ModelPricing{"modelo": {InputPerM: 2, OutputPerM: 5}}
+	for _, tc := range []struct {
+		name      string
+		pricing   map[string]ModelPricing
+		reported  float64
+		estimated float64
+	}{
+		{"estimado", pricing, 0, 0.00325},
+		{"informado", pricing, 0.08, 0},
+		{"sin tarifas", nil, 0, 0},
+		{"tarifa cero", map[string]ModelPricing{"modelo": {}}, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			r := run{o: Options{Telemetry: path, Pricing: tc.pricing, Now: time.Now, Log: &bytes.Buffer{}}}
+			a := usageAgent{usage: Usage{Model: "modelo", Input: 1000, Output: 250, CostUSD: tc.reported}}
+			if _, err := r.invoke(t.Context(), "spec", a, AgentRequest{}); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ev map[string]any
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				t.Fatal(err)
+			}
+			if ev["cost_usd"] != tc.reported {
+				t.Errorf("cost_usd = %v, quiero %v", ev["cost_usd"], tc.reported)
+			}
+			got, present := ev["cost_estimated_usd"]
+			if tc.estimated == 0 && present {
+				t.Errorf("cost_estimated_usd inesperado: %v", got)
+			} else if tc.estimated > 0 && got != tc.estimated {
+				t.Errorf("cost_estimated_usd = %v, quiero %v", got, tc.estimated)
+			}
+		})
 	}
 }
 

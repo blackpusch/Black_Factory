@@ -58,6 +58,7 @@ type Options struct {
 	Project         string // proyecto en la bóveda
 	WorkDir         string // estado de bf: wi/, gengis/gengis_task, worktrees/, runs/
 	Telemetry       string // events.jsonl de la factoría (por defecto DefaultTelemetry)
+	Pricing         map[string]ModelPricing
 	ConfigPath      string // models.json usado (se guarda en runs/<WI>.json para bf resume)
 	derivedProject  bool   // el proyecto se dedujo del nombre del repositorio
 	Author          string
@@ -153,6 +154,12 @@ func (o *Options) defaults() error {
 	}
 	if o.Telemetry == "" {
 		o.Telemetry = DefaultTelemetry(o.FactoryRoot)
+	} else {
+		abs, err := filepath.Abs(o.Telemetry)
+		if err != nil {
+			return err
+		}
+		o.Telemetry = abs
 	}
 	for _, r := range RequiredRoles {
 		if o.Agents[r] == nil {
@@ -442,6 +449,11 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 	extra := map[string]any{"role": role, "family": a.Family(), "model": u.Model,
 		"tokens_in": u.Input, "tokens_out": u.Output, "tokens_cache_read": u.CacheRead, "tokens_cache_write": u.CacheWrite,
 		"tokens_reasoning": u.Reasoning, "cost_usd": u.CostUSD, "prompt_bytes": len(req.Prompt)}
+	if u.CostUSD == 0 {
+		if est, ok := EstimateCostUSD(r.o.Pricing, u.Model, u); ok && est > 0 {
+			extra["cost_estimated_usd"] = est
+		}
+	}
 	for k, v := range req.Meta {
 		extra[k] = v
 	}
@@ -563,7 +575,13 @@ func (r *run) fromDoc(ctx context.Context) error {
 			return err
 		}
 		r.res.Stage = StageSpecApproval
-		r.res.Message = "spec ASDD redactada: una persona debe aprobarla (2_Spec_Writer/spec approve " + r.res.Doc + " --by \"…\") y después ejecutar bf resume " + r.recordPath()
+		// Las rutas pueden contener espacios o caracteres que interpreta el shell.
+		quote := func(path string) string { return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'" }
+		approve := "2_Spec_Writer/spec approve " + quote(r.res.Doc) + " --by \"…\""
+		if r.o.Repo != "" {
+			approve += " --repo " + quote(r.o.Repo)
+		}
+		r.res.Message = "spec ASDD redactada: una persona debe aprobarla (" + approve + ") y después ejecutar bf resume " + quote(r.recordPath())
 		return r.save()
 	}
 	// Al reanudar, un FTD que ya pasa su gate no se vuelve a redactar.
@@ -1108,6 +1126,7 @@ type Record struct {
 	Repo       string   `json:"repo,omitempty"`
 	Vault      string   `json:"vault,omitempty"`
 	Config     string   `json:"config,omitempty"`
+	Telemetry  string   `json:"telemetry,omitempty"`
 	Target     string   `json:"target,omitempty"`
 	Tests      []string `json:"tests,omitempty"`
 	AutoDecide bool     `json:"auto_decide,omitempty"`
@@ -1156,6 +1175,7 @@ func (r *run) save() error {
 		Repo:            r.o.Repo,
 		Vault:           r.o.Vault,
 		Config:          r.o.ConfigPath,
+		Telemetry:       r.o.Telemetry,
 		Target:          r.o.Target,
 		Tests:           r.o.Tests,
 		AutoDecide:      r.o.AutoDecide,
@@ -1167,7 +1187,7 @@ func (r *run) save() error {
 // Resume continúa una ejecución detenida (spec aprobada, aprobación HITL
 // registrada o construcción interrumpida).
 //
-// Si Options no trae repo, bóveda o directorio de trabajo, se toman del record
+// Si Options no trae repo, bóveda, telemetría o directorio de trabajo, se toman del record
 // (el directorio, de la ruta del record). La herencia del resto de parámetros
 // (config, rama destino, pruebas, --auto-decide, --max-cycles) la decide quien
 // llama, que sabe qué banderas se dieron explícitamente: ver ApplyRecordDefaults.
@@ -1184,6 +1204,9 @@ func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
 	}
 	if o.WorkDir == "" {
 		o.WorkDir = WorkDirFromRecord(recordPath)
+	}
+	if o.Telemetry == "" && rec.Telemetry != "" {
+		o.Telemetry = rec.Telemetry
 	}
 	if err := o.defaults(); err != nil {
 		return Result{}, err
@@ -1241,7 +1264,7 @@ func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
 		}
 		return r.integrate(ctx)
 	case StageSpecApproval:
-		rep, err := specwriter.Gate(rec.Doc, false)
+		rep, err := specwriter.GateForRepo(rec.Doc, false, o.Repo)
 		if err != nil {
 			return r.res, err
 		}
@@ -1314,7 +1337,7 @@ func ProjectFromRepo(repo string) string {
 
 // ApplyRecordDefaults completa o con los parámetros guardados en rec, salvo los
 // que explicit marca como dados por la persona (nombres de bandera: repo, vault,
-// workdir, config, target, test, auto-decide, max-cycles).
+// workdir, config, telemetry, target, test, auto-decide, max-cycles).
 func ApplyRecordDefaults(o *Options, rec Record, recordPath string, explicit map[string]bool) {
 	if !explicit["repo"] && rec.Repo != "" {
 		o.Repo = rec.Repo
@@ -1327,6 +1350,9 @@ func ApplyRecordDefaults(o *Options, rec Record, recordPath string, explicit map
 	}
 	if !explicit["config"] && rec.Config != "" {
 		o.ConfigPath = rec.Config
+	}
+	if !explicit["telemetry"] && rec.Telemetry != "" {
+		o.Telemetry = rec.Telemetry
 	}
 	if !explicit["target"] {
 		o.Target = rec.Target

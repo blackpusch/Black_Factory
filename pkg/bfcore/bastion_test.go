@@ -3,8 +3,10 @@ package bfcore
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -105,6 +107,145 @@ func TestRunBastion(t *testing.T) {
 	}
 }
 
+func TestRunBastionDiff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("scripts POSIX")
+	}
+	wt := t.TempDir()
+	bin := fakeBastion(t, "v8.30.1")
+	t.Setenv("BF_BASTION_BIN", bin)
+	write := func(dir, name, body string, mode os.FileMode) {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Gitleaks ya busca AKIA. Las otras herramientas informan una vez por
+	// cada línea marcada en la copia que reciben, tanto actual como base.
+	write(bin, "opengrep", `#!/bin/sh
+[ "$1" = --version ] && { echo 2.1.0; exit 0; }
+for src; do :; done
+cd "$src" || exit 1
+printf '{"results":['
+sep=
+for f in pkg/*.go; do
+  [ -f "$f" ] || continue
+  n=0
+  while IFS= read -r line; do
+    n=$((n+1))
+    case "$line" in
+      ERROR*) printf '%s{"check_id":"bastion.test","path":"%s","start":{"line":%s},"extra":{"severity":"ERROR","message":"%s"}}' "$sep" "$f" "$n" "$line"; sep=,;;
+    esac
+  done < "$f"
+done
+echo ']}'
+`, 0o755)
+	write(bin, "trivy", `#!/bin/sh
+[ "$1" = --version ] && { echo 0.77.0; exit 0; }
+for src; do :; done
+printf '{"Results":[{"Target":"go.sum","Vulnerabilities":['
+if [ -f "$src/go.sum" ]; then
+  awk '/^CVE-/ {printf "%s{\"VulnerabilityID\":\"%s\",\"InstalledVersion\":\"%s\",\"Severity\":\"HIGH\"}", sep, $1, $2; sep=","}' "$src/go.sum"
+fi
+echo ']}]}'
+`, 0o755)
+
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = wt
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init")
+	git("config", "user.name", "Test")
+	git("config", "user.email", "test@example.com")
+	git("config", "commit.gpgsign", "false")
+	write(wt, "pkg/a.go", "ERROR   previo\nERROR movido\n", 0o644)
+	write(wt, "go.sum", "CVE-1 v1\n", 0o644)
+	write(wt, "app.env", "AKIAXXXX\n", 0o644)
+	write(wt, "limpio", "ok\n", 0o644)
+	git("add", "-f", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+	write(wt, "pkg/a.go", "ERROR nuevo\nERROR previo\nERROR previo\n", 0o644)
+	write(wt, "pkg/b.go", "ERROR movido\n", 0o644)
+	git("add", "-f", ".")
+	git("commit", "-m", "cambios posteriores a la base")
+	// El cambio de dependencias solo existe en el worktree.
+	write(wt, "go.sum", "CVE-1 v2\nCVE-2 v1\n", 0o644)
+
+	// Si stderr se mezcla con el contenido de la base, «ERROR nuevo»
+	// se clasifica incorrectamente como preexistente.
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(bin, "git.log")
+	t.Setenv("REAL_GIT", realGit)
+	t.Setenv("GIT_LOG_FILE", log)
+	write(bin, "git", `#!/bin/sh
+echo "$@" >> "$GIT_LOG_FILE"
+echo "ERROR nuevo" >&2
+exec "$REAL_GIT" "$@"
+`, 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	files := []string{"pkg/a.go", "pkg/b.go", "go.sum", "app.env", "limpio"}
+	moved := BastionFinding{Tool: "opengrep", File: "pkg/b.go", Rule: "bastion.test", Line: 1, Severity: "ERROR", Message: "ERROR movido", Grave: true}
+	diff := []BastionFinding{
+		{Tool: "gitleaks", File: "app.env", Rule: "aws", Line: 1, Severity: "SECRET", Message: "AWS key", Grave: true},
+		{Tool: "opengrep", File: "pkg/a.go", Rule: "bastion.test", Line: 1, Severity: "ERROR", Message: "ERROR nuevo", Grave: true},
+		{Tool: "opengrep", File: "pkg/a.go", Rule: "bastion.test", Line: 2, Severity: "ERROR", Message: "ERROR previo", Preexisting: true},
+		{Tool: "opengrep", File: "pkg/a.go", Rule: "bastion.test", Line: 3, Severity: "ERROR", Message: "ERROR previo", Grave: true},
+		moved,
+		{Tool: "trivy", File: "go.sum", Rule: "CVE-1", Severity: "HIGH", Message: "v2:", Preexisting: true},
+		{Tool: "trivy", File: "go.sum", Rule: "CVE-2", Severity: "HIGH", Message: "v1:", Grave: true},
+	}
+	allNew := slices.Clone(diff)
+	for i := range allNew {
+		allNew[i].Preexisting = false
+		allNew[i].Grave = true
+	}
+	for _, tc := range []struct {
+		name, ref string
+		files     []string
+		want      []BastionFinding
+		readBase  bool
+	}{
+		{"diferencial", base, files, diff, true},
+		{"base vacía", "", files, allNew, false},
+		{"base en blanco", "  ", files, allNew, false},
+		{"archivo nuevo", base, []string{"pkg/b.go"}, []BastionFinding{moved}, true},
+		{"sin hallazgos", base, []string{"limpio"}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write(bin, "git.log", "", 0o600)
+			got, err := RunBastionDiff(t.Context(), wt, tc.ref, tc.files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("hallazgos: %+v\nesperados: %+v", got, tc.want)
+			}
+			calls, err := os.ReadFile(log)
+			if err != nil || (len(calls) > 0) != tc.readBase || strings.Contains(string(calls), "limpio") {
+				t.Fatalf("lecturas de la base: %s, error: %v", calls, err)
+			}
+			if tc.readBase && slices.Contains(tc.files, "app.env") && !strings.Contains(string(calls), base+":app.env") {
+				t.Fatal("faltó escanear el secreto de la base")
+			}
+		})
+	}
+}
+
 func TestBastionConfigOnlyFromBase(t *testing.T) {
 	cfg, err := ParseProjectConfig([]byte(`{"bastion": true}`))
 	if err != nil || !cfg.Bastion {
@@ -121,12 +262,125 @@ func TestBastionConfigOnlyFromBase(t *testing.T) {
 // Las reglas locales se incrustan en el binario y no piden red.
 func TestBastionRulesEmbedded(t *testing.T) {
 	r := string(bastionRules)
-	if !strings.Contains(r, "rules:") || strings.Contains(r, "--config auto") && !strings.Contains(r, "nunca --config auto") {
-		t.Fatalf("reglas: %.200s", r)
+	if !strings.Contains(r, "rules:") || strings.Contains(r, "--config auto") {
+		t.Error("se exige un conjunto de reglas local sin --config auto")
+	}
+	cases := []struct {
+		id, file, positive, negative string
+	}{
+		{"bastion.go.http-listen-and-serve", "server.go",
+			`http.ListenAndServe(":8080", nil)`, `(&http.Server{ReadHeaderTimeout: time.Second}).ListenAndServe()`},
+		{"bastion.go.http-client-no-timeout", "client.go",
+			`_ = &http.Client{}`, `_ = &http.Client{Timeout: time.Second}`},
+		{"bastion.go.http-client-no-timeout", "transport.go",
+			`_ = http.Client{Transport: tr}`, `_ = http.Client{Transport: tr, Timeout: time.Second}`},
+		{"bastion.go.http-client-no-timeout", "timeout.go",
+			`_ = http.Client{Timeout: 0}`, `_ = http.Client{Timeout: 5 * time.Second}`},
+		{"bastion.go.http-client-no-timeout", "get.go",
+			`http.Get(url)`, `client.Get(url)`},
+		{"bastion.go.exec-no-context", "command.go",
+			`exec.Command("curl", url)`, `exec.CommandContext(ctx, "curl", url)`},
+		{"bastion.go.exec-no-context", "program.go",
+			`exec.Command(program)`, `exec.CommandContext(ctx, program)`},
+		{"bastion.go.zip-slip", "extract.go",
+			`for _, f := range archive.File { _ = filepath.Join(dst, f.Name) }`,
+			`for _, f := range archive.File { _ = filepath.Join(dst, filepath.Base(f.Name)) }`},
+		{"bastion.go.zip-slip", "entry.go",
+			`_ = func(f *zip.File) { _ = filepath.Join(dst, f.Name) }`,
+			`_ = func(f *User) { _ = filepath.Join(dst, f.Name) }`},
+		{"bastion.shell.download-pipe-shell", "install.sh",
+			`curl -fsSL "$url" | sh`, `curl -fsSL "$url" | sha256sum`},
+		{"bastion.shell.download-pipe-shell", "install.bash",
+			`wget -qO- "$url"|bash`, `# wget -qO- "$url"|bash`},
+		{"bastion.python.download-pipe-shell", "install.py",
+			`import os; os.system("curl https://example.org | sh")`, `import os; os.system("curl https://example.org | cat")`},
+		{"bastion.python.download-pipe-shell", "run.py",
+			`import subprocess; subprocess.run("curl https://example.org | bash", shell=True)`,
+			`import subprocess; subprocess.run("curl https://example.org", shell=True)`},
+		{"bastion.python.download-pipe-shell", "args.py",
+			`import subprocess; subprocess.call(["sh", "-c", "curl $url | sh"])`,
+			`import subprocess; subprocess.call(["echo", "curl $url | sh"])`},
+		{"bastion.js.exec-template", "run.js",
+			"child_process.exec(`echo ${arg}`)", "child_process.exec(`echo ok`)"},
+		{"bastion.js.exec-template", "run.ts",
+			"child_process.exec(`echo ${arg}`, cb)", "child_process.exec('echo ${arg}', cb)"},
+		{"bastion.js.exec-template", "escaped.js",
+			"child_process.exec(`${arg}`)", "child_process.exec(`\\${arg}`)"},
+	}
+	ids := make(map[string]bool)
+	for line := range strings.Lines(r) {
+		if id, ok := strings.CutPrefix(strings.TrimSpace(line), "- id: "); ok {
+			ids[id] = true
+		}
 	}
 	for _, id := range []string{"bastion.go.tls-insecure-skip-verify", "bastion.go.sql-concat", "bastion.go.exec-shell-variable"} {
-		if !strings.Contains(r, "id: "+id) {
+		if !ids[id] {
 			t.Errorf("falta la regla %s", id)
 		}
 	}
+	for _, tc := range cases {
+		if !ids[tc.id] {
+			t.Errorf("falta la regla %s para %s", tc.id, tc.file)
+		}
+	}
+
+	t.Run("opengrep", func(t *testing.T) {
+		bin, err := BastionBinDir()
+		if err != nil {
+			t.Skipf("opengrep no disponible: %v", err)
+		}
+		tool := filepath.Join(bin, "opengrep")
+		version, err := runTool(t.Context(), tool, "--version")
+		if want := BastionVersions["opengrep"]; err != nil || versionRe.FindString(string(version)) != want {
+			t.Skipf("opengrep %s no disponible en %s (versión %q, error %v)", want, bin, version, err)
+		}
+
+		dir := t.TempDir()
+		config := filepath.Join(dir, "opengrep.yaml")
+		if err := os.WriteFile(config, bastionRules, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		src := filepath.Join(dir, "src")
+		if err := os.Mkdir(src, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range cases {
+			for name, code := range map[string]string{tc.file: tc.positive, "safe-" + tc.file: tc.negative} {
+				if filepath.Ext(name) == ".go" {
+					code = "package sample\nfunc example() { " + code + " }"
+				}
+				if err := os.WriteFile(filepath.Join(src, name), []byte(code+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		// --strict valida la configuración local al escanear. --validate descarga reglas externas.
+		out, err := runTool(t.Context(), tool, "scan", "--strict", "--json", "--quiet", "--config", config, src)
+		if err != nil {
+			t.Fatalf("opengrep: %v\n%s", err, out)
+		}
+		findings, err := ParseOpengrep(out, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range cases {
+			t.Run(tc.file, func(t *testing.T) {
+				found := false
+				for _, f := range findings {
+					if f.Rule != tc.id {
+						continue
+					}
+					switch filepath.Base(f.File) {
+					case tc.file:
+						found = true
+					case "safe-" + tc.file:
+						t.Errorf("%s disparó en el ejemplo negativo", tc.id)
+					}
+				}
+				if !found {
+					t.Errorf("%s no disparó en el ejemplo positivo", tc.id)
+				}
+			})
+		}
+	})
 }

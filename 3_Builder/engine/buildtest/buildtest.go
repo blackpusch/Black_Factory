@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	brain "blackfactory/brain"
 	builder "blackfactory/builder"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 	specwriter "blackfactory/specwriter"
 	ring "gengiswap/ring"
 )
@@ -76,7 +76,7 @@ func New(t *testing.T, o Options) *Build {
 	b := &Build{opts: o}
 	base := t.TempDir()
 	b.Vault = filepath.Join(base, "vault")
-	if err := brain.InitVault(b.Vault, schemasDir()); err != nil {
+	if err := bfcore.InitVault(b.Vault, schemasDir()); err != nil {
 		t.Fatal(err)
 	}
 	b.Repo = filepath.Join(base, "app")

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	brain "blackfactory/brain"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 	specwriter "blackfactory/specwriter"
 )
 
@@ -50,7 +50,7 @@ func RecordIntegration(taskDir, target, mergeCommit string, projectTests []Check
 	if len(tests) == 0 {
 		line = fmt.Sprintf("- Integrada en %s con el commit %s %s", target, short, marker)
 	}
-	if g4 := brain.ScanG4("evidencia", line); len(g4) > 0 {
+	if g4 := bfcore.ScanG4("evidencia", line); len(g4) > 0 {
 		return fmt.Errorf("la evidencia de integración contiene datos sensibles (G4: %s)", g4[0].Message)
 	}
 	lines := insertIntoSection(strings.Split(doc, "\n"), "## Evidence", []string{line})

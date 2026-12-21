@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	approver "blackfactory/approver"
 	builder "blackfactory/builder"
 	"blackfactory/builder/buildtest"
+	bfcore "blackfactory/pkg/bfcore"
 	reviewers "blackfactory/reviewers"
 )
 
@@ -32,6 +35,7 @@ type opts struct {
 	extra     map[string]string // commit manual posterior al anillo (p. ej. fuera de alcance)
 	zones     string            // filas extra de risk_zones.md
 	reports   map[string]string
+	irisDir   string // captura que se copia a la tarea antes de la revisión
 }
 
 // pipeline construye una tarea real (3_Builder + gengis + evidencia), genera
@@ -54,6 +58,11 @@ func pipeline(t *testing.T, o opts) (task, wt string) {
 		rz := filepath.Join(b.Vault, "wiki", "risk_zones.md")
 		raw, _ := os.ReadFile(rz)
 		os.WriteFile(rz, []byte(strings.Replace(string(raw), "| `RZ-001`", strings.TrimRight(o.zones, "\n")+"\n| `RZ-001`", 1)), 0o644)
+	}
+	if o.irisDir != "" {
+		if err := os.CopyFS(filepath.Join(b.TaskDir, "iris"), os.DirFS(o.irisDir)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	p, err := reviewers.Packet(b.TaskDir, b.Vault, now)
 	if err != nil {
@@ -121,6 +130,104 @@ func TestGateBCSXGuard(t *testing.T) {
 		if !containsStr(reasons, reason) || len(notes) != 0 {
 			t.Errorf("nivel %s: motivos %q, notas %q", level, reasons, notes)
 		}
+	}
+}
+
+func TestGateBastionPreexisting(t *testing.T) {
+	t.Parallel()
+	p := reviewers.PacketInfo{Level: reviewers.LevelB, BastionScanned: true, Bastion: []bfcore.BastionFinding{
+		{Tool: "opengrep", Rule: "bastion.test", File: "a.go", Line: 4, Severity: "ERROR", Preexisting: true},
+	}}
+	const note = "BASTION (preexistente, error): opengrep bastion.test en a.go:4"
+	route, reasons, notes := BenchRoute(p)
+	if route != RouteFast || len(reasons) != 0 || len(notes) != 1 || notes[0] != note {
+		t.Errorf("hallazgo previo: ruta %s, motivos %q, notas %q", route, reasons, notes)
+	}
+
+	// Grave tiene prioridad incluso si el secreto llega marcado como preexistente.
+	p.Bastion = append(p.Bastion, bfcore.BastionFinding{
+		Tool: "gitleaks", Rule: "aws", File: "app.env", Line: 3, Severity: "SECRET", Grave: true, Preexisting: true,
+	})
+	route, reasons, notes = BenchRoute(p)
+	const reason = "BASTION, hallazgos graves de seguridad: gitleaks aws en app.env:3"
+	if route != RouteHITL || !containsStr(reasons, reason) || len(notes) != 1 || notes[0] != note {
+		t.Errorf("con secreto grave: ruta %s, motivos %q, notas %q", route, reasons, notes)
+	}
+}
+
+// El paquete y el recálculo del gate deben comparar con el mismo BaseCommit.
+func TestGateBastionEndToEndDiff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("scripts POSIX")
+	}
+	bin := t.TempDir()
+	tool := func(name, body string) {
+		t.Helper()
+		script := "#!/bin/sh\nset -eu\n" +
+			"if [ \"$1\" = --version ]; then echo " + bfcore.BastionVersions[name] + "; exit 0; fi\n" + body
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tool("gitleaks", `src=$2
+while [ "$1" != --report-path ]; do shift; done
+if grep -q 'secreto' "$src/src/a.txt"; then
+  echo '[{"RuleID":"test","File":"src/a.txt","StartLine":1}]' > "$2"
+else
+  echo '[]' > "$2"
+fi
+`)
+	tool("opengrep", `for src; do :; done
+if grep -q 'error' "$src/src/a.txt"; then
+  echo '{"results":[{"check_id":"bastion.test","path":"src/a.txt","start":{"line":1},"extra":{"severity":"ERROR","message":"fallo"}}]}'
+else
+  echo '{"results":[]}'
+fi
+`)
+	tool("trivy", `for src; do :; done
+if grep -q 'alto' "$src/src/a.txt"; then
+  echo '{"Results":[{"Target":"src/a.txt","Misconfigurations":[{"ID":"CFG-1","Severity":"HIGH"}]}]}'
+else
+  echo '{"Results":[]}'
+fi
+`)
+	t.Setenv("BF_BASTION_BIN", bin)
+
+	const highNote = "BASTION (preexistente, high): trivy CFG-1 en src/a.txt"
+	const errorNote = "BASTION (preexistente, error): opengrep bastion.test en src/a.txt:1"
+	for _, tc := range []struct {
+		name, base, current, route, grave string
+		notes                             []string
+	}{
+		{"solo previos", "alto error", "alto error", RouteFast, "", []string{highNote, errorNote}},
+		{"error nuevo", "alto", "alto error", RouteHITL, "opengrep bastion.test en src/a.txt:1", []string{highNote}},
+		{"alto nuevo", "error", "alto error", RouteHITL, "trivy CFG-1 en src/a.txt", []string{errorNote}},
+		{"secreto previo", "secreto", "secreto", RouteHITL, "gitleaks test en src/a.txt:1", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, _ := pipeline(t, opts{
+				initFiles: map[string]string{".blackfactory.json": `{"bastion":true}`, "src/a.txt": tc.base + "\n"},
+				files:     map[string]string{"src/a.txt": tc.current + "\ncambio\n", "src/b.txt": "nuevo\n"},
+				covers:    []string{"src/"},
+				// HEAD^ ya contiene los hallazgos nuevos de la tarea.
+				extra: map[string]string{"src/b.txt": "otro cambio\n"},
+			})
+			r, err := Check(task, nil, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Route != tc.route || len(r.SoftNotes) != len(tc.notes) {
+				t.Fatalf("ruta %s, motivos %q, notas %q", r.Route, r.Reasons, r.SoftNotes)
+			}
+			for _, note := range tc.notes {
+				if !containsStr(r.SoftNotes, note) {
+					t.Errorf("falta %q en %q", note, r.SoftNotes)
+				}
+			}
+			if tc.grave != "" && !containsStr(r.Reasons, "BASTION, hallazgos graves de seguridad: "+tc.grave) {
+				t.Errorf("falta el motivo de HITL por %q en %q", tc.grave, r.Reasons)
+			}
+		})
 	}
 }
 
@@ -515,6 +622,66 @@ func TestForcedAndApproval(t *testing.T) {
 	os.WriteFile(filepath.Join(wt, "src", "a.go"), []byte("package a // cambio\n"), 0o644)
 	if _, err := GetStatus(task); err == nil {
 		t.Fatal("tras cambiar el worktree la compuerta no vale")
+	}
+}
+
+func TestCheckRejectsMissingIrisAfterReview(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, opts{
+		files:   map[string]string{"src/menu.tscn": "[gd_scene format=3]\n"},
+		covers:  []string{"src/"},
+		irisDir: "../../IRIS/optics/testdata/ink_720",
+	})
+	var packet reviewers.PacketInfo
+	if err := readJSON(filepath.Join(task, "review", "packet.json"), &packet); err != nil {
+		t.Fatal(err)
+	}
+	if !packet.UI || !slices.Contains(packet.Required, reviewers.RoleUX) || !slices.Contains(packet.Required, reviewers.RoleUI) || len(packet.Iris) != 1 {
+		t.Fatalf("paquete de escena incompleto: UI=%v, revisores=%v, capturas=%d", packet.UI, packet.Required, len(packet.Iris))
+	}
+	if _, err := Check(task, nil, now); err != nil {
+		t.Fatalf("la escena revisada debe pasar con su captura: %v", err)
+	}
+	// El código y el paquete revisado siguen intactos, pero falta la captura original.
+	if err := os.Rename(filepath.Join(task, "iris"), filepath.Join(task, "iris-previa")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Check(task, nil, now); err == nil || !strings.Contains(err.Error(), "packet.json no coincide") {
+		t.Fatalf("Check aceptó la retirada de la captura o falló por otro motivo: %v", err)
+	}
+}
+
+func TestCheckRejectsAlteredIris(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, opts{
+		files:   map[string]string{"src/a.go": "package a\n"},
+		covers:  []string{"src/"},
+		irisDir: "../../IRIS/optics/testdata/ink_720",
+	})
+	if _, err := Check(task, nil, now); err != nil {
+		t.Fatalf("paquete original con IRIS: %v", err)
+	}
+	path := filepath.Join(task, "review", "packet.json")
+	var original reviewers.PacketInfo
+	if err := readJSON(path, &original); err != nil {
+		t.Fatal(err)
+	}
+	if len(original.Iris) != 1 {
+		t.Fatalf("se esperaba una captura en packet.json, hay %d", len(original.Iris))
+	}
+
+	// Solo cambia una medida. El ID del paquete y la captura siguen intactos.
+	altered := original
+	altered.Iris = slices.Clone(original.Iris)
+	altered.Iris[0].Grid.OnGrid++
+	if err := writeJSON(path, altered); err != nil {
+		t.Fatal(err)
+	}
+	if samePacket(original, altered) {
+		t.Error("samePacket ignoró el cambio en la retícula de IRIS")
+	}
+	if _, err := Check(task, nil, now); err == nil || !strings.Contains(err.Error(), "packet.json no coincide") {
+		t.Fatalf("Check debía rechazar el paquete alterado por discrepancia con el estado real, obtuvo %v", err)
 	}
 }
 

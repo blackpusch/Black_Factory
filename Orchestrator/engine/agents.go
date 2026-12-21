@@ -410,6 +410,17 @@ func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error
 			workDir = tmpDir
 			cmdReq.WorkDir = workDir
 		}
+		// Un SIGKILL puede dejar temporales de una invocación anterior.
+		orphans, _ := filepath.Glob(filepath.Join(workDir, ".bf-prompt-*.tmp"))
+		for _, path := range orphans {
+			// Si workDir contiene comodines, nunca borrar en otro directorio.
+			if filepath.Dir(path) != filepath.Clean(workDir) {
+				continue
+			}
+			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+				_ = os.Remove(path)
+			}
+		}
 		pf, perr := os.CreateTemp(workDir, ".bf-prompt-*.tmp")
 		if perr != nil {
 			return AgentResult{}, fmt.Errorf("%s (%s): creando archivo temporal de prompt: %w", a.Name(), req.Role, perr)
@@ -440,6 +451,9 @@ func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error
 	runErr := cmd.Run()
 	res := AgentResult{Duration: time.Since(start)}
 	text, usage, provErr := parseOutput(a.Provider, out.String())
+	if usage.Model == "" && a.Model != "" {
+		usage.Model = a.Model
+	}
 	res.Output, res.Usage = text, usage
 	if ctx.Err() == nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
 		return res, fmt.Errorf("%s (%s): %w tras %s", a.Name(), req.Role, ErrTimeout, timeout)

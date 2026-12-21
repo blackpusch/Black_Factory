@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	brain "blackfactory/brain"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 )
 
 // StatusPromoted marca un FTD promovido a spec ASDD: ya no se construye desde él.
@@ -50,7 +50,7 @@ func Promote(o PromoteOptions) (PromoteResult, error) {
 	if err != nil {
 		return res, err
 	}
-	ftd, err := brain.ParseDocument(filepath.Base(o.FTDPath), string(ftdRaw))
+	ftd, err := bfcore.ParseDocument(filepath.Base(o.FTDPath), string(ftdRaw))
 	if err != nil {
 		return res, err
 	}
@@ -90,7 +90,7 @@ func Promote(o PromoteOptions) (PromoteResult, error) {
 	// Reanudación: una promoción interrumpida deja la spec de este mismo FTD.
 	resumeSpec := false
 	if raw, err := os.ReadFile(specPath); err == nil {
-		d, perr := brain.ParseDocument(filepath.Base(specPath), string(raw))
+		d, perr := bfcore.ParseDocument(filepath.Base(specPath), string(raw))
 		from := ""
 		if perr == nil {
 			from = strings.Trim(d.Meta.Extra["promoted_from"], `"`)
@@ -193,7 +193,7 @@ func promoteWorkItem(o PromoteOptions, wi intake.WorkItem, what, dep, project, s
 
 // createPromotedSpec crea la spec con el WorkItem ya promovido y le añade,
 // citado, el material del FTD.
-func createPromotedSpec(o PromoteOptions, ftd brain.Document, ftdRaw []byte, vault, project, abs, prior string, tasks []Task) (string, error) {
+func createPromotedSpec(o PromoteOptions, ftd bfcore.Document, ftdRaw []byte, vault, project, abs, prior string, tasks []Task) (string, error) {
 	spec, err := New(NewOptions{WorkItemPath: o.WorkItemPath, Vault: vault, Project: project,
 		Author: ftd.Meta.Extra["author"], Branch: ftd.Meta.Extra["branch"], Now: o.Now})
 	if err != nil {

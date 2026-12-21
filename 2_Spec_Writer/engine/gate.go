@@ -1,8 +1,12 @@
 package specwriter
 
 import (
+	"bytes"
+	"crypto/ecdsa"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	brain "blackfactory/brain"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 )
 
 // Issue es un incumplimiento del gate.
@@ -51,21 +55,52 @@ var (
 // Gate comprueba un documento FTD o spec. Con contentOnly, una spec se evalúa
 // solo por contenido (lista para aprobar); sin él, además debe estar aprobada.
 func Gate(path string, contentOnly bool) (Report, error) {
+	return GateForRepo(path, contentOnly, "")
+}
+
+// GateForRepo exige además la firma de la spec si HEAD declara approver_keys.
+// El gate de contenido, los FTD y los planes no requieren aprobación firmada.
+func GateForRepo(path string, contentOnly bool, repo string) (Report, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return Report{}, err
 	}
-	doc, err := brain.ParseDocument(filepath.Base(path), string(raw))
+	doc, err := bfcore.ParseDocument(filepath.Base(path), string(raw))
 	if err != nil {
 		return Report{}, err
 	}
+	r := gateDocument(path, contentOnly, doc)
+	if !r.OK || contentOnly || r.Type != TypeSpec {
+		return r, nil
+	}
+	keys, err := ApproverKeys(repo)
+	if err != nil {
+		return Report{}, err
+	}
+	if len(keys) > 0 {
+		ex := doc.Meta.Extra
+		// gateDocument ya comprobó approval_hash contra este mismo cuerpo.
+		msg := approvalMessage(doc.Meta.ID, strings.TrimSpace(ex["approval_hash"]))
+		id, err := signingKeyID(keys, msg, ex["approval_sig"])
+		if err == nil && id != ex["approval_key_id"] {
+			err = fmt.Errorf("approval_key_id no coincide con la llave que firmó la spec")
+		}
+		if err != nil {
+			r.OK = false
+			r.Issues = append(r.Issues, Issue{Section: "approval_sig", Message: err.Error()})
+		}
+	}
+	return r, nil
+}
+
+func gateDocument(path string, contentOnly bool, doc bfcore.Document) Report {
 	r := Report{Path: path, Type: doc.Meta.Type, Status: doc.Meta.Status}
 	add := func(sec, msg string) { r.Issues = append(r.Issues, Issue{Section: sec, Message: msg}) }
 
-	for _, v := range brain.ValidateDocumentMeta(doc) {
+	for _, v := range bfcore.ValidateDocumentMeta(doc) {
 		r.Issues = append(r.Issues, Issue{Line: v.Line, Message: v.Message})
 	}
-	for _, g := range brain.ScanG4(filepath.Base(path), doc.Raw) {
+	for _, g := range bfcore.ScanG4(filepath.Base(path), doc.Raw) {
 		r.Issues = append(r.Issues, Issue{Line: g.Line, Message: g.Message})
 	}
 	for _, l := range doc.Links {
@@ -174,39 +209,139 @@ func Gate(path string, contentOnly bool) (Report, error) {
 		add("type", fmt.Sprintf("type=%q; se esperaba %s, %s o %s", doc.Meta.Type, TypeFTD, TypeSpec, TypePlan))
 	}
 	r.OK = len(r.Issues) == 0
-	return r, nil
+	return r
+}
+
+// Signer devuelve la firma ECDSA P-256 del mensaje (SHA-256, DER en base64).
+type Signer func(msg []byte) (string, error)
+
+// ApproverKeys lee las llaves de HEAD. Sin repositorio se conserva la aprobación clásica.
+func ApproverKeys(repo string) ([]string, error) {
+	if repo == "" {
+		return nil, nil
+	}
+	cfg, err := bfcore.LoadProjectConfigFromGit(repo, "HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("llaves de aprobación de .blackfactory.json en HEAD: %w", err)
+	}
+	return cfg.ApproverKeys, nil
+}
+
+// El orden y los nombres de estos campos forman parte del mensaje de bf-llave.
+func approvalMessage(id, hash string) []byte {
+	msg, _ := json.Marshal(struct {
+		Formato string `json:"formato"`
+		ID      string `json:"id"`
+		Hash    string `json:"approval_hash"`
+	}{"bf-spec-approval-v1", id, hash})
+	return msg
+}
+
+func signingKeyID(keys []string, msg []byte, signature string) (string, error) {
+	if signature == "" {
+		return "", fmt.Errorf("falta approval_sig (el repositorio declara approver_keys)")
+	}
+	// DecodeString tolera saltos de línea que no se conservan en el frontmatter.
+	if strings.ContainsAny(signature, "\r\n") {
+		return "", fmt.Errorf("approval_sig debe estar en una sola línea")
+	}
+	sig, err := base64.StdEncoding.DecodeString(signature)
+	if err != nil {
+		return "", fmt.Errorf("firma ilegible: %w", err)
+	}
+	hash := sha256.Sum256(msg)
+	for _, key := range keys {
+		pub, err := bfcore.ParseApproverKey(key)
+		if err != nil {
+			return "", err
+		}
+		if ecdsa.VerifyASN1(pub, hash[:], sig) {
+			return bfcore.ApproverKeyID(key), nil
+		}
+	}
+	return "", fmt.Errorf("la firma de la spec no es válida con ninguna llave de approver_keys")
 }
 
 // Approve registra la aprobación humana de una spec que supera el gate de contenido.
 func Approve(path, by string, now time.Time) error {
+	return ApproveSigned(path, by, now, "", nil)
+}
+
+// ApproveSigned verifica la firma antes de guardar la aprobación si HEAD
+// declara approver_keys. Sin llaves no se invoca al firmante.
+func ApproveSigned(path, by string, now time.Time, repo string, sign Signer) error {
+	return ApproveWithConfirmation(path, by, repo, func() time.Time { return now }, sign, nil)
+}
+
+// ApproveWithConfirmation usa una sola lectura de HEAD para elegir la confirmación
+// y verificar la firma. Sin llaves, confirm permite a la CLI pedir la aprobación escrita.
+func ApproveWithConfirmation(path, by, repo string, clock func() time.Time, sign Signer, confirm func() error) error {
 	if strings.TrimSpace(by) == "" {
 		return fmt.Errorf("--by es obligatorio (nombre de la persona que aprueba)")
 	}
-	r, err := Gate(path, true)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
+	doc, err := bfcore.ParseDocument(filepath.Base(path), string(raw))
+	if err != nil {
+		return err
+	}
+	r := gateDocument(path, true, doc)
 	if r.Type != TypeSpec {
 		return fmt.Errorf("solo se aprueban specs ASDD (type=%s)", r.Type)
 	}
 	if !r.OK {
 		return fmt.Errorf("la spec no supera el gate de contenido: %s", r.Issues[0])
 	}
-	raw, err := os.ReadFile(path)
+	keys, err := ApproverKeys(repo)
 	if err != nil {
 		return err
 	}
-	doc, err := brain.ParseDocument(filepath.Base(path), string(raw))
-	if err != nil {
-		return err
+	if len(keys) == 0 && confirm != nil {
+		if err := confirm(); err != nil {
+			return err
+		}
 	}
-	out, err := intake.SetFrontmatter(string(raw), []string{"status", "approved_by", "approved_at", "approval_hash", "updated_at"}, map[string]string{
+	now := clock()
+	hash := BodyHash(doc.Body)
+	fields := []string{"status", "approved_by", "approved_at", "approval_hash", "updated_at"}
+	values := map[string]string{
 		"status":        StatusApproved,
-		"approval_hash": intake.Quote(BodyHash(doc.Body)),
+		"approval_hash": intake.Quote(hash),
 		"approved_by":   intake.Quote(by),
 		"approved_at":   intake.Quote(now.Format(time.RFC3339)),
 		"updated_at":    intake.Quote(now.Format("2006-01-02")),
-	})
+	}
+	if len(keys) > 0 {
+		if sign == nil {
+			return fmt.Errorf("el repositorio declara approver_keys y falta el firmante")
+		}
+		msg := approvalMessage(doc.Meta.ID, hash)
+		sig, err := sign(bytes.Clone(msg))
+		if err != nil {
+			return fmt.Errorf("firma de la spec: %w", err)
+		}
+		sig = strings.TrimSpace(sig)
+		id, err := signingKeyID(keys, msg, sig)
+		if err != nil {
+			return err
+		}
+		fields = append(fields, "approval_sig", "approval_key_id")
+		values["approval_sig"] = intake.Quote(sig)
+		values["approval_key_id"] = intake.Quote(id)
+	}
+	if len(keys) > 0 || confirm != nil {
+		// No sobrescribir cambios hechos mientras se esperaba la confirmación.
+		current, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(current, raw) {
+			return fmt.Errorf("la spec cambió durante la aprobación: vuelve a aprobarla")
+		}
+	}
+	out, err := intake.SetFrontmatter(string(raw), fields, values)
 	if err != nil {
 		return err
 	}
