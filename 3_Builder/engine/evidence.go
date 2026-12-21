@@ -8,8 +8,8 @@ import (
 	"regexp"
 	"strings"
 
-	brain "blackfactory/brain"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 	specwriter "blackfactory/specwriter"
 	ring "gengiswap/ring"
 )
@@ -237,7 +237,7 @@ func Evidence(taskDir string) (EvidenceResult, error) {
 	if len(evidence) == 0 {
 		return res, nil
 	}
-	if g4 := brain.ScanG4("evidencia", strings.Join(evidence, "\n")); len(g4) > 0 {
+	if g4 := bfcore.ScanG4("evidencia", strings.Join(evidence, "\n")); len(g4) > 0 {
 		return res, fmt.Errorf("la evidencia contiene datos sensibles (G4: %s); revisa los comandos de verificación de los chunks", g4[0].Message)
 	}
 	out := insertIntoSection(lines, "## Evidence", evidence)

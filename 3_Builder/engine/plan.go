@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	brain "blackfactory/brain"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 	specwriter "blackfactory/specwriter"
 )
 
@@ -29,12 +29,12 @@ func gateOK(path string) (specwriter.Report, error) {
 	return r, nil
 }
 
-func readDoc(path string) (brain.Document, error) {
+func readDoc(path string) (bfcore.Document, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return brain.Document{}, err
+		return bfcore.Document{}, err
 	}
-	return brain.ParseDocument(filepath.Base(path), string(raw))
+	return bfcore.ParseDocument(filepath.Base(path), string(raw))
 }
 
 // Plan crea el plan ASDD (<proyecto>/plans/<slug>.md) de una spec aprobada.

@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	brain "blackfactory/brain"
 	intake "blackfactory/intake"
 	bfcore "blackfactory/pkg/bfcore"
 	specwriter "blackfactory/specwriter"
@@ -47,7 +46,7 @@ func newRepo(t *testing.T) string {
 func newVault(t *testing.T) string {
 	t.Helper()
 	v := filepath.Join(t.TempDir(), "vault")
-	if err := brain.InitVault(v, filepath.Join("..", "..", "0_Brain", "schemas")); err != nil {
+	if err := bfcore.InitVault(v, filepath.Join("..", "..", "0_Brain", "schemas")); err != nil {
 		t.Fatal(err)
 	}
 	return v
@@ -226,7 +225,7 @@ func TestFTD_TaskReadyGengisEvidence_EndToEnd(t *testing.T) {
 	if after, _ := os.ReadFile(doc); string(after) != s {
 		t.Fatal("segunda ejecución no debe modificar el documento")
 	}
-	if rep, _ := brain.ValidateVault(vault); !rep.OK {
+	if rep, _ := bfcore.ValidateVault(vault); !rep.OK {
 		t.Fatalf("la bóveda debe seguir válida: %+v", rep.Issues)
 	}
 }
@@ -267,7 +266,7 @@ func TestASDD_PlanRequiresApprovedSpecAndStaysBound(t *testing.T) {
 	if r, _ := specwriter.Gate(plan, false); !r.OK {
 		t.Fatalf("plan completo debe pasar: %+v", r.Issues)
 	}
-	if rep, _ := brain.ValidateVault(vault); !rep.OK {
+	if rep, _ := bfcore.ValidateVault(vault); !rep.OK {
 		t.Fatalf("bóveda inválida con el plan: %+v", rep.Issues)
 	}
 	// Si la spec cambia tras aprobarse, build task se niega.

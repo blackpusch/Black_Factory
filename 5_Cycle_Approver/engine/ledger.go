@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	brain "blackfactory/brain"
+	bfcore "blackfactory/pkg/bfcore"
 )
 
 // Resultados de un hallazgo (los registra el autor con cycle outcome).
@@ -299,7 +299,7 @@ func RecordOutcome(taskDir, id, outcome, evidence string, now time.Time) (Ledger
 	if strings.ContainsAny(evidence, "\r\n") || len([]rune(evidence)) > MaxEvidence {
 		return LedgerItem{}, fmt.Errorf("la evidencia debe ser una sola línea de como máximo %d caracteres", MaxEvidence)
 	}
-	if g4 := brain.ScanG4("evidencia", evidence); len(g4) > 0 {
+	if g4 := bfcore.ScanG4("evidencia", evidence); len(g4) > 0 {
 		return LedgerItem{}, fmt.Errorf("la evidencia contiene datos sensibles (G4): %s", g4[0].Message)
 	}
 	unlock, err := lockTask(taskDir)

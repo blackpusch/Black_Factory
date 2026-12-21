@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	brain "blackfactory/brain"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 )
 
 var fixed = time.Date(2026, 11, 26, 16, 0, 0, 0, time.UTC)
@@ -32,7 +32,7 @@ func testEnv(stdin string, tty bool) (env, *bytes.Buffer, *bytes.Buffer) {
 func asddSpecReady(t *testing.T) string {
 	t.Helper()
 	vault := filepath.Join(t.TempDir(), "vault")
-	if err := brain.InitVault(vault, filepath.Join("..", "..", "..", "..", "0_Brain", "schemas")); err != nil {
+	if err := bfcore.InitVault(vault, filepath.Join("..", "..", "..", "..", "0_Brain", "schemas")); err != nil {
 		t.Fatal(err)
 	}
 	wi, _ := intake.New(intake.NewOptions{Dir: t.TempDir(), Title: "Export por organización", Request: "Permite exportar pedidos por organización", Source: "cli", Now: fixed})

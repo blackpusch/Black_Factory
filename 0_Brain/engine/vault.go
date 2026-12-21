@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"blackfactory/pkg/bfcore"
 )
 
 var (
@@ -181,75 +183,7 @@ func sha256Hex(s string) string {
 // InitVault inicializa la estructura base de una boveda OKF desde schemasDir sin
 // sobrescribir documentos existentes.
 func InitVault(vaultRoot string, schemasDir string) error {
-	if strings.TrimSpace(vaultRoot) == "" {
-		return errors.New("ruta de boveda vacia")
-	}
-	if strings.TrimSpace(schemasDir) == "" {
-		return errors.New("ruta de esquemas vacia")
-	}
-
-	absVault, err := filepath.Abs(vaultRoot)
-	if err != nil {
-		return err
-	}
-	absSchemas, err := filepath.Abs(schemasDir)
-	if err != nil {
-		return err
-	}
-	sInfo, err := os.Stat(absSchemas)
-	if err != nil || !sInfo.IsDir() {
-		return fmt.Errorf("directorio de esquemas invalido %s", absSchemas)
-	}
-
-	for _, sub := range []string{"", "adr", "wiki", "projects", "_proposals", ".index"} {
-		dir := filepath.Join(absVault, sub)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("creando directorio %s: %w", dir, err)
-		}
-	}
-
-	today := time.Now().Format("2006-01-02")
-	templates := []struct {
-		src string
-		dst string
-	}{
-		{"AGENTS.template.md", "AGENTS.md"},
-		{"index.template.md", "index.md"},
-		{"constitution.template.md", "constitution.md"},
-		{"risk_zones.template.md", "wiki/risk_zones.md"},
-	}
-
-	for _, tpl := range templates {
-		dstAbs := filepath.Join(absVault, filepath.FromSlash(tpl.dst))
-		if _, err := os.Stat(dstAbs); err == nil {
-			continue // nunca sobrescribir documentos existentes
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-
-		srcAbs := filepath.Join(absSchemas, tpl.src)
-		raw, err := os.ReadFile(srcAbs)
-		if err != nil {
-			return fmt.Errorf("leyendo plantilla %s: %w", srcAbs, err)
-		}
-		rendered := strings.Replace(string(raw), `updated_at: "YYYY-MM-DD"`, fmt.Sprintf(`updated_at: %q`, today), 1)
-		if err := writeFileAtomic(dstAbs, []byte(rendered)); err != nil {
-			return fmt.Errorf("escribiendo %s: %w", dstAbs, err)
-		}
-	}
-
-	logAbs := filepath.Join(absVault, "log.md")
-	if _, err := os.Stat(logAbs); errors.Is(err, os.ErrNotExist) {
-		initLog := fmt.Sprintf("# Bitácora Operativa de `0_Brain`\n\nRegistro *append-only* de inicialización y cambios aplicados.\n\n- [%s] [INIT] Bóveda inicializada desde esquemas OKF.\n",
-			time.Now().Format("2006-01-02 15:04:05"))
-		if err := writeFileAtomic(logAbs, []byte(initLog)); err != nil {
-			return fmt.Errorf("creando log.md: %w", err)
-		}
-	} else if err != nil {
-		return err
-	}
-
-	return nil
+	return bfcore.InitVault(vaultRoot, schemasDir)
 }
 
 // ProposeUpdate crea una propuesta estructurada BrainPatch en _proposals/ sin mutar
@@ -1501,33 +1435,7 @@ func maxBacktickRun(s string) int {
 }
 
 func writeFileAtomic(dstPath string, data []byte) error {
-	dir := filepath.Dir(dstPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".brain-write-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := replaceFileAtomic(tmpPath, dstPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return bfcore.WriteVaultFileAtomic(dstPath, data)
 }
 
 func appendVaultLog(logPath, line string) error {

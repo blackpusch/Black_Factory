@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"strings"
 
-	brain "blackfactory/brain"
 	bfcore "blackfactory/pkg/bfcore"
 )
 
@@ -91,7 +90,7 @@ func Load(path string) (WorkItem, error) {
 
 // Parse convierte el contenido de un WorkItem en su vista tipada.
 func Parse(path, content string) (WorkItem, error) {
-	doc, err := brain.ParseDocument(filepath.Base(path), content)
+	doc, err := bfcore.ParseDocument(filepath.Base(path), content)
 	if err != nil {
 		return WorkItem{}, err
 	}
@@ -221,7 +220,7 @@ func ValidateInput(wi WorkItem) []Issue {
 		out = append(out, Issue{Field: "authorizes_change", Message: "valor no permitido o vacío (yes | no | unclear): " + wi.AuthorizesChange})
 	}
 
-	for _, g := range brain.ScanG4(filepath.Base(wi.Path), wi.Raw) {
+	for _, g := range bfcore.ScanG4(filepath.Base(wi.Path), wi.Raw) {
 		out = append(out, Issue{Line: g.Line, Message: g.Message})
 	}
 	return out
@@ -233,7 +232,7 @@ func isLane(l string) bool {
 
 // listField devuelve una lista del frontmatter con sus elementos intactos
 // (una ruta puede contener comas); si el valor no era una lista, lo separa.
-func listField(fm brain.Frontmatter, key string) []string {
+func listField(fm bfcore.Frontmatter, key string) []string {
 	if items, ok := fm.ExtraLists[key]; ok {
 		var out []string
 		for _, it := range items {

@@ -1,7 +1,14 @@
 # pkg/bfcore (Shared SQLite-Free Core Primitives)
 
 ## Overview
-Shared pure-Go (`CGO_ENABLED=0`) security, path hygiene, normalized file hashing, FTD Option `5B` scope evaluation, read-only `0_Brain` subprocess transport, OS kernel file locking, and ancestor-chain reparse-point verification package (`blackfactory/pkg/bfcore`) consumed by `0_Brain/engine`, `1_Intake/engine`, and `2_Spec_Writer/engine`. Permits only `golang.org/x/sys` with zero SQLite dependencies.
+The pure-Go package `blackfactory/pkg/bfcore` supports OKF documents and vaults, security checks, path hygiene, normalized file hashing, FTD Option `5B` scope evaluation, read-only `0_Brain` subprocess transport, OS file locking, and ancestor-chain reparse-point checks. It builds with `CGO_ENABLED=0` and uses only the standard library and `golang.org/x/sys`, with zero SQLite dependencies.
+
+## Open Knowledge Format (OKF)
+These functions work directly with Markdown and the filesystem. Brain reexports the OKF types and errors and delegates to this package. Indexing and search stay in `0_Brain/engine`.
+
+- **Documents and links** (`okf_frontmatter.go`). `ParseDocument` parses text and `ParseFile` reads a file. Both return a `Document` with flat YAML `Frontmatter`, body text and relative `Link` values. `NormalizeMarkdownContent` removes the initial BOM and normalizes line endings. `NormalizeRelPath` cleans paths and uses forward slashes. `ExtractRelativeLinks` preserves source line numbers and skips images, inline code and fenced blocks. Missing frontmatter sets `HasFrontmatter` to false. Check malformed headers with `errors.Is(err, ErrMalformedFrontmatter)`.
+- **Vaults** (`okf_validator.go`). `InitVault(vaultRoot, schemasDir)` creates missing documents from templates and preserves existing files. `ListVaultMarkdownFiles` and `LoadVaultDocs` visit Markdown in relative path order, skipping hidden directories. `ValidateDocumentMeta` requires `id`, `title`, `type` and `status`. `ValidateVault` checks core files, metadata, unique IDs, internal links and G4 rules. Inspect `ValidationReport.OK` and its sorted `ValidationIssue` entries by `IssueCode`. `IsOptionalFrontmatterFile` identifies root files that may omit the header. `ScanG4` reports the file and line without including the sensitive value.
+- **Risk zones** (`okf_riskzones.go`). `ParseRiskZonesCatalog` reads `RiskZoneEntry` rows and returns `ErrRiskZonesNoEntries` for a well-formed empty table. `LoadRiskZones` reads `wiki/risk_zones.md`, treating a missing file or an empty table as zero zones. A missing or malformed table in an existing file returns an error. `MatchRiskZones` uses `RiskZoneApplies` and `MatchFilesAgainstCovers` to produce `RiskZoneHit` values with sorted, distinct paths. An unknown target project includes all applicable path matches.
 
 ## Interface
 - `[g4.go:G4Tier]`, `[g4.go:Tier1HardSecret]`, `[g4.go:Tier2Environmental]`
@@ -30,6 +37,7 @@ Shared pure-Go (`CGO_ENABLED=0`) security, path hygiene, normalized file hashing
 - `[reparse_windows.go:CheckNoReparseChain]` Walks every existing ancestor component from `rootPath` to `targetPath` via `os.Lstat`, rejecting symlinks, NTFS directory junctions (`os.ModeIrregular`), and Win32 reparse points (`0x00000400`).
 
 ## Side Effects
+- Reads Markdown documents and schemas. `InitVault` creates directories, including `.index`, and initializes missing documents and `log.md` without opening or creating `brain.db`. `WriteVaultFileAtomic` replaces a caller-validated destination via a temporary file in the same directory.
 - Opens/creates lock files and acquires/releases OS kernel locks via `AcquireFileLock` / `Unlock`.
 - Inspects filesystem metadata via `os.Lstat` (`CheckNoReparseChain`, `CheckNoReparseUpToNearestExisting`, `Preflight`) and streams regular files read-only (`ComputeNormalizedFileSHA256`).
 - Spawns read-only `0_Brain/brain.exe` subprocesses (`ExecBrain`, `Context`).

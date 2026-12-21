@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	brain "blackfactory/brain"
 	intake "blackfactory/intake"
+	bfcore "blackfactory/pkg/bfcore"
 )
 
 // Issue es un incumplimiento del gate.
@@ -55,17 +55,17 @@ func Gate(path string, contentOnly bool) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	doc, err := brain.ParseDocument(filepath.Base(path), string(raw))
+	doc, err := bfcore.ParseDocument(filepath.Base(path), string(raw))
 	if err != nil {
 		return Report{}, err
 	}
 	r := Report{Path: path, Type: doc.Meta.Type, Status: doc.Meta.Status}
 	add := func(sec, msg string) { r.Issues = append(r.Issues, Issue{Section: sec, Message: msg}) }
 
-	for _, v := range brain.ValidateDocumentMeta(doc) {
+	for _, v := range bfcore.ValidateDocumentMeta(doc) {
 		r.Issues = append(r.Issues, Issue{Line: v.Line, Message: v.Message})
 	}
-	for _, g := range brain.ScanG4(filepath.Base(path), doc.Raw) {
+	for _, g := range bfcore.ScanG4(filepath.Base(path), doc.Raw) {
 		r.Issues = append(r.Issues, Issue{Line: g.Line, Message: g.Message})
 	}
 	for _, l := range doc.Links {
@@ -196,7 +196,7 @@ func Approve(path, by string, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	doc, err := brain.ParseDocument(filepath.Base(path), string(raw))
+	doc, err := bfcore.ParseDocument(filepath.Base(path), string(raw))
 	if err != nil {
 		return err
 	}
