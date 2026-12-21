@@ -15,6 +15,7 @@ require (
 )
 
 require (
+	blackfactory/iris/optics v0.0.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
@@ -32,6 +33,7 @@ replace (
 	blackfactory/brain => ../../0_Brain/engine
 	blackfactory/builder => ../../3_Builder/engine
 	blackfactory/intake => ../../1_Intake/engine
+	blackfactory/iris/optics => ../../IRIS/optics
 	blackfactory/reviewers => ../../4_Revisores/engine
 	blackfactory/riskgate => ../../6_Filtro_de_Riesgo/engine
 	blackfactory/specwriter => ../../2_Spec_Writer/engine

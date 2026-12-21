@@ -52,15 +52,38 @@ sus propias líneas «- [ ] Decisión: …», `bf` las guarda como viñetas
 «- Decisión tomada: …». Así no se confunden con las heredadas, no bloquean el
 gate y no se acumulan entre reintentos.
 
-**Aprobación.** `spec approve` solo funciona en una terminal interactiva y
-exige escribir «aprobar». Es una barrera contra aprobaciones accidentales de un
-agente, **no un control de seguridad**: un agente podría simularla con una
-pseudo-terminal. Lo que el motor sí garantiza es que la aprobación queda
-ligada al contenido aprobado (`approval_hash`, SHA-256 del cuerpo):
-- cualquier cambio posterior la invalida en `spec gate`;
-- una edición manual del frontmatter sin un hash válido no pasa el gate.
+### Aprobación de una spec ASDD
 
-La autoría real de la aprobación se audita en la revisión humana del PR.
+Ejecuta `spec approve` en una terminal interactiva. Pasa el mismo repositorio
+a `approve` y a `gate` para que ambos lean `approver_keys` del
+`.blackfactory.json` de `HEAD`. El Orchestrator incluye `--repo` en la parada
+ASDD y comprueba la firma al reanudar, antes de crear el plan.
+
+```bash
+2_Spec_Writer/spec approve "$spec" --repo "$repo" --by "Ana"
+2_Spec_Writer/spec gate "$spec" --repo "$repo"
+```
+
+Si hay llaves registradas, confirma con Touch ID. El aviso muestra el id de
+la spec y los 12 primeros caracteres de `approval_hash` (SHA-256 del cuerpo
+normalizado). `bf-llave` firma esos dos campos completos en el mensaje
+`bf-spec-approval-v1`. La CLI verifica la firma ECDSA P-256 antes de guardar
+`approval_sig` y `approval_key_id` en el frontmatter. Si cancelas, la spec
+queda intacta. El gate completo rechaza una firma ausente, inválida o que
+ya no corresponde al contenido. `--content-only` permite revisar el borrador
+antes de aprobarlo.
+
+Usa la [preparación de la llave de la Mac](../6_Filtro_de_Riesgo/README.md#firma-con-la-llave-de-la-mac-touch-id).
+Compila la versión de `6_Filtro_de_Riesgo/bf-llave` que admite specs.
+`spec approve` localiza ese ejecutable a partir del binario de `spec` y usa
+`~/.blackfactory/llave/aprobador.llave`. Con `--llave <ejecutable>` puedes
+indicar otra ruta al firmante. `spec gate` acepta esa opción por compatibilidad
+y verifica solo con las claves públicas de `HEAD`, sin ejecutar el firmante.
+
+Sin `--repo` o sin llaves registradas, `spec approve` exige escribir «aprobar»
+y el gate comprueba el hash sin exigir firma. La confirmación escrita evita
+aprobaciones accidentales, pero una pseudoterminal puede simularla. En ese
+caso la autoría se audita en la revisión humana del PR.
 
 ## Promoción de FTD a ASDD (`spec promote`)
 
@@ -104,5 +127,6 @@ go build -o ../spec ./cmd/spec          # Windows: go build -o ..\spec.exe .\cmd
 cd ../..
 2_Spec_Writer/spec new 1_Intake/work_items/WI-AAAAMMDD-001.md --vault 0_Brain/vault --project mi-proyecto
 2_Spec_Writer/spec gate 0_Brain/vault/projects/mi-proyecto/specs/<slug>.md --content-only
-2_Spec_Writer/spec approve 0_Brain/vault/projects/mi-proyecto/specs/<slug>.md --by "Nombre"   # lo ejecuta una persona
+2_Spec_Writer/spec approve 0_Brain/vault/projects/mi-proyecto/specs/<slug>.md --repo /ruta/al/proyecto --by "Nombre"
+2_Spec_Writer/spec gate 0_Brain/vault/projects/mi-proyecto/specs/<slug>.md --repo /ruta/al/proyecto
 ```

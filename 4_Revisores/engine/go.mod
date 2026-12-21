@@ -5,6 +5,7 @@ go 1.26.0
 require (
 	blackfactory/builder v0.0.0
 	blackfactory/intake v0.0.0
+	blackfactory/iris/optics v0.0.0
 	blackfactory/pkg/bfcore v0.0.0
 	gengiswap/ring v0.0.0
 )
@@ -17,6 +18,7 @@ require (
 replace (
 	blackfactory/builder => ../../3_Builder/engine
 	blackfactory/intake => ../../1_Intake/engine
+	blackfactory/iris/optics => ../../IRIS/optics
 	blackfactory/specwriter => ../../2_Spec_Writer/engine
 	gengiswap/ring => ../../GengiSWAP/engine
 )

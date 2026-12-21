@@ -575,7 +575,13 @@ func (r *run) fromDoc(ctx context.Context) error {
 			return err
 		}
 		r.res.Stage = StageSpecApproval
-		r.res.Message = "spec ASDD redactada: una persona debe aprobarla (2_Spec_Writer/spec approve " + r.res.Doc + " --by \"…\") y después ejecutar bf resume " + r.recordPath()
+		// Las rutas pueden contener espacios o caracteres que interpreta el shell.
+		quote := func(path string) string { return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'" }
+		approve := "2_Spec_Writer/spec approve " + quote(r.res.Doc) + " --by \"…\""
+		if r.o.Repo != "" {
+			approve += " --repo " + quote(r.o.Repo)
+		}
+		r.res.Message = "spec ASDD redactada: una persona debe aprobarla (" + approve + ") y después ejecutar bf resume " + quote(r.recordPath())
 		return r.save()
 	}
 	// Al reanudar, un FTD que ya pasa su gate no se vuelve a redactar.
@@ -1258,7 +1264,7 @@ func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
 		}
 		return r.integrate(ctx)
 	case StageSpecApproval:
-		rep, err := specwriter.Gate(rec.Doc, false)
+		rep, err := specwriter.GateForRepo(rec.Doc, false, o.Repo)
 		if err != nil {
 			return r.res, err
 		}

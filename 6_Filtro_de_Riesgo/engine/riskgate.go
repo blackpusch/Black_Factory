@@ -430,7 +430,7 @@ func samePacket(a, b reviewers.PacketInfo) bool {
 			mat = "prod"
 		}
 		js, _ := json.Marshal([]any{p.Base, p.Head, p.DirtyHash, mat, p.Tier, p.TierReasons, p.UI, p.Required,
-			p.Level, p.LevelFiles, p.SoftReasons, p.BCSXGuard, p.BastionScanned, p.Bastion,
+			p.Level, p.LevelFiles, p.SoftReasons, p.BCSXGuard, p.BastionScanned, p.Bastion, p.Iris,
 			p.ChangedFiles, p.RiskZones, p.G4Warnings, p.G4Hits, p.Signals, p.SignalsCapped, p.DiffBytes, p.DiffTruncated})
 		return string(js)
 	}

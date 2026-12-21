@@ -3,6 +3,12 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -761,12 +767,8 @@ func TestApplyHelpersSanitize(t *testing.T) {
 	}
 }
 
-func TestASDDStopsForApprovalThenResumes(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("comandos POSIX en los chunks de prueba")
-	}
-	repo, vault, work := setup(t)
+func approveASDDWithoutSignature(t *testing.T, repo, vault, work string, log *bytes.Buffer) (Options, Result, string) {
+	t.Helper()
 	agents, _ := mockFactory(t, "FTD", false)
 	agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
 		return `{"authorizes_change":"yes","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["src/"],"open_decisions":["Formato de la línea — condiciona: el test de aceptación"]}`, nil
@@ -777,8 +779,7 @@ func TestASDDStopsForApprovalThenResumes(t *testing.T) {
 		}
 		return `{"what_user_can_do":"Leer dos líneas.","expected_result":"El archivo tiene la línea dos.","reference":"ejemplo acordado","must_respect":"El formato actual.","proves":"grep de la línea.","out_of_scope":"Otras líneas."}`, nil
 	}}
-	var log bytes.Buffer
-	o := opts(repo, vault, work, agents, &log)
+	o := opts(repo, vault, work, agents, log)
 	res, err := Run(context.Background(), o)
 	if err != nil || res.Stage != StageSpecApproval {
 		t.Fatalf("ASDD debe detenerse para la aprobación humana: %+v %v\n%s", res, err, log.String())
@@ -793,6 +794,63 @@ func TestASDDStopsForApprovalThenResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+	return o, res, rec
+}
+
+func TestASDDRequiresSignatureFromRepo(t *testing.T) {
+	t.Parallel()
+	repo, vault, work := setup(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := base64.StdEncoding.EncodeToString(der)
+	if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(`{"approver_keys":["`+pub+`"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", ".blackfactory.json")
+	git(t, repo, "commit", "-qm", "Exigir firma de aprobación")
+	var log bytes.Buffer
+	o, res, rec := approveASDDWithoutSignature(t, repo, vault, work, &log)
+	if !strings.Contains(res.Message, "--repo") || !strings.Contains(res.Message, repo) {
+		t.Errorf("la parada debe indicar el repositorio que exige la firma: %s", res.Message)
+	}
+	o.Repo = "" // Resume recupera el repositorio del registro.
+	stopped, err := Resume(context.Background(), o, rec)
+	if err == nil || !strings.Contains(err.Error(), "approval_sig") || stopped.Stage != StageSpecApproval || stopped.Doc != res.Doc {
+		t.Fatalf("una spec sin firma no debe pasar al plan: %+v %v\n%s", stopped, err, log.String())
+	}
+	t.Run("reanudar el mismo registro tras firmar", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("comandos POSIX en los chunks de prueba")
+		}
+		sign := func(msg []byte) (string, error) {
+			hash := sha256.Sum256(msg)
+			sig, err := ecdsa.SignASN1(rand.Reader, key, hash[:])
+			return base64.StdEncoding.EncodeToString(sig), err
+		}
+		if err := specwriter.ApproveSigned(res.Doc, "Ana", fixedNow, repo, sign); err != nil {
+			t.Fatal(err)
+		}
+		done, err := Resume(context.Background(), o, rec)
+		if err != nil || done.Stage != StageIntegrated || !strings.Contains(filepath.ToSlash(done.Doc), "/plans/") {
+			t.Fatalf("la spec firmada debe pasar al plan y completar la integración: %+v %v\n%s", done, err, log.String())
+		}
+	})
+}
+
+func TestASDDStopsForApprovalThenResumes(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	var log bytes.Buffer
+	o, _, rec := approveASDDWithoutSignature(t, repo, vault, work, &log)
 	// El record guarda los parámetros de la corrida para que bf resume no
 	// tenga que repetirlos.
 	saved, err := ReadRecord(rec)

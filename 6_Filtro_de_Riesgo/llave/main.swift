@@ -1,4 +1,4 @@
-// bf-llave firma las aprobaciones HITL de `gate approve` con una llave del
+// bf-llave firma las aprobaciones HITL y las specs ASDD con una llave del
 // Secure Enclave de la Mac protegida con Touch ID.
 //
 //	bf-llave crear   <archivo-llave>   crea la llave y escribe su clave pública
@@ -9,7 +9,7 @@
 // cifrada que solo ese Secure Enclave puede usar. Cada firma exige Touch ID
 // (.biometryCurrentSet: si cambian las huellas registradas, la llave deja de
 // valer y hay que crear otra). El texto del aviso de Touch ID sale del propio
-// mensaje (rama y commit), no de quien llama.
+// mensaje (rama y commit, o id y hash de la spec), no de quien llama.
 //
 // Clave pública y firma van en base64: DER SubjectPublicKeyInfo (P-256) y
 // firma ECDSA DER sobre SHA-256 del mensaje.
@@ -36,15 +36,28 @@ func loadKey(_ path: String, context: LAContext? = nil) -> SecureEnclave.P256.Si
     }
 }
 
-// reason construye el texto de Touch ID con la rama y el commit del mensaje.
+// reason construye el aviso de Touch ID a partir de los datos que se firman.
 func reason(_ msg: Data) -> String {
     guard let obj = try? JSONSerialization.jsonObject(with: msg) as? [String: Any],
-          obj["formato"] as? String == "bf-gate-approval-v1",
-          let branch = obj["branch"] as? String, let head = obj["head"] as? String
-    else {
-        fail("el mensaje no es una aprobación de gate (bf-gate-approval-v1)")
+          let formato = obj["formato"] as? String else {
+        fail("mensaje de aprobación inválido")
     }
-    return "aprobar la integración de \(branch) (commit \(head.prefix(12)))"
+    switch formato {
+    case "bf-gate-approval-v1":
+        guard let branch = obj["branch"] as? String, let head = obj["head"] as? String else {
+            fail("el mensaje no es una aprobación de gate (bf-gate-approval-v1)")
+        }
+        return "aprobar la integración de \(branch) (commit \(head.prefix(12)))"
+    case "bf-spec-approval-v1":
+        guard let id = obj["id"] as? String, !id.isEmpty,
+              let hash = obj["approval_hash"] as? String, hash.count == 64,
+              hash.allSatisfy({ $0.isHexDigit }) else {
+            fail("id o approval_hash inválido en la aprobación de spec")
+        }
+        return "aprobar la spec \(id) (hash \(hash.prefix(12)))"
+    default:
+        fail("formato de aprobación desconocido")
+    }
 }
 
 let args = CommandLine.arguments

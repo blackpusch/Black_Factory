@@ -2,7 +2,16 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,6 +19,7 @@ import (
 
 	intake "blackfactory/intake"
 	bfcore "blackfactory/pkg/bfcore"
+	specwriter "blackfactory/specwriter"
 )
 
 var fixed = time.Date(2026, 11, 26, 16, 0, 0, 0, time.UTC)
@@ -97,6 +107,117 @@ func TestCLI_ApproveRequiresHumanTTY(t *testing.T) {
 	e, out, _ = testEnv("", false)
 	if code := run([]string{"gate", p, "--json"}, e); code != exitOK || !strings.Contains(out.String(), `"status": "approved"`) {
 		t.Fatalf("gate tras aprobar: code=%d out=%s", code, out)
+	}
+}
+
+// El propio binario de pruebas simula bf-llave sin necesitar Touch ID ni un shell.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "firmar" {
+		msg, err := io.ReadAll(os.Stdin)
+		if err != nil || len(os.Args) != 3 ||
+			os.Args[2] != os.Getenv("SPEC_TEST_KEY_PATH") || string(msg) != os.Getenv("SPEC_TEST_MESSAGE") {
+			fmt.Fprintln(os.Stderr, "argumentos o mensaje de bf-llave incorrectos")
+			os.Exit(1)
+		}
+		sig := os.Getenv("SPEC_TEST_SIGNATURE")
+		if sig == "" {
+			fmt.Fprintln(os.Stderr, "firma cancelada")
+			os.Exit(1)
+		}
+		fmt.Println(sig)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func cliRepo(t *testing.T, config string) string {
+	t.Helper()
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "-q"}, {"add", ".blackfactory.json"},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-qm", "base"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	return repo
+}
+
+func TestCLI_SignedApproval(t *testing.T) {
+	p := asddSpecReady(t)
+	if err := specwriter.Approve(p, "Ana", fixed); err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := base64.StdEncoding.EncodeToString(der)
+	repo := cliRepo(t, fmt.Sprintf(`{"approver_keys":[%q]}`, pub))
+	e, out, errOut := testEnv("", false)
+	if code := run([]string{"gate", "--repo", repo, p}, e); code != 1 || !strings.Contains(out.String(), "approval_sig") {
+		t.Fatalf("gate sin firma: code=%d out=%s err=%s", code, out, errOut)
+	}
+	doc, err := bfcore.ParseFile(filepath.Dir(p), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := fmt.Sprintf(`{"formato":"bf-spec-approval-v1","id":%q,"approval_hash":%q}`, doc.Meta.ID, specwriter.BodyHash(doc.Body))
+	hash := sha256.Sum256([]byte(msg))
+	sig, err := ecdsa.SignASN1(rand.Reader, key, hash[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SPEC_TEST_KEY_PATH", filepath.Join(home, ".blackfactory", "llave", "aprobador.llave"))
+	t.Setenv("SPEC_TEST_MESSAGE", msg)
+	args := []string{"approve", p, "--by", "Ana", "--repo", repo, "--llave", helper}
+	t.Setenv("SPEC_TEST_SIGNATURE", "")
+	e, out, errOut = testEnv("aprobar\n", true)
+	if code := run(args, e); code != exitError || !strings.Contains(errOut.String(), "firma cancelada") {
+		t.Fatalf("cancelación de Touch ID: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if after, err := os.ReadFile(p); err != nil || string(after) != doc.Raw {
+		t.Fatalf("se alteró la spec tras cancelar: %v", err)
+	}
+	t.Setenv("SPEC_TEST_SIGNATURE", base64.StdEncoding.EncodeToString(sig))
+	e, out, errOut = testEnv("", true)
+	if code := run(args, e); code != exitOK || strings.Contains(out.String(), "«aprobar»") {
+		t.Fatalf("firma sin confirmación escrita: code=%d out=%s err=%s", code, out, errOut)
+	}
+	e, out, errOut = testEnv("", false)
+	if code := run([]string{"gate", p, "--repo", repo, "--llave", "no-ejecutar"}, e); code != exitOK {
+		t.Fatalf("gate tras firmar: code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestCLI_RepoWithoutKeysRequiresConfirmation(t *testing.T) {
+	p := asddSpecReady(t)
+	args := []string{"approve", p, "--by", "Ana", "--repo", cliRepo(t, "{}"), "--llave", "no-ejecutar"}
+	e, _, errOut := testEnv("", true)
+	if code := run(args, e); code != exitError || !strings.Contains(errOut.String(), "cancelado") {
+		t.Fatalf("sin confirmación: code=%d err=%s", code, errOut)
+	}
+	e, _, errOut = testEnv("aprobar\n", true)
+	if code := run(args, e); code != exitOK {
+		t.Fatalf("aprobación clásica: code=%d err=%s", code, errOut)
 	}
 }
 

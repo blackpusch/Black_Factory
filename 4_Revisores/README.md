@@ -24,6 +24,7 @@ estado del panel).
 ├── skills/review-panel/SKILL.md   (cómo lanzar el panel con subagentes sin contexto)
 ├── engine/                        (módulo Go blackfactory/reviewers)
 │   ├── packet.go   (review packet: diff, evidencia, zonas de riesgo, nivel y revisores)
+│   ├── iris.go     (medición óptica de capturas de la tarea)
 │   ├── submit.go   (review submit / status: validación de informes y estado del panel)
 │   └── cmd/review/ (CLI)
 └── review                         (binario local; review.exe en Windows; ignorado por .gitignore)
@@ -94,8 +95,30 @@ El motivo G4 del nivel sigue contando avisos. `packet.md` muestra ` [prueba]`
 junto a cada señal y a cada aviso G4 en pruebas. 6_Filtro_de_Riesgo compara
 `G4Hits` al comprobar que `packet.json` corresponde al estado real.
 
-Si el diff toca la interfaz (html, css, jsx, tsx, vue, svelte, plantillas o
-`components/`), se añaden `ux` y `ui`.
+Si el diff toca la interfaz y el nivel es 1 o 2, se añaden `ux` y `ui`.
+Además de las rutas web y las plantillas, cuentan las escenas y los shaders
+de Godot (`.tscn`, `.gdshader`) y las carpetas `scenes/` y `ui/` a cualquier
+profundidad. Por ejemplo, `game/ui/menu.gd` activa ambos revisores.
+
+### Medición óptica IRIS
+
+Para incluir una captura `iris-capture/1`, coloca `screen.png`, `tree.json`
+y `meta.json` en `<tarea>/iris/`. Para varias capturas, usa una subcarpeta por
+pantalla, por ejemplo `iris/inicio/` e `iris/menu/`. Sin `iris/`, el paquete
+conserva su formato habitual.
+
+`review packet` usa [IRIS/optics](../IRIS/README.md) sin red ni modelos.
+En `packet.json`, `iris` contiene las mediciones por nombre de captura en
+orden alfabético (`.` para la captura directa). La sección **Medición óptica
+IRIS** de `packet.md` resume la tinta (`ink`), la retícula de 4 px lógicos
+con tolerancia de 2 px (`grid`) y las proporciones (`phi`). Si la raíz del
+commit `base_commit` contiene `visual_dna.json`, también compara la paleta,
+los espaciados y los tamaños de letra (`dna`). Cambiar el archivo en la rama
+de la tarea no cambia la referencia.
+
+Las medidas son informativas. Una carpeta `iris/` vacía, una captura
+incompleta o inválida o una huella de referencia inválida detienen la
+generación del paquete. Usa archivos regulares, sin enlaces simbólicos.
 
 ### BASTION en el paquete de revisión
 
@@ -197,8 +220,9 @@ sintético o un commit pasado sin necesitar una tarea real.
   entrega un solo informe fundido (LGTM solo si todas lo son). Si hacen falta
   más trozos, o un solo archivo supera el límite, se listan los archivos y se
   pide revisarlos en el worktree.
-- Cada paquete tiene un **ID** (huella de `packet.md`, del documento aprobado
-  y de `wiki/risk_zones.md`). `review submit --packet <ID>` exige el ID del
+- Cada paquete tiene un **ID** (huella de `packet.md`, las mediciones IRIS
+  completas si las hay, el documento aprobado y `wiki/risk_zones.md`).
+  `review submit --packet <ID>` exige el ID del
   paquete que recibió el revisor: un informe de un paquete anterior se
   rechaza, y los ya entregados quedan obsoletos si el paquete cambia.
 - `review submit` aplica el contrato binario: `[✅ LGTM]` exacto o solo

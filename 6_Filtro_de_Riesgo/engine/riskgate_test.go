@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +35,7 @@ type opts struct {
 	extra     map[string]string // commit manual posterior al anillo (p. ej. fuera de alcance)
 	zones     string            // filas extra de risk_zones.md
 	reports   map[string]string
+	irisDir   string // captura que se copia a la tarea antes de la revisión
 }
 
 // pipeline construye una tarea real (3_Builder + gengis + evidencia), genera
@@ -56,6 +58,11 @@ func pipeline(t *testing.T, o opts) (task, wt string) {
 		rz := filepath.Join(b.Vault, "wiki", "risk_zones.md")
 		raw, _ := os.ReadFile(rz)
 		os.WriteFile(rz, []byte(strings.Replace(string(raw), "| `RZ-001`", strings.TrimRight(o.zones, "\n")+"\n| `RZ-001`", 1)), 0o644)
+	}
+	if o.irisDir != "" {
+		if err := os.CopyFS(filepath.Join(b.TaskDir, "iris"), os.DirFS(o.irisDir)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	p, err := reviewers.Packet(b.TaskDir, b.Vault, now)
 	if err != nil {
@@ -615,6 +622,66 @@ func TestForcedAndApproval(t *testing.T) {
 	os.WriteFile(filepath.Join(wt, "src", "a.go"), []byte("package a // cambio\n"), 0o644)
 	if _, err := GetStatus(task); err == nil {
 		t.Fatal("tras cambiar el worktree la compuerta no vale")
+	}
+}
+
+func TestCheckRejectsMissingIrisAfterReview(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, opts{
+		files:   map[string]string{"src/menu.tscn": "[gd_scene format=3]\n"},
+		covers:  []string{"src/"},
+		irisDir: "../../IRIS/optics/testdata/ink_720",
+	})
+	var packet reviewers.PacketInfo
+	if err := readJSON(filepath.Join(task, "review", "packet.json"), &packet); err != nil {
+		t.Fatal(err)
+	}
+	if !packet.UI || !slices.Contains(packet.Required, reviewers.RoleUX) || !slices.Contains(packet.Required, reviewers.RoleUI) || len(packet.Iris) != 1 {
+		t.Fatalf("paquete de escena incompleto: UI=%v, revisores=%v, capturas=%d", packet.UI, packet.Required, len(packet.Iris))
+	}
+	if _, err := Check(task, nil, now); err != nil {
+		t.Fatalf("la escena revisada debe pasar con su captura: %v", err)
+	}
+	// El código y el paquete revisado siguen intactos, pero falta la captura original.
+	if err := os.Rename(filepath.Join(task, "iris"), filepath.Join(task, "iris-previa")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Check(task, nil, now); err == nil || !strings.Contains(err.Error(), "packet.json no coincide") {
+		t.Fatalf("Check aceptó la retirada de la captura o falló por otro motivo: %v", err)
+	}
+}
+
+func TestCheckRejectsAlteredIris(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, opts{
+		files:   map[string]string{"src/a.go": "package a\n"},
+		covers:  []string{"src/"},
+		irisDir: "../../IRIS/optics/testdata/ink_720",
+	})
+	if _, err := Check(task, nil, now); err != nil {
+		t.Fatalf("paquete original con IRIS: %v", err)
+	}
+	path := filepath.Join(task, "review", "packet.json")
+	var original reviewers.PacketInfo
+	if err := readJSON(path, &original); err != nil {
+		t.Fatal(err)
+	}
+	if len(original.Iris) != 1 {
+		t.Fatalf("se esperaba una captura en packet.json, hay %d", len(original.Iris))
+	}
+
+	// Solo cambia una medida. El ID del paquete y la captura siguen intactos.
+	altered := original
+	altered.Iris = slices.Clone(original.Iris)
+	altered.Iris[0].Grid.OnGrid++
+	if err := writeJSON(path, altered); err != nil {
+		t.Fatal(err)
+	}
+	if samePacket(original, altered) {
+		t.Error("samePacket ignoró el cambio en la retícula de IRIS")
+	}
+	if _, err := Check(task, nil, now); err == nil || !strings.Contains(err.Error(), "packet.json no coincide") {
+		t.Fatalf("Check debía rechazar el paquete alterado por discrepancia con el estado real, obtuvo %v", err)
 	}
 }
 
