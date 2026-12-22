@@ -134,7 +134,7 @@ var g4Rules = []G4RuleDef{
 	{
 		Name:    "conn_password_param",
 		Tier:    Tier1HardSecret,
-		Re:      regexp.MustCompile(`(?i)(?:^|[;\s"'])(?:password|passwd|pwd)\s*=\s*[^\s;]{3,}`),
+		Re:      regexp.MustCompile(`(?i)(^|[;\s"'])(?:password|passwd|pwd)\s*=\s*[^\s;]{3,}`),
 		Message: "parametro de contrasena en cadena de conexion detectado (G4)",
 	},
 	{
@@ -282,7 +282,12 @@ func RedactAllG4(text string) string {
 				continue
 			}
 			if rule.Re.MatchString(cur) {
-				cur = rule.Re.ReplaceAllString(cur, "[REDACTED:G4:"+rule.Name+"]")
+				replacement := "[REDACTED:G4:" + rule.Name + "]"
+				if rule.Name == "conn_password_param" {
+					// Conservar el delimitador evita unir el marcador al parametro anterior.
+					replacement = "${1}" + replacement
+				}
+				cur = rule.Re.ReplaceAllString(cur, replacement)
 				changed = true
 			}
 		}

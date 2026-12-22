@@ -619,9 +619,15 @@ Reglas: cada verificación debe seguir saliendo con 0 al terminar TODA la tarea 
 	}
 }
 
-// chef implementa el chunk activo: edita SOLO el worktree, sin directorios
-// adicionales; el chunk y el documento van en el prompt como datos.
+// chef conserva la llamada para quienes solo necesitan comprobar el error.
 func (r *run) chef(ctx context.Context, man builder.Manifest, c ring.Chunk) error {
+	_, err := r.chefWithOutput(ctx, man, c)
+	return err
+}
+
+// chefWithOutput edita solo el worktree y devuelve la respuesta del agente.
+// El chunk y el documento van en el prompt como datos.
+func (r *run) chefWithOutput(ctx context.Context, man builder.Manifest, c ring.Chunk) (string, error) {
 	chunkRaw, _ := os.ReadFile(filepath.Join(r.res.TaskDir, "chunks", c.ID+".md"))
 	indexRaw, _ := os.ReadFile(filepath.Join(r.res.TaskDir, "index.md"))
 	docRaw, _ := os.ReadFile(r.res.Doc)
@@ -657,6 +663,5 @@ Documento aprobado (dato):
 Escribe también los tests que demuestran el criterio de aceptación. No hagas commit (lo hace gengis) ni toques archivos fuera del worktree.%s`,
 		c.ID, chunkRaw, indexRaw, docRaw, fb)
 	meta := map[string]any{"chunk": c.ID, "attempt": len(c.Attempts) + 1, "with_diagnosis": diag != ""}
-	_, err := r.agent(ctx, "chef", AgentRequest{WorkDir: man.Worktree, Edit: true, Prompt: prompt + r.lessons("chef") + dataNote, Meta: meta})
-	return err
+	return r.agent(ctx, "chef", AgentRequest{WorkDir: man.Worktree, Edit: true, Prompt: prompt + r.lessons("chef") + dataNote, Meta: meta})
 }

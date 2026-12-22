@@ -39,9 +39,16 @@ afectados que existían en el commit registrado en `build.json` como
 `base_commit`. Sin hallazgos se ahorra la lectura de la base. Si falta la ruta
 en la base, todos los hallazgos de ese archivo cuentan como nuevos.
 
-La comparación usa la herramienta, la regla y la ruta. Para opengrep también
-cuenta el mensaje normalizado. El número de línea puede cambiar. Cada
-aparición en la base cubre una sola aparición actual. Por ejemplo, si una
+La comparación usa la herramienta, la regla y la ruta. La huella de opengrep
+incluye además el mensaje normalizado y el texto normalizado de la línea
+marcada en cada versión del archivo. Se eliminan los espacios de los extremos,
+se reducen los grupos de espacios en blanco a uno y se recorta el texto a 200
+caracteres. Si falta el número de línea o está fuera de rango, se usa el texto
+vacío. Mover la línea dentro del archivo o cambiar solo los espacios repetidos
+conserva la huella. Si cambia el texto normalizado, un `ERROR` cuenta como
+nuevo y exige HITL aunque la regla devuelva el mismo mensaje.
+
+Cada aparición en la base cubre una sola aparición actual. Por ejemplo, si una
 vulnerabilidad `HIGH` de trivy aparecía una vez en `go.sum` y ahora aparece
 dos veces, la primera queda como nota y la segunda exige HITL.
 

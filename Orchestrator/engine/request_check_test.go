@@ -66,3 +66,113 @@ func TestCheckRequestG4AndEmpty(t *testing.T) {
 		t.Fatalf("vacío: %+v", e)
 	}
 }
+
+func TestCheckRequestUncoveredTests(t *testing.T) {
+	repo := t.TempDir()
+	const file = "client/tests/zone_test.go"
+	const zone = `{"zone":"town"}`
+	writeFile(t, filepath.Join(repo, "server/zone.go"), "package server\n")
+	writeFile(t, filepath.Join(repo, file), "want := `"+zone+"`\nt.Fatal(\"zona inválida\")\n")
+	writeFile(t, filepath.Join(repo, "web/zone.spec.ts"), "zona inválida")
+
+	c := CheckRequest("Cambia server/zone.go, `"+zone+"` y «zona inválida».", repo, "", "")
+	want := []UncoveredTestHit{
+		{File: file, Tokens: []string{zone, "zona inválida"}},
+		{File: "web/zone.spec.ts", Tokens: []string{"zona inválida"}},
+	}
+	if !reflect.DeepEqual(c.UncoveredTests, want) || c.Errors() != 0 {
+		t.Fatalf("UncoveredTests = %+v, Errors = %d, se esperaba %+v sin errores", c.UncoveredTests, c.Errors(), want)
+	}
+
+	var out bytes.Buffer
+	PrintRequestCheck(&out, "pedido.txt", c)
+	const avisos = `  [aviso] prueba fuera de las rutas mencionadas contiene {"zone":"town"}, zona inválida: client/tests/zone_test.go (revisa si debe entrar en la lista cerrada)
+  [aviso] prueba fuera de las rutas mencionadas contiene zona inválida: web/zone.spec.ts (revisa si debe entrar en la lista cerrada)
+`
+	if !strings.Contains(out.String(), avisos) || !strings.HasSuffix(out.String(), "resultado: OK\n") {
+		t.Fatalf("se esperaban los avisos y resultado: OK en:\n%s", out.String())
+	}
+}
+
+func TestCheckRequestUncoveredTestWithPathIssue(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, filepath.Join(repo, "server/zone.go"), "package server\n")
+	writeFile(t, filepath.Join(repo, "client/test_zone.gd"), "zona inválida")
+
+	c := CheckRequest(`Cambia "zona inválida" en server/zone.go y crea server/store/`, repo, "", "")
+	if len(c.PathIssues) != 1 || c.Errors() != 1 {
+		t.Fatalf("se esperaba solo el error de ruta: %+v", c)
+	}
+	var out bytes.Buffer
+	PrintRequestCheck(&out, "pedido.txt", c)
+	for _, s := range []string{
+		"[error] «server/store/» no existe",
+		"[aviso] prueba fuera de las rutas mencionadas contiene zona inválida: client/test_zone.gd",
+		"resultado: 1 error(es); corrige el pedido antes de bf run\n",
+	} {
+		if !strings.Contains(out.String(), s) {
+			t.Errorf("falta %q en:\n%s", s, out.String())
+		}
+	}
+}
+
+func TestCheckRequestCoveredTests(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, filepath.Join(repo, "server/zone.go"), "package server\n")
+	for _, file := range []string{"client/tests/zone_test.go", "web/zone.spec.ts"} {
+		writeFile(t, filepath.Join(repo, file), "zona inválida")
+	}
+	for _, paths := range []string{"client/tests/zone_test.go y web/zone.spec.ts", "client/ y web/"} {
+		c := CheckRequest(`Cambia "zona inválida" en server/zone.go, `+paths, repo, "", "")
+		if len(c.UncoveredTests) != 0 || c.Errors() != 0 {
+			t.Errorf("rutas %q: %+v", paths, c)
+		}
+		var out bytes.Buffer
+		PrintRequestCheck(&out, "pedido.txt", c)
+		if strings.Contains(out.String(), "[aviso]") || !strings.HasSuffix(out.String(), "resultado: OK\n") {
+			t.Errorf("rutas %q: se esperaba OK sin avisos en:\n%s", paths, out.String())
+		}
+	}
+}
+
+func TestCheckRequestLiteralFilters(t *testing.T) {
+	repo := t.TempDir()
+	long := strings.Repeat("ñ", 80)
+	text := `"src/" "go test" "go vet" "gofmt" "make test" "true" "false" "yes" "no" "large" "bounded" "none" "null" "json"
+"abc" "a--2" "a-23" «a-23» «` + long + `» «` + long + `x»
+"dos
+líneas"`
+	writeFile(t, filepath.Join(repo, "src/main.go"), "package main\n")
+	writeFile(t, filepath.Join(repo, "test_zone.py"), text)
+	c := CheckRequest(text, repo, "", "")
+	want := []UncoveredTestHit{{File: "test_zone.py", Tokens: []string{"a-23", long}}}
+	if !reflect.DeepEqual(c.UncoveredTests, want) {
+		t.Fatalf("UncoveredTests = %+v, se esperaba %+v", c.UncoveredTests, want)
+	}
+	if c := CheckRequest(`Cambia "a-23"`, repo, "", ""); len(c.UncoveredTests) != 0 {
+		t.Errorf("sin rutas: %+v", c.UncoveredTests)
+	}
+}
+
+func TestCheckRequestTestFilesAndLimit(t *testing.T) {
+	repo := t.TempDir()
+	const token = "zona inválida"
+	files := []string{
+		"a.test.js", "a/test_zone.gd", "a/test_zone.py", "a/zone.spec.js", "a/zone.spec.ts",
+		"a/zone.spec.tsx", "a/zone.test.ts", "a/zone.test.tsx", "a/zone_test.go", "a/zone_test.py",
+	}
+	var want []UncoveredTestHit
+	for _, file := range files {
+		writeFile(t, filepath.Join(repo, file), token)
+		want = append(want, UncoveredTestHit{File: file, Tokens: []string{token}})
+	}
+	for _, file := range []string{"src/main.go", ".git/test_a.py", "a/node_modules/a.spec.js", "a/main.go", "a/test_a.js", "z_test.go"} {
+		writeFile(t, filepath.Join(repo, file), token)
+	}
+	writeFile(t, filepath.Join(repo, "a/big_test.go"), token+strings.Repeat("x", 1<<20))
+	writeFile(t, filepath.Join(repo, "a/other_test.go"), "zona válida")
+	c := CheckRequest(`Cambia "zona inválida" en src/main.go`, repo, "", "")
+	if !reflect.DeepEqual(c.UncoveredTests, want) {
+		t.Fatalf("UncoveredTests = %+v, se esperaba %+v", c.UncoveredTests, want)
+	}
+}

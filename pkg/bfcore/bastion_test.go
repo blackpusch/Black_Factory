@@ -138,7 +138,11 @@ for f in pkg/*.go; do
   while IFS= read -r line; do
     n=$((n+1))
     case "$line" in
-      ERROR*) printf '%s{"check_id":"bastion.test","path":"%s","start":{"line":%s},"extra":{"severity":"ERROR","message":"%s"}}' "$sep" "$f" "$n" "$line"; sep=,;;
+      ERROR*)
+        message="$line"
+        [ "$f" = pkg/fijo.go ] && message="mensaje fijo"
+        printf '%s{"check_id":"bastion.test","path":"%s","start":{"line":%s},"extra":{"severity":"ERROR","message":"%s"}}' "$sep" "$f" "$n" "$message"
+        sep=,;;
     esac
   done < "$f"
 done
@@ -169,6 +173,7 @@ echo ']}]}'
 	git("config", "user.email", "test@example.com")
 	git("config", "commit.gpgsign", "false")
 	write(wt, "pkg/a.go", "ERROR   previo\nERROR movido\n", 0o644)
+	write(wt, "pkg/fijo.go", "ERROR llamada(constante)\n", 0o644)
 	write(wt, "go.sum", "CVE-1 v1\n", 0o644)
 	write(wt, "app.env", "AKIAXXXX\n", 0o644)
 	write(wt, "limpio", "ok\n", 0o644)
@@ -241,6 +246,30 @@ exec "$REAL_GIT" "$@"
 			}
 			if tc.readBase && slices.Contains(tc.files, "app.env") && !strings.Contains(string(calls), base+":app.env") {
 				t.Fatal("faltó escanear el secreto de la base")
+			}
+		})
+	}
+
+	// Como en las reglas reales, el mensaje de pkg/fijo.go no depende del código.
+	for _, tc := range []struct {
+		name, current string
+		line          int
+		preexisting   bool
+	}{
+		{"ERROR desplazado", "otra línea\nERROR llamada(constante)\n", 2, true},
+		{"ERROR con espacios distintos", "ERROR  \t llamada(constante)  \n", 1, true},
+		{"ERROR reescrito", "ERROR llamada(entrada)\n", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write(wt, "pkg/fijo.go", tc.current, 0o644)
+			got, err := RunBastionDiff(t.Context(), wt, base, []string{"pkg/fijo.go"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := BastionFinding{Tool: "opengrep", File: "pkg/fijo.go", Rule: "bastion.test", Line: tc.line,
+				Severity: "ERROR", Message: "mensaje fijo", Preexisting: tc.preexisting, Grave: !tc.preexisting}
+			if len(got) != 1 || got[0] != want {
+				t.Fatalf("hallazgos: %+v\nesperado: %+v", got, want)
 			}
 		})
 	}

@@ -40,15 +40,19 @@ estado del panel).
 
 ### Señales por contenido
 
-Además de las rutas, `review packet` recorre las líneas añadidas del diff
-(incluidos los archivos nuevos, salvo documentación) y busca operaciones
-sensibles con patrones fijos: sesiones y cookies, secretos (variables de
+Además de las rutas, `review packet` recorre las líneas añadidas y eliminadas
+del diff (incluidos los archivos nuevos y borrados, salvo documentación) y
+busca operaciones sensibles con patrones fijos: sesiones y cookies, secretos (variables de
 entorno de secretos, gestores de secretos, claves de API), hash de
 contraseñas, autenticación y tokens, pagos, cambios de esquema (SQL y ORM:
 `create_table`, `createTable`, `mongoose.Schema`, `@Entity`, modelos Prisma…),
 criptografía, ejecución de comandos o código, control de acceso, y CORS o
 CSRF. Por ejemplo,
-`res.cookie('sid', …)` en `src/app.js` sube el cambio a nivel 2. Cada señal
+`res.cookie('sid', …)` en `src/app.js` sube el cambio a nivel 2. Dentro de un
+mismo hunk, una línea no dispara señal si solo cambian espacios o tabuladores,
+como cuando `gofmt` realinea `mu sync.Mutex`.
+Eliminar la línea con la operación sensible o cambiar cualquier carácter
+distinto de un espacio o tabulador sí dispara una señal. Cada señal
 queda en el paquete con su tipo, `archivo:línea` y el texto de la línea, y el
 motivo del nivel la cita. El texto guardado oculta literales y claves con
 formato conocido. Se guardan como máximo 3 señales por tipo y archivo (200 en

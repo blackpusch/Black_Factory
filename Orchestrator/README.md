@@ -249,6 +249,16 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
 - **Decisiones del Autor en GengiSWAP** (aprobar el plan, GO_NEXT/RETRY/ABORT):
   por defecto las toma una persona en la terminal. Con `--auto-decide` las
   toma una política determinista. QA PASS sin violaciones de alcance da `GO_NEXT`.
+  Si el QA falla y el worktree sigue igual que antes de llamar al chef,
+  `bf` comprueba si el chef está **bloqueado o tiene una pregunta**. Una
+  respuesta que termina en `?` o contiene un marcador como «contradicción»,
+  «me detengo» o «necesito confirmar» pausa la corrida en `aclarar`.
+  G4 oculta los datos sensibles antes de mostrar el mensaje y guardar la
+  respuesta en `chef_output` del intento en `.ring/state.json`. Si quedan
+  intentos, `bf` registra `RETRY_CHUNK` sin iniciar el siguiente. La tarea
+  queda abierta para que el Autor resuelva la duda y ejecute `bf resume <registro>`.
+
+  Para los demás fallos se aplica la política de reintentos habitual.
   Si dos intentos consecutivos de un chunk repiten el **mismo fallo**, la tarea
   termina en `ABORT` y el mensaje final indica el motivo. La política compara
   las rutas fuera de alcance, los comandos fallidos, sus códigos de salida y

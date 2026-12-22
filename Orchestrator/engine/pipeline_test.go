@@ -454,6 +454,129 @@ func TestLevelCNotesAndResumeAfterApproval(t *testing.T) {
 	}
 }
 
+func TestChefNeedsClarification(t *testing.T) {
+	for _, out := range []string{
+		"¿Qué regla prevalece?", "Hay una CONTRADICCIÓN.", "El pedido contradice el plan.",
+		"Falta autorización.", "Detecté un bloqueo.", "Estoy BLOQUEADO.", "Me detengo.",
+		"Detengo y pregunto al Autor.", "Necesito confirmar el alcance.", "Stop and ask.",
+		"Falta una aclaración.",
+	} {
+		if !chefNeedsClarification(out) {
+			t.Errorf("no detectó la pregunta o el bloqueo en %q", out)
+		}
+	}
+	for _, out := range []string{"", "Falló el test.", "¿Pasó el test? Falló."} {
+		if chefNeedsClarification(out) {
+			t.Errorf("pausa inesperada para %q", out)
+		}
+	}
+}
+
+func TestRunAutoDecideChefQuestion(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	chef := agents["chef"]
+	calls := 0
+	agents["chef"] = MockAgent{ID: "chef", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		calls++
+		return "  Hay una contradicción.\n¿Debo consultar a chef@example.com antes de editar?  ", nil
+	}}
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	res, err := Run(context.Background(), o)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	st, err := loadState(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := st.Chunks[0]
+	const clean = "Hay una contradicción.\n¿Debo consultar a [REDACTED:G4:email_address] antes de editar?"
+	want := "chef bloqueado o con pregunta en " + c.ID + ": " + strings.ReplaceAll(clean, "\n", " ")
+	if res.Stage != StageAclarar || res.Message != want {
+		t.Errorf("etapa = %s, mensaje = %q, se esperaba aclarar con %q", res.Stage, res.Message, want)
+	}
+	events, err := os.ReadFile(o.Telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(events, []byte(`"task_closed"`)) {
+		t.Errorf("la pausa cerró la tarea:\n%s", events)
+	}
+	if calls != 1 || len(c.Attempts) != 1 {
+		t.Fatalf("llamadas al chef = %d, intentos = %d", calls, len(c.Attempts))
+	}
+	att := c.Attempts[0]
+	if att.N != 1 || att.QAPassed || att.ChefOutput != clean {
+		t.Errorf("intento %d, QA PASS = %v, chef_output = %q", att.N, att.QAPassed, att.ChefOutput)
+	}
+	if v := att.Verdict; v == nil || v.Decision != ring.RetryChunk || v.Revert || v.Comment != "bf: chef declaró bloqueo o pregunta; pausa para el Autor" {
+		t.Errorf("veredicto antes de la pausa = %+v", v)
+	}
+
+	// Resuelta la duda, bf resume debe continuar el mismo chunk en el intento 2.
+	agents["chef"] = chef
+	record := (&run{o: o, res: res}).recordPath()
+	resumed, err := Resume(t.Context(), o, record)
+	if err != nil || resumed.Stage != StageIntegrated {
+		t.Fatalf("al reanudar: %+v, error = %v\n%s", resumed, err, log.String())
+	}
+	st, err = loadState(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := st.Chunks[0].Attempts
+	if len(attempts) != 2 || attempts[0].ChefOutput != clean || attempts[1].N != 2 ||
+		!attempts[1].QAPassed || attempts[1].ChefOutput != "hecho" {
+		t.Fatalf("intentos después de reanudar: %+v", attempts)
+	}
+	if strings.Contains(log.String(), "ADVERTENCIA: este intento no tiene revisión G5 manual") {
+		t.Errorf("auto-decide emitió el recordatorio G5 durante la pausa o la reanudación:\n%s", log.String())
+	}
+}
+
+func TestRunAutoDecideChefOrdinaryFailure(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	// La comprobación roja pasa sin la entrega. QA falla sin un comando
+	// fallido que active el aborto anticipado por repetición (R13).
+	prep := agents["prep"].(MockAgent)
+	agents["prep"] = MockAgent{ID: prep.ID, Fam: prep.Fam, Fn: func(req AgentRequest) (string, error) {
+		out, err := prep.Fn(req)
+		return strings.ReplaceAll(out, "grep -q dos", "grep -q uno"), err
+	}}
+	agents["chef"] = MockAgent{ID: "chef", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		return "Falló la verificación.", nil
+	}}
+	var log bytes.Buffer
+	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	st, err := loadState(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := st.Chunks[0].Attempts
+	if res.Stage != StageAborted || len(attempts) != 3 {
+		t.Fatalf("etapa = %s, intentos = %d", res.Stage, len(attempts))
+	}
+	for i, want := range []ring.Decision{ring.RetryChunk, ring.RetryChunk, ring.Abort} {
+		if v := attempts[i].Verdict; v == nil || v.Decision != want {
+			t.Errorf("intento %d: veredicto = %+v, se esperaba %s", i+1, v, want)
+		}
+	}
+}
+
 func TestRunAbortsOnRepeatedFailure(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -464,7 +587,8 @@ func TestRunAbortsOnRepeatedFailure(t *testing.T) {
 	calls := 0
 	agents["chef"] = MockAgent{ID: "chef", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
 		calls++
-		return "entrega", os.WriteFile(filepath.Join(req.WorkDir, "src", "a.txt"), []byte("uno\ntres\n"), 0o644)
+		out := fmt.Sprintf("  entrega %d de chef@example.com\n", calls)
+		return out, os.WriteFile(filepath.Join(req.WorkDir, "src", "a.txt"), []byte("uno\ntres\n"), 0o644)
 	}}
 	var log bytes.Buffer
 	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
@@ -478,6 +602,12 @@ func TestRunAbortsOnRepeatedFailure(t *testing.T) {
 	attempts := st.Chunks[0].Attempts
 	if calls != 2 || len(attempts) != 2 || res.Stage != StageAborted {
 		t.Fatalf("llamadas al chef = %d, intentos = %d, etapa = %s", calls, len(attempts), res.Stage)
+	}
+	for i, att := range attempts {
+		want := fmt.Sprintf("entrega %d de [REDACTED:G4:email_address]", i+1)
+		if att.ChefOutput != want {
+			t.Errorf("chef_output del intento %d = %q, se esperaba %q", i+1, att.ChefOutput, want)
+		}
 	}
 	verdict := attempts[1].Verdict
 	if verdict == nil || !strings.Contains(verdict.Comment, "mismo fallo") || !strings.Contains(res.Message, verdict.Comment) {

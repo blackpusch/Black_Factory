@@ -200,20 +200,49 @@ func RunBastionDiff(ctx context.Context, worktree, baseCommit string, files []st
 		return nil, err
 	}
 
-	type fingerprint struct{ tool, rule, file, message string }
-	key := func(f BastionFinding) fingerprint {
+	// Solo se leen rutas de entrada que también existen en la base.
+	inBase := make(map[string]bool, len(baseFiles))
+	for _, file := range baseFiles {
+		inBase[file] = true
+	}
+	// SortBastion agrupa los hallazgos por archivo. Basta conservar el último.
+	var cachedPath string
+	var lines [][]byte
+	type fingerprint struct{ tool, rule, file, message, lineText string }
+	key := func(root string, f BastionFinding) (fingerprint, error) {
 		k := fingerprint{tool: f.Tool, rule: f.Rule, file: f.File}
 		if f.Tool == "opengrep" || f.Tool == "gitleaks" {
 			k.message = f.Message // los parsers ya normalizan los espacios con clip
 		}
-		return k
+		if f.Tool == "opengrep" && f.Line > 0 && inBase[f.File] {
+			path := filepath.Join(root, filepath.FromSlash(f.File))
+			if path != cachedPath {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					return fingerprint{}, fmt.Errorf("BASTION: leyendo %s: %w", f.File, err)
+				}
+				lines = bytes.Split(data, []byte{'\n'})
+				cachedPath = path
+			}
+			if f.Line <= len(lines) {
+				k.lineText = clip(string(lines[f.Line-1]), 200)
+			}
+		}
+		return k, nil
 	}
 	counts := make(map[fingerprint]int)
 	for _, f := range base {
-		counts[key(f)]++
+		k, err := key(dir, f)
+		if err != nil {
+			return nil, err
+		}
+		counts[k]++
 	}
 	for i, f := range current {
-		k := key(f)
+		k, err := key(worktree, f)
+		if err != nil {
+			return nil, err
+		}
 		if f.Tool != "gitleaks" && counts[k] > 0 {
 			counts[k]--
 			current[i].Preexisting = true

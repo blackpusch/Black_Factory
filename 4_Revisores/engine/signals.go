@@ -61,14 +61,45 @@ var signalRules = []struct {
 
 var reHunk = regexp.MustCompile(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 
+func isDiffHeader(line string) bool {
+	return strings.HasPrefix(line, "diff --git ") || strings.HasPrefix(line, "diff --cc ") || strings.HasPrefix(line, "diff --combined ")
+}
+
+// markSignalPairs marca los pares de un solo hunk antes de aplicar los límites.
+// Para cada forma canónica quedan pendientes líneas de un solo signo, en orden.
+func markSignalPairs(lines []string, start int, paired []bool) {
+	pending := make(map[string][]int)
+	for i := start; i < len(lines); i++ {
+		line := lines[i]
+		if strings.HasPrefix(line, "@@") || isDiffHeader(line) {
+			break
+		}
+		if len(line) == 0 || (line[0] != '-' && line[0] != '+') {
+			continue
+		}
+		key := strings.Join(strings.Fields(line[1:]), " ")
+		if key == "" {
+			continue
+		}
+		queue := pending[key]
+		if len(queue) > 0 && lines[queue[0]][0] != line[0] {
+			paired[queue[0]], paired[i] = true, true
+			pending[key] = queue[1:]
+		} else {
+			pending[key] = append(queue, i)
+		}
+	}
+}
+
 // BCSX-R07: Señales de operaciones sensibles
 
 // ScanSignals recorre las líneas añadidas y eliminadas de un diff unificado
 // (incluidos archivos nuevos y borrados) y devuelve las operaciones sensibles
 // con su archivo y línea: las añadidas con la ruta y la línea nuevas, y las
 // eliminadas (Removed) con la ruta y la línea de la versión anterior. Los
-// archivos de documentación no cuentan. truncated indica que se alcanzó un
-// límite y hay señales sin listar.
+// archivos de documentación no cuentan. En archivos modificados se omiten
+// los pares -/+ del mismo hunk que solo difieren en espacios o tabuladores.
+// truncated indica que se alcanzó un límite y hay señales sin listar.
 func ScanSignals(diff string) (out []Signal, truncated bool) {
 	newFile, oldFile := "", ""
 	newLine, oldLine := 0, 0
@@ -99,9 +130,11 @@ func ScanSignals(diff string) (out []Signal, truncated bool) {
 			out = append(out, Signal{Kind: r.kind, File: file, Line: line, Text: redact(clip(strings.TrimSpace(text), 160)), Removed: removed, InTest: IsTestPath(file)})
 		}
 	}
-	for _, l := range strings.Split(diff, "\n") {
+	lines := strings.Split(diff, "\n")
+	paired := make([]bool, len(lines))
+	for i, l := range lines {
 		switch {
-		case strings.HasPrefix(l, "diff --git ") || strings.HasPrefix(l, "diff --cc ") || strings.HasPrefix(l, "diff --combined "):
+		case isDiffHeader(l):
 			newFile, oldFile, skipNew, skipOld, header = "", "", true, true, true
 		case header && strings.HasPrefix(l, "--- "):
 			oldFile, skipOld = path(strings.TrimPrefix(l, "--- "), "a/")
@@ -111,17 +144,20 @@ func ScanSignals(diff string) (out []Signal, truncated bool) {
 			// resto de la cabecera (index, modos, Binary files…)
 		case strings.HasPrefix(l, "@@"):
 			header = false
+			if oldFile != "" && newFile != "" {
+				markSignalPairs(lines, i+1, paired)
+			}
 			if m := reHunk.FindStringSubmatch(l); m != nil {
 				oldLine, _ = strconv.Atoi(m[1])
 				newLine, _ = strconv.Atoi(m[2])
 			}
 		case strings.HasPrefix(l, "+"):
-			if !skipNew && newFile != "" {
+			if !paired[i] && !skipNew && newFile != "" {
 				scan(l[1:], newFile, newLine, false)
 			}
 			newLine++
 		case strings.HasPrefix(l, "-"):
-			if !skipOld && oldFile != "" {
+			if !paired[i] && !skipOld && oldFile != "" {
 				scan(l[1:], oldFile, oldLine, true)
 			}
 			oldLine++
