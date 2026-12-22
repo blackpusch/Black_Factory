@@ -3,6 +3,7 @@ package ring
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1203,6 +1204,7 @@ type CLIConfig struct {
 	GengisRoot string
 	TaskDir    string
 	TargetRepo string
+	ChefOutput string // Salida del Chef ya saneada para el intento activo de CheckChunk.
 	Runner     CommandRunner
 	WS         Workspace
 	Now        func() time.Time
@@ -1210,8 +1212,18 @@ type CLIConfig struct {
 	Out        io.Writer
 }
 
-// DecideOptions representa las banderas de confirmación o corrección QA del Preparador.
+// MarshalJSON omite chef_output en los intentos que no recibieron texto.
+func (a Attempt) MarshalJSON() ([]byte, error) {
+	type plainAttempt Attempt
+	return json.Marshal(struct {
+		plainAttempt
+		ChefOutput string `json:"chef_output,omitempty"`
+	}{plainAttempt(a), a.ChefOutput})
+}
+
+// DecideOptions indica el modo de decisión y las opciones de QA del Preparador.
 type DecideOptions struct {
+	AutoDecide bool
 	HasQAPass  bool
 	QAPass     bool
 	HasQANotes bool
@@ -1475,6 +1487,15 @@ func CheckChunk(ctx context.Context, cfg CLIConfig) error {
 		c.Attempts = append(c.Attempts, newAttempt(n, cfg.Now(), base))
 	}
 	att := &c.Attempts[len(c.Attempts)-1]
+	if att.ChefOutput == "" && strings.TrimSpace(cfg.ChefOutput) != "" {
+		att.ChefOutput = cfg.ChefOutput
+		// Si el QA ya terminó, no se vuelve a pasar por el guardado de qaStep.
+		if att.QADone {
+			if err := eng.save(st); err != nil {
+				return err
+			}
+		}
+	}
 	if att.QADone && att.Verdict == nil {
 		fmt.Fprintf(cfg.Out, "El chunk %s (intento %d) ya tiene QA registrado (%s); ejecuta 'gengis decide %s'.\n",
 			c.ID, att.N, qaResultWord(att.QAPassed), st.TaskID)
@@ -1563,7 +1584,7 @@ func DecideChunk(ctx context.Context, cfg CLIConfig, opts DecideOptions) error {
 		if err := applyManualQAOverride(eng, st, c, att, opts); err != nil {
 			return err
 		}
-	} else if strings.TrimSpace(att.PrepNotes) == "" || att.PrepNotes == autoVerifyQANote || att.PrepNotes == "verificación automática OK" {
+	} else if !opts.AutoDecide && (strings.TrimSpace(att.PrepNotes) == "" || att.PrepNotes == autoVerifyQANote || att.PrepNotes == "verificación automática OK") {
 		fmt.Fprintln(cfg.Out, "ADVERTENCIA: este intento no tiene revisión G5 manual del Preparador (usa --qa-pass=true|false y --qa-notes=\"...\" para registrarla).")
 	}
 

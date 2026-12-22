@@ -2,7 +2,9 @@ package ring
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -643,6 +645,54 @@ func (r failingRunner) Run(context.Context, string) (Evidence, error) {
 	return Evidence{}, r.err
 }
 
+func TestCheckChunk_ChefOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name, output, want string
+	}{
+		{"con texto", "  entrega\nlista  ", "  entrega\nlista  "},
+		{"vacío", "", ""},
+		{"solo espacios", " \t\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := CLIConfig{TaskDir: t.TempDir(), WS: NopWorkspace{}, Out: &bytes.Buffer{}, ChefOutput: tc.output}
+			store := FileStore{Path: filepath.Join(cfg.TaskDir, ".ring", "state.json")}
+			if err := store.Save(&State{
+				TaskID: "test", PlanApproved: true, Status: "RUNNING",
+				Chunks: []Chunk{{ID: "01_base", Status: StatusPending}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			check := func(want string) {
+				t.Helper()
+				if err := CheckChunk(t.Context(), cfg); err != nil {
+					t.Fatal(err)
+				}
+				raw, err := os.ReadFile(store.Path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var state State
+				if err := json.Unmarshal(raw, &state); err != nil {
+					t.Fatal(err)
+				}
+				if len(state.Chunks) != 1 || len(state.Chunks[0].Attempts) != 1 {
+					t.Fatalf("se esperaba un único intento activo en state.json: %s", raw)
+				}
+				if got := state.Chunks[state.Index].Attempts[0].ChefOutput; got != want {
+					t.Fatalf("chef_output = %q, se esperaba %q", got, want)
+				}
+				if want == "" && bytes.Contains(raw, []byte(`"chef_output"`)) {
+					t.Fatalf("chef_output vacío debe omitirse en state.json: %s", raw)
+				}
+			}
+			check(tc.want)
+			// Con QA ya registrado, solo se puede completar una salida pendiente.
+			cfg.ChefOutput = "segunda entrega"
+			check(cmp.Or(tc.want, cfg.ChefOutput))
+		})
+	}
+}
+
 func TestCheckChunk_FailureAfterCommitKeepsConsistentStateAndConvergesOnRetry(t *testing.T) {
 	repo := newGitRepo(t)
 	repo.write("src/app.txt", "base\n")
@@ -1061,7 +1111,7 @@ func TestPrintPlanSummaryWarnings(t *testing.T) {
 	})
 }
 
-func TestAutoVerifyNoteAndG5ReminderInDecide(t *testing.T) {
+func TestAutoVerifyNoteAndG5ReminderInDecideChunk(t *testing.T) {
 	ctx := context.Background()
 	setupCheckedTask := func(t *testing.T, id string) (string, string) {
 		t.Helper()
@@ -1112,6 +1162,23 @@ func TestAutoVerifyNoteAndG5ReminderInDecide(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), reminder) {
 			t.Fatalf("DecideChunk sin --qa-* debía emitir recordatorio G5:\n%s", out.String())
+		}
+	})
+
+	t.Run("auto_decide_sin_flags_qa_no_emite_recordatorio", func(t *testing.T) {
+		root, taskDir := setupCheckedTask(t, "t_g5_auto")
+		var out bytes.Buffer
+		if err := DecideChunk(ctx, CLIConfig{
+			GengisRoot: root,
+			TaskDir:    taskDir,
+			WS:         NopWorkspace{},
+			In:         strings.NewReader("GO_NEXT\nok\n"),
+			Out:        &out,
+		}, DecideOptions{AutoDecide: true}); err != nil {
+			t.Fatalf("DecideChunk falló: %v", err)
+		}
+		if strings.Contains(out.String(), reminder) {
+			t.Fatalf("DecideChunk con AutoDecide no debía emitir recordatorio G5:\n%s", out.String())
 		}
 	})
 

@@ -720,12 +720,20 @@ func (r *run) ringLoop(ctx context.Context) error {
 		if n := len(c.Attempts); n > 0 && c.Attempts[n-1].QADone && c.Attempts[n-1].Verdict == nil {
 			pending = true
 		}
+		var beforeFP, cleanOut string
 		if !pending {
-			if err := r.chef(ctx, man, c); err != nil {
+			if r.o.AutoDecide {
+				beforeFP = worktreeFingerprint(man.Worktree)
+			}
+			chefOut, err := r.chefWithOutput(ctx, man, c)
+			if err != nil {
 				return err
 			}
 			r.autoFormat(ctx, man, st.Scope, c.Scope)
-			if err := ring.CheckChunk(ctx, r.gengisCfg("")); err != nil {
+			cfg := r.gengisCfg("")
+			cleanOut = bfcore.RedactAllG4(strings.TrimSpace(chefOut))
+			cfg.ChefOutput = cleanOut
+			if err := ring.CheckChunk(ctx, cfg); err != nil {
 				return fmt.Errorf("gengis check: %w", err)
 			}
 		}
@@ -735,16 +743,53 @@ func (r *run) ringLoop(ctx context.Context) error {
 		}
 		cc := st.Chunks[st.Index]
 		att := cc.Attempts[len(cc.Attempts)-1]
+		if r.o.AutoDecide && !att.QAPassed && beforeFP != "" && chefNeedsClarification(cleanOut) &&
+			worktreeFingerprint(man.Worktree) == beforeFP {
+			// Dejar listo el siguiente intento para bf resume, sin iniciarlo aquí.
+			if att.N < st.MaxRetries {
+				const retry = "RETRY_CHUNK\nn\nbf: chef declaró bloqueo o pregunta; pausa para el Autor\n"
+				if err := r.applyChunkDecision(ctx, cc.ID, att.QAPassed, retry); err != nil {
+					return err
+				}
+			}
+			r.res.Stage = StageAclarar
+			r.res.Message = fmt.Sprintf("chef bloqueado o con pregunta en %s: %s", cc.ID, oneLineNotes(cleanOut))
+			return errStop
+		}
 		answer, err := r.decide(cc, att, st.MaxRetries)
 		if err != nil {
 			return err
 		}
-		r.event("GengiSWAP", "autor", strings.SplitN(answer, "\n", 2)[0], 0, map[string]any{"chunk": cc.ID, "qa_passed": att.QAPassed})
-		if err := ring.DecideChunk(ctx, r.gengisCfg(answer), ring.DecideOptions{}); err != nil && !errors.Is(err, ring.ErrAborted) {
-			return fmt.Errorf("gengis decide: %w", err)
+		if err := r.applyChunkDecision(ctx, cc.ID, att.QAPassed, answer); err != nil && !errors.Is(err, ring.ErrAborted) {
+			return err
 		}
 	}
 	return errors.New("demasiadas iteraciones en el anillo")
+}
+
+func chefNeedsClarification(cleanOut string) bool {
+	if strings.HasSuffix(cleanOut, "?") {
+		return true
+	}
+	lower := strings.ToLower(cleanOut)
+	for _, marker := range []string{
+		"contradicción", "contradice", "autorización", "bloqueo", "bloqueado",
+		"me detengo", "detengo y pregunto", "necesito confirmar", "stop and ask", "aclaración",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *run) applyChunkDecision(ctx context.Context, id string, qaPassed bool, answer string) error {
+	decision, _, _ := strings.Cut(answer, "\n")
+	r.event("GengiSWAP", "autor", decision, 0, map[string]any{"chunk": id, "qa_passed": qaPassed})
+	if err := ring.DecideChunk(ctx, r.gengisCfg(answer), ring.DecideOptions{AutoDecide: r.o.AutoDecide}); err != nil {
+		return fmt.Errorf("gengis decide: %w", err)
+	}
+	return nil
 }
 
 // decide devuelve la entrada para gengis decide: la decisión del Autor.
