@@ -24,6 +24,7 @@ var g4Seeds = []string{
 	"eyJabcdefg.eyJhijklmn.opqrstuvw",
 	"linea1\r\nlinea2\rlinea3\n",
 	"\xef\xbb\xbf/Users/x/",
+	strings.Repeat("Pwd=;", 16) + "Pwd" + "=" + "000", // Regresión d199b8558fd60f27
 }
 
 // RedactAllG4 sanitiza metadatos forenses: su salida no debe disparar ninguna regla G4.
