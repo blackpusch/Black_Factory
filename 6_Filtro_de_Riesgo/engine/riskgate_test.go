@@ -200,8 +200,10 @@ fi
 		notes                             []string
 	}{
 		{"solo previos", "alto error", "alto error", RouteFast, "", []string{highNote, errorNote}},
+		{"error con espacios distintos", "error previo", "  error  \tprevio  ", RouteFast, "", []string{errorNote}},
 		{"error nuevo", "alto", "alto error", RouteHITL, "opengrep bastion.test en src/a.txt:1", []string{highNote}},
-		{"alto nuevo", "error", "alto error", RouteHITL, "trivy CFG-1 en src/a.txt", []string{errorNote}},
+		{"alto nuevo", "error", "error\nalto", RouteHITL, "trivy CFG-1 en src/a.txt", []string{errorNote}},
+		{"error reescrito", "error viejo", "error nuevo", RouteHITL, "opengrep bastion.test en src/a.txt:1", nil},
 		{"secreto previo", "secreto", "secreto", RouteHITL, "gitleaks test en src/a.txt:1", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
