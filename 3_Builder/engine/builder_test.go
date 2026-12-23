@@ -395,9 +395,11 @@ func TestEvidenceDuplicateTaskTextsGoToTheRightTask(t *testing.T) {
 }
 
 func TestEvidenceRequiresGateAndBlocksG4(t *testing.T) {
-	t.Parallel()
+	const home = "/Us" + "ers/ana"
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	doc, res := taskFor(t, "- [ ] A — a")
-	writeState(t, res.TaskDir, []ring.Chunk{doneChunk("01_a", "cat /Users/alguien/secreto.txt"), {ID: "02_integracion"}}, nil)
+	writeState(t, res.TaskDir, []ring.Chunk{doneChunk("01_a", "cat /Us"+"ers/alguien/secreto.txt"), {ID: "02_integracion"}}, nil)
 	if _, err := Evidence(res.TaskDir); err == nil || !strings.Contains(err.Error(), "G4") {
 		t.Fatalf("evidencia con ruta personal debe bloquearse por G4: %v", err)
 	}
@@ -405,6 +407,90 @@ func TestEvidenceRequiresGateAndBlocksG4(t *testing.T) {
 	replaceSection(t, doc, "## Intent", "")
 	if _, err := Evidence(res.TaskDir); err == nil || !strings.Contains(err.Error(), "gate") {
 		t.Fatalf("un documento que ya no pasa su gate no debe recibir evidencia: %v", err)
+	}
+}
+
+func TestEvidenceCurrentHome(t *testing.T) {
+	const users = "/Us" + "ers/"
+	const home = users + "ana"
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	read := func(t *testing.T, path string) []byte {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	t.Run("registra una sola vez sin modificar el estado", func(t *testing.T) {
+		doc, res := taskFor(t, "- [ ] A — a")
+		cmd := "cat " + home + "/datos " + home + "\\archivo && cd " + home
+		writeState(t, res.TaskDir, []ring.Chunk{doneChunk("01_a", cmd), {ID: "02_integracion"}}, nil)
+		state := filepath.Join(res.TaskDir, ".ring", "state.json")
+		before := read(t, state)
+		if _, err := Evidence(res.TaskDir); err != nil {
+			t.Fatal(err)
+		}
+		first := read(t, doc)
+		want := "`cat $HOME/datos $HOME\\archivo && cd $HOME`"
+		if bytes.Contains(first, []byte(home)) || bytes.Count(first, []byte(want)) != 1 {
+			t.Fatalf("se esperaba el comando con $HOME una sola vez:\n%s", first)
+		}
+		if !bytes.Equal(before, read(t, state)) {
+			t.Fatal("Evidence modificó .ring/state.json")
+		}
+		if _, err := Evidence(res.TaskDir); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(first, read(t, doc)) {
+			t.Fatal("la segunda llamada a Evidence cambió el documento")
+		}
+	})
+
+	for _, tc := range []struct{ name, arg string }{
+		{"otro usuario", users + "otro/datos"},
+		{"ruta anidada de otro usuario", users + "otro" + home + "/datos"},
+		{"mismo prefijo", home + "x/datos"},
+		{"token", "ghp_" + strings.Repeat("a", 20)},
+		{"correo", "ana" + "@dominio.example"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, res := taskFor(t, "- [ ] A — a")
+			cmd := "cat " + home + "/datos " + tc.arg
+			writeState(t, res.TaskDir, []ring.Chunk{doneChunk("01_a", cmd), {ID: "02_integracion"}}, nil)
+			before := read(t, doc)
+			state := filepath.Join(res.TaskDir, ".ring", "state.json")
+			beforeState := read(t, state)
+			if _, err := Evidence(res.TaskDir); err == nil || !strings.Contains(err.Error(), "G4") {
+				t.Fatalf("se esperaba un error G4, se obtuvo %v", err)
+			}
+			if !bytes.Equal(before, read(t, doc)) {
+				t.Fatal("Evidence modificó el documento pese al bloqueo G4")
+			}
+			if !bytes.Equal(beforeState, read(t, state)) {
+				t.Fatal("Evidence modificó .ring/state.json pese al bloqueo G4")
+			}
+		})
+	}
+}
+
+func TestEvidenceHomeBoundaries(t *testing.T) {
+	const profile = `C:\Us` + `ers\ana`
+	const home = "/Us" + "ers/ana"
+	for _, tc := range []struct{ home, line, want string }{
+		{"", "cd /tmp", "cd /tmp"},
+		{"/", "cd /", "cd /"},
+		{`C:\`, `cd C:\`, `cd C:\`},
+		{home, home + home, "$HOME" + home},
+		{profile, `cd "` + profile + `" && dir ` + profile + `\datos`, `cd "$HOME" && dir $HOME\datos`},
+		{profile, profile + "x " + profile, profile + "x $HOME"},
+	} {
+		if got := evidenceWithHome([]string{tc.line}, tc.home)[0]; got != tc.want {
+			t.Errorf("home %q, línea %q: se obtuvo %q, se esperaba %q", tc.home, tc.line, got, tc.want)
+		}
 	}
 }
 

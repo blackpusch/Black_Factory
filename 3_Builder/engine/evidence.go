@@ -154,7 +154,44 @@ func (r resolved) done() bool {
 	return true
 }
 
-// Evidence lleva al documento la evidencia literal registrada por gengis en
+// evidenceWithHome sustituye la carpeta personal en las líneas ya formateadas.
+func evidenceWithHome(lines []string, home string) []string {
+	home = strings.TrimRight(home, `/\`)
+	if home == "" || filepath.Dir(home) == home || (len(home) == 2 && home[1] == ':') {
+		return lines
+	}
+	// La comilla invertida delimita el comando en Markdown. Comprueba también
+	// el inicio para no ocultar a G4 parte de una ruta ajena.
+	const delimiters = " \t\r\n\"'`|;&<>"
+	for i, line := range lines {
+		var out strings.Builder
+		for {
+			before, after, found := strings.Cut(line, home)
+			if !found {
+				break
+			}
+			start := out.Len() == 0
+			if before != "" {
+				start = strings.IndexByte(delimiters+"(=:", before[len(before)-1]) >= 0
+			}
+			end := after == "" || strings.IndexByte(delimiters+")/\\", after[0]) >= 0
+			out.WriteString(before)
+			if start && end {
+				out.WriteString("$HOME")
+			} else {
+				out.WriteString(home)
+			}
+			line = after
+		}
+		if out.Len() > 0 {
+			out.WriteString(line)
+			lines[i] = out.String()
+		}
+	}
+	return lines
+}
+
+// Evidence lleva al documento la evidencia registrada por gengis en
 // .ring/state.json: marca [x] las tareas cuyos chunks están todos DONE (QA PASS
 // + GO_NEXT del [AUTOR]) y añade a «## Evidence» comando, código de salida,
 // intento y commit. Exige que el documento (y, en un plan, su spec) siga
@@ -236,6 +273,9 @@ func Evidence(taskDir string) (EvidenceResult, error) {
 	}
 	if len(evidence) == 0 {
 		return res, nil
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		evidence = evidenceWithHome(evidence, home)
 	}
 	if g4 := bfcore.ScanG4("evidencia", strings.Join(evidence, "\n")); len(g4) > 0 {
 		return res, fmt.Errorf("la evidencia contiene datos sensibles (G4: %s); revisa los comandos de verificación de los chunks", g4[0].Message)
