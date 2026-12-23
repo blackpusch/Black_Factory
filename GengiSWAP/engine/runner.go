@@ -139,7 +139,8 @@ func (NopWorkspace) Commit(context.Context, string, []string) (string, error) { 
 func (NopWorkspace) Revert(context.Context, string) error                     { return nil }
 
 // GitWorkspace usa git.
-//   - Commit: git add -A -- <archivos> + git commit -- <archivos>; nunca "git add ." ni "add -A" sin ruta.
+//   - Commit prepara las rutas versionadas con git add -u y las nuevas con git add -A.
+//     Tanto add como commit reciben solo las rutas pendientes solicitadas.
 //   - Revert: los cambios sin commitear se guardan con git stash (recuperables) y los
 //     commits posteriores a base se deshacen con git revert --no-edit. Nunca reset --hard ni clean.
 type GitWorkspace struct{ Dir string }
@@ -235,7 +236,7 @@ func (g GitWorkspace) Commit(ctx context.Context, msg string, files []string) (s
 		}
 	}
 	if len(todo) > 0 {
-		if _, err := g.git(ctx, append([]string{"add", "-A", "--"}, todo...)...); err != nil {
+		if err := g.stageForCommit(ctx, todo); err != nil {
 			return "", err
 		}
 		staged, err := g.git(ctx, append([]string{"diff", "--cached", "--name-only", "--"}, todo...)...)
@@ -249,6 +250,48 @@ func (g GitWorkspace) Commit(ctx context.Context, msg string, files []string) (s
 		}
 	}
 	return g.Head(ctx)
+}
+
+func (g GitWorkspace) stageForCommit(ctx context.Context, todo []string) error {
+	out, err := g.git(ctx, append([]string{"ls-files", "-z", "--"}, todo...)...)
+	if err != nil {
+		return err
+	}
+	inIndex := map[string]bool{}
+	for _, f := range strings.Split(string(out), "\x00") {
+		if f != "" {
+			inIndex[f] = true
+		}
+	}
+	var tracked, untracked []string
+	for _, f := range todo {
+		if inIndex[f] {
+			tracked = append(tracked, f)
+			continue
+		}
+		// Un borrado ya preparado no está en el índice ni en el árbol.
+		// Se conserva en todo para el commit, pero add -A lo rechazaría.
+		if _, err := os.Lstat(filepath.Join(g.Dir, f)); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		untracked = append(untracked, f)
+	}
+
+	// add -A puede rechazar rutas versionadas dentro de carpetas ignoradas.
+	// Sin rutas, cualquiera de los dos comandos prepararía todo el árbol.
+	if len(tracked) > 0 {
+		if _, err := g.git(ctx, append([]string{"add", "-u", "--"}, tracked...)...); err != nil {
+			return err
+		}
+	}
+	if len(untracked) > 0 {
+		if _, err := g.git(ctx, append([]string{"add", "-A", "--"}, untracked...)...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (g GitWorkspace) Revert(ctx context.Context, base string) error {

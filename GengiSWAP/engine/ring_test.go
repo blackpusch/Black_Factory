@@ -970,6 +970,135 @@ func TestGitWorkspaceCommitAndRevertKeepHistory(t *testing.T) {
 	}
 }
 
+func TestGitWorkspaceCommitTrackedInIgnoredDir(t *testing.T) {
+	g := newGitRepo(t)
+	const ignoredPath = "tests/a_test.txt"
+	g.write(".gitignore", "tests\n")
+	g.write(ignoredPath, "a1\n")
+	g.write("b.txt", "b1\n")
+	g.git("add", "-f", "--", ".gitignore", ignoredPath, "b.txt")
+	g.git("commit", "-q", "-m", "base")
+
+	ws := GitWorkspace{Dir: g.dir}
+	ctx := context.Background()
+	g.write(ignoredPath, "a2\n")
+	g.write("b.txt", "b2\n")
+	g.write("c.txt", "c1\n")
+	if _, err := ws.Commit(ctx, "cambios mixtos", []string{ignoredPath, "b.txt", "c.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.git("show", "--format=", "--name-only", "HEAD"); got != "b.txt\nc.txt\n"+ignoredPath {
+		t.Fatalf("archivos del commit mixto: %q", got)
+	}
+
+	if err := os.Remove(filepath.Join(g.dir, ignoredPath)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.Commit(ctx, "borrar prueba", []string{ignoredPath}); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.git("ls-files", "--", ignoredPath); got != "" {
+		t.Fatalf("el archivo borrado sigue en el índice: %q", got)
+	}
+	if got := g.git("show", "--format=", "--name-only", "--diff-filter=D", "HEAD"); got != ignoredPath {
+		t.Fatalf("archivos borrados en HEAD: %q", got)
+	}
+}
+
+func TestGitWorkspaceCommitIgnoredDirAlreadyStaged(t *testing.T) {
+	g := newGitRepo(t)
+	const ignoredPath = "tests/a_test.txt"
+	g.write(".gitignore", "tests\n")
+	g.write(ignoredPath, "a1\n")
+	g.write("b.txt", "b1\n")
+	g.git("add", "-f", "--", ".gitignore", ignoredPath, "b.txt")
+	g.git("commit", "-q", "-m", "base")
+
+	g.write(ignoredPath, "a2\n")
+	g.write("b.txt", "b2\n")
+	g.write("c.txt", "c1\n")
+	g.git("add", "-f", "--", ignoredPath)
+	g.git("add", "--", "b.txt", "c.txt")
+
+	ws := GitWorkspace{Dir: g.dir}
+	if _, err := ws.Commit(context.Background(), "reintento", []string{ignoredPath, "b.txt", "c.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.git("show", "--format=", "--name-only", "HEAD"); got != "b.txt\nc.txt\n"+ignoredPath {
+		t.Fatalf("archivos del commit con cambios ya preparados: %q", got)
+	}
+
+	// Un borrado ya preparado sigue en HEAD, pero ya no aparece en ls-files.
+	g.git("rm", "--", ignoredPath)
+	if _, err := ws.Commit(context.Background(), "reintentar borrado", []string{ignoredPath}); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.git("show", "--format=", "--name-only", "--diff-filter=D", "HEAD"); got != ignoredPath {
+		t.Fatalf("borrado ya preparado ausente de HEAD: %q", got)
+	}
+}
+
+func TestGitWorkspaceCommitSkipsIgnoredUntracked(t *testing.T) {
+	g := newGitRepo(t)
+	g.write(".gitignore", "tests\n")
+	g.write("b.txt", "b1\n")
+	g.git("add", "--", ".gitignore", "b.txt")
+	g.git("commit", "-q", "-m", "base")
+
+	const ignoredPath = "tests/nuevo.txt"
+	g.write(ignoredPath, "nuevo\n")
+	g.write("b.txt", "b2\n")
+	ws := GitWorkspace{Dir: g.dir}
+	if _, err := ws.Commit(context.Background(), "actualizar b", []string{ignoredPath, "b.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.git("show", "--format=", "--name-only", "HEAD"); got != "b.txt" {
+		t.Fatalf("solo b.txt debía entrar en el commit: %q", got)
+	}
+	// dirty excluye los ignorados. Si uno llega a add, debe propagarse el error.
+	if err := ws.stageForCommit(context.Background(), []string{ignoredPath}); err == nil {
+		t.Fatal("se esperaba el rechazo de git add para un archivo ignorado sin versionar")
+	}
+	if got := g.git("ls-files", "--others", "--ignored", "--exclude-standard", "--", ignoredPath); got != ignoredPath {
+		t.Fatalf("%s debía seguir ignorado y sin versionar, git ls-files devolvió %q", ignoredPath, got)
+	}
+}
+
+func TestGitWorkspaceCommitOnlyListedFiles(t *testing.T) {
+	g := newGitRepo(t)
+	g.write("b.txt", "b1\n")
+	g.write("d.txt", "d1\n")
+	g.git("add", "--", "b.txt", "d.txt")
+	g.git("commit", "-q", "-m", "base")
+
+	g.write("b.txt", "b2\n")
+	g.write("d.txt", "d2\n")
+	ws := GitWorkspace{Dir: g.dir}
+	ctx := context.Background()
+	if _, err := ws.Commit(ctx, "actualizar b", []string{"b.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.git("show", "--format=", "--name-only", "HEAD"); got != "b.txt" {
+		t.Fatalf("solo b.txt debía entrar en el commit: %q", got)
+	}
+	// Si solo se pide un archivo nuevo, un add -u sin rutas prepararía d.txt.
+	g.write("c.txt", "c1\n")
+	if _, err := ws.Commit(ctx, "crear c", []string{"c.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.git("show", "--format=", "--name-only", "HEAD"); got != "c.txt" {
+		t.Fatalf("solo c.txt debía entrar en el commit: %q", got)
+	}
+	// g.git recorta el espacio inicial que distingue un cambio sin preparar.
+	status, err := ws.git(ctx, "status", "--porcelain", "-z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(status) != " M d.txt\x00" {
+		t.Fatalf("d.txt debía quedar modificado sin preparar, estado: %q", status)
+	}
+}
+
 func TestGitWorkspaceRetryScopeViolationCleansTree(t *testing.T) {
 	g := newGitRepo(t)
 	g.write("src/init.go", "package src\n")
