@@ -577,6 +577,100 @@ func TestRunAutoDecideChefOrdinaryFailure(t *testing.T) {
 	}
 }
 
+func TestRunAbortsOnNotExecutable(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("necesita sh")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	// Antes de la entrega, test sale con 1. Con el nuevo archivo de prueba,
+	// tanto la verificación como la roja llegan al ejecutable inexistente.
+	const cmd = "test -f src/a_test.go && ./bf-am28-no-existe"
+	var prompts []string
+	agents["prep"] = scriptedPrep(&prompts, prepPlan{verify: []string{cmd}, red: []string{cmd}})
+	calls := 0
+	agents["chef"] = MockAgent{ID: "chef", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		calls++
+		return "hecho", os.WriteFile(filepath.Join(req.WorkDir, "src", "a_test.go"), []byte("package app\n"), 0o644)
+	}}
+	var log bytes.Buffer
+	res, err := Run(t.Context(), opts(repo, vault, work, agents, &log))
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	st, err := loadState(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := st.Chunks[0].Attempts
+	if calls != 1 || len(attempts) != 1 || res.Stage != StageAborted {
+		t.Fatalf("llamadas al chef = %d, intentos = %d, etapa = %s", calls, len(attempts), res.Stage)
+	}
+	v := attempts[0].Verdict
+	if attempts[0].QAPassed || v == nil || v.Decision != ring.Abort ||
+		!strings.HasPrefix(v.Comment, "bf: el comando no se pudo ejecutar") ||
+		!strings.Contains(v.Comment, cmd) || !strings.Contains(v.Comment, "127") || !strings.Contains(res.Message, v.Comment) {
+		t.Fatalf("intento = %+v, veredicto = %+v, mensaje final = %q", attempts[0], v, res.Message)
+	}
+}
+
+func TestAutoDecideNotExecutableWithValidRed(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("necesita sh")
+	}
+	// El grep sale con 1 tanto en prepare como en la roja. Solo con la
+	// entrega se llega al comando inexistente en la verificación.
+	const cmd = "grep -q dos src/a.txt && ./bf-am28-no-existe"
+	for _, tc := range []struct {
+		name string
+		want ring.Decision
+	}{
+		{"solo 127", ring.Abort},
+		{"127 con violación de alcance", ring.RetryChunk},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, vault, work := setup(t)
+			agents, _ := mockFactory(t, "FTD", false)
+			var prompts []string
+			agents["prep"] = scriptedPrep(&prompts, prepPlan{verify: []string{cmd}, red: []string{cmd}})
+			if tc.want == ring.RetryChunk {
+				chef := agents["chef"].(MockAgent)
+				agents["chef"] = MockAgent{ID: chef.ID, Fam: chef.Fam, Fn: func(req AgentRequest) (string, error) {
+					if err := os.WriteFile(filepath.Join(req.WorkDir, "fuera.txt"), []byte("x"), 0o644); err != nil {
+						return "", err
+					}
+					return chef.Fn(req)
+				}}
+			}
+			var log bytes.Buffer
+			res, err := Run(t.Context(), opts(repo, vault, work, agents, &log))
+			if err != nil || res.Stage != StageAborted {
+				t.Fatalf("resultado = %+v, error = %v\n%s", res, err, log.String())
+			}
+			st, err := loadState(res.TaskDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := st.Chunks[0].Attempts
+			first := attempts[0]
+			if first.QAPassed || len(first.Evidence) != 1 || first.Evidence[0].ExitCode != 127 ||
+				len(first.RedEvidence) != 1 || first.RedEvidence[0].ExitCode != 1 ||
+				first.Verdict == nil || first.Verdict.Decision != tc.want {
+				t.Fatalf("se esperaba %s en el primer intento: %+v", tc.want, first)
+			}
+			if tc.want == ring.Abort {
+				if len(attempts) != 1 || !strings.Contains(res.Message, notExecutablePrefix) {
+					t.Fatalf("intentos = %d, mensaje = %q", len(attempts), res.Message)
+				}
+			} else if !slices.Equal(first.ScopeViolations, []string{"fuera.txt"}) || strings.Contains(res.Message, notExecutablePrefix) {
+				t.Fatalf("violaciones = %v, mensaje = %q", first.ScopeViolations, res.Message)
+			}
+		})
+	}
+}
+
 func TestRunAbortsOnRepeatedFailure(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -681,6 +775,7 @@ func TestRunReusesProjectTestAtHeadAndRerunsOnMerge(t *testing.T) {
 	// Los dos worktrees comparten el registro sin ensuciar el árbol de trabajo.
 	const suite = `git rev-parse HEAD >> "$(git rev-parse --git-common-dir)/ejecuciones"`
 	o.Tests = []string{suite}
+	base := git(t, repo, "rev-parse", "HEAD")
 	res, err := Run(t.Context(), o)
 	if err != nil || res.Stage != StageIntegrated {
 		t.Fatalf("integración: %+v %v\n%s", res, err, log.String())
@@ -702,9 +797,10 @@ func TestRunReusesProjectTestAtHeadAndRerunsOnMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{rv.Head, git(t, repo, "rev-parse", "main")}
+	// La comprobación previa de prepare la ejecuta una vez sobre la base, sin cambios.
+	want := []string{base, rv.Head, git(t, repo, "rev-parse", "main")}
 	if got := strings.Fields(string(runs)); !slices.Equal(got, want) {
-		t.Fatalf("ejecuciones de --test en %v, esperaba QA e integración en %v", got, want)
+		t.Fatalf("ejecuciones de --test en %v, esperaba comprobación previa, QA e integración en %v", got, want)
 	}
 }
 
@@ -2361,4 +2457,331 @@ func retryTextBusy(f func() error) error {
 		time.Sleep(50 * time.Millisecond)
 	}
 	return err
+}
+
+// ---------------------------------------------------------------- comprobación previa de comandos (AM28)
+
+func TestPrepCommandsREADME(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(filepath.Join("..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	paragraphs := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n\n")
+	for _, p := range paragraphs {
+		if !strings.Contains(p, notExecutablePrefix) {
+			continue
+		}
+		for _, want := range []string{"comprobación previa", "prepare", "ABORT", "126", "127"} {
+			if !strings.Contains(p, want) {
+				t.Errorf("falta %q en el párrafo de Orchestrator/README.md sobre %q", want, notExecutablePrefix)
+			}
+		}
+		return
+	}
+	t.Fatalf("falta %q en Orchestrator/README.md", notExecutablePrefix)
+}
+
+// prepPlan son los comandos que el Preparador simulado escribe en una respuesta.
+type prepPlan struct {
+	verify, red []string // chunks de tarea
+	integ       []string // chunk de integración (vacío: test -f src/a.txt)
+}
+
+var validPrep = prepPlan{verify: []string{"grep -q dos src/a.txt"}, red: []string{"grep -q dos src/a.txt"}}
+
+const prepFeedbackMark = "La comprobación previa rechazó estos comandos"
+
+func jsonText(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// scriptedPrep devuelve un Preparador simulado que en su llamada n responde
+// con plans[n] (la última se repite) y guarda los prompts que recibe.
+func scriptedPrep(prompts *[]string, plans ...prepPlan) Agent {
+	var mu sync.Mutex
+	return MockAgent{ID: "prep", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		mu.Lock()
+		*prompts = append(*prompts, req.Prompt)
+		p := plans[min(len(*prompts), len(plans))-1]
+		mu.Unlock()
+		integ := p.integ
+		if len(integ) == 0 {
+			integ = []string{"test -f src/a.txt"}
+		}
+		var parts []string
+		for _, m := range regexp.MustCompile(`### (\S+)`).FindAllStringSubmatch(req.Prompt, -1) {
+			if strings.Contains(m[1], "integracion") {
+				parts = append(parts, jsonText(m[1])+`:{"verify":`+jsonText(integ)+`,"failure_proof":"sin el archivo, test sale con 1"}`)
+			} else {
+				parts = append(parts, jsonText(m[1])+`:{"verify":`+jsonText(p.verify)+`,"red":`+jsonText(p.red)+`,"failure_proof":"sin la línea, grep sale con 1"}`)
+			}
+		}
+		return `{"chunks":{` + strings.Join(parts, ",") + `}}`, nil
+	}}
+}
+
+// chefAfterPrep envuelve al chef y anota sus llamadas y cuántas respuestas
+// del Preparador había cuando se le llamó por primera vez.
+func chefAfterPrep(agents map[string]Agent, prompts *[]string, calls, prepAtFirst *int) {
+	inner := agents["chef"].(MockAgent)
+	agents["chef"] = MockAgent{ID: inner.ID, Fam: inner.Fam, Fn: func(req AgentRequest) (string, error) {
+		if *calls == 0 {
+			*prepAtFirst = len(*prompts)
+		}
+		*calls++
+		return inner.Fn(req)
+	}}
+}
+
+// (1) y (2): un comando inexistente (127) o sin permiso de ejecución (126)
+// vuelve al Preparador una sola vez, con el comando en el feedback, y el chef
+// se llama solo cuando la respuesta corregida es válida.
+func TestPrepRejectsUnrunnableCommandOnce(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("necesita sh y permisos de Unix")
+	}
+	noExec := filepath.Join(t.TempDir(), "no-ejecutable.sh")
+	if err := os.WriteFile(noExec, []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, cmd, code string }{
+		{"127_inexistente", "bf-am28-no-existe src/a.txt", "127"},
+		{"126_sin_permiso_de_ejecucion", noExec + " src/a.txt", "126"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, vault, work := setup(t)
+			agents, _ := mockFactory(t, "FTD", false)
+			var prompts []string
+			agents["prep"] = scriptedPrep(&prompts, prepPlan{verify: []string{tc.cmd}, red: []string{tc.cmd}}, validPrep)
+			var chefCalls, prepAtChef int
+			chefAfterPrep(agents, &prompts, &chefCalls, &prepAtChef)
+			var log bytes.Buffer
+			o := opts(repo, vault, work, agents, &log)
+			o.Target = ""
+			res, err := Run(t.Context(), o)
+			if err != nil || res.Stage != StageReady {
+				t.Fatalf("%+v %v\n%s", res, err, log.String())
+			}
+			if len(prompts) != 2 {
+				t.Fatalf("el Preparador debía corregir una sola vez: %d llamadas", len(prompts))
+			}
+			if strings.Contains(prompts[0], prepFeedbackMark) || strings.Count(prompts[1], prepFeedbackMark) != 1 ||
+				!strings.Contains(prompts[1], "`"+tc.cmd+"`") || !strings.Contains(prompts[1], "salió con "+tc.code) {
+				t.Fatalf("feedback del segundo intento sin el comando o el código %s:\n%s", tc.code, prompts[1])
+			}
+			if chefCalls == 0 || prepAtChef != 2 {
+				t.Fatalf("el chef debía llamarse después de la corrección: llamadas=%d, respuestas del Preparador en su primera llamada=%d", chefCalls, prepAtChef)
+			}
+		})
+	}
+}
+
+// (3): si CheckCommand rechaza un comando, no se ejecuta ninguno de esa respuesta.
+func TestPrepCheckCommandRejectionRunsNothing(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("necesita sh")
+	}
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ejecutado")
+	ran := "echo x >> '" + marker + "'"
+	bad := "rm -rf '" + filepath.Join(dir, "nada") + "'"
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var prompts []string
+	agents["prep"] = scriptedPrep(&prompts, prepPlan{verify: []string{ran, bad}, red: []string{ran}}, validPrep)
+	var chefCalls, prepAtChef int
+	chefAfterPrep(agents, &prompts, &chefCalls, &prepAtChef)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Target = ""
+	res, err := Run(t.Context(), o)
+	if err != nil || res.Stage != StageReady {
+		t.Fatalf("%+v %v\n%s", res, err, log.String())
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("se ejecutó un comando de una respuesta con un comando rechazado (%v)", err)
+	}
+	if len(prompts) != 2 || !strings.Contains(prompts[1], "`"+bad+"`") || !strings.Contains(prompts[1], "CheckCommand no lo admite") {
+		t.Fatalf("esperaba un feedback con el comando rechazado (%d llamadas):\n%s", len(prompts), prompts[len(prompts)-1])
+	}
+	if chefCalls == 0 || prepAtChef != 2 {
+		t.Fatalf("el chef debía llamarse después de la corrección: llamadas=%d, respuestas=%d", chefCalls, prepAtChef)
+	}
+}
+
+// (4): si el Preparador insiste hasta agotar los intentos, el error nombra el
+// comando y el chef no se llama.
+func TestPrepGivesUpNamingCommandWithoutChef(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("necesita sh")
+	}
+	const missing = "bf-am28-sigue-sin-existir --version"
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var prompts []string
+	agents["prep"] = scriptedPrep(&prompts, prepPlan{verify: []string{missing}, red: []string{missing}})
+	var chefCalls, prepAtChef int
+	chefAfterPrep(agents, &prompts, &chefCalls, &prepAtChef)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.MaxRetries = 2
+	_, err := Run(t.Context(), o)
+	if err == nil || !strings.Contains(err.Error(), missing) || !strings.Contains(err.Error(), "127") {
+		t.Fatalf("el error debía nombrar el comando: %v\n%s", err, log.String())
+	}
+	if chefCalls != 0 {
+		t.Fatalf("el chef no debía llamarse: %d llamadas", chefCalls)
+	}
+	if len(prompts) != o.MaxRetries+1 {
+		t.Fatalf("el Preparador debía tener %d intentos, tuvo %d", o.MaxRetries+1, len(prompts))
+	}
+}
+
+// (5): un comando que sale con 1 o con 5 antes del cambio se acepta sin
+// feedback; uno que solo escribe un archivo ya ignorado por git, también.
+func TestPrepAcceptsExitOneAndFive(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("necesita sh")
+	}
+	repo, vault, work := setup(t)
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("*.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", ".gitignore")
+	git(t, repo, "commit", "-qm", "ignorar registros")
+	const one = "grep -q dos src/a.txt"
+	const five = "grep -q dos src/a.txt || exit 5"
+	const ignored = "echo x > comprobacion.log"
+	agents, _ := mockFactory(t, "FTD", false)
+	var prompts []string
+	agents["prep"] = scriptedPrep(&prompts, prepPlan{verify: []string{one, five, ignored}, red: []string{one}})
+	var chefCalls, prepAtChef int
+	chefAfterPrep(agents, &prompts, &chefCalls, &prepAtChef)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Target = ""
+	res, err := Run(t.Context(), o)
+	if err != nil || res.Stage != StageReady {
+		t.Fatalf("%+v %v\n%s", res, err, log.String())
+	}
+	if len(prompts) != 1 || chefCalls == 0 || prepAtChef != 1 {
+		t.Fatalf("las salidas 1 y 5 no debían dar feedback: %d llamadas al Preparador, %d al chef\n%s", len(prompts), chefCalls, prompts[len(prompts)-1])
+	}
+}
+
+// (6): el mismo comando en tres chunks se ejecuta una sola vez.
+func TestPrepRunsRepeatedCommandOnce(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("necesita sh")
+	}
+	counter := filepath.Join(t.TempDir(), "ejecuciones")
+	count := "echo x >> '" + counter + "'"
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	agents["spec"] = MockAgent{ID: "spec", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		return `{"intent":"Dos tareas.","scope":"Dentro: src/a.txt.","checklist":[{"task":"Añadir dos","check":"tiene dos"},{"task":"Añadir tres","check":"tiene tres"}],"next":"Construir."}`, nil
+	}}
+	var prompts []string
+	agents["prep"] = scriptedPrep(&prompts, prepPlan{verify: []string{count}, red: []string{count}, integ: []string{count}})
+	runsAtChef := -1
+	agents["chef"] = MockAgent{ID: "chef", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		raw, _ := os.ReadFile(counter)
+		runsAtChef = strings.Count(string(raw), "x\n")
+		return "", errors.New("chef simulado detenido")
+	}}
+	var log bytes.Buffer
+	res, err := Run(t.Context(), opts(repo, vault, work, agents, &log))
+	if err == nil || !strings.Contains(err.Error(), "chef simulado detenido") {
+		t.Fatalf("la corrida debía llegar al chef: %v\n%s", err, log.String())
+	}
+	files, _ := filepath.Glob(filepath.Join(res.TaskDir, "chunks", "*.md"))
+	with := 0
+	for _, f := range files {
+		if raw, _ := os.ReadFile(f); strings.Contains(string(raw), count) {
+			with++
+		}
+	}
+	if with != 3 {
+		t.Fatalf("el comando debía estar en 3 chunks, está en %d", with)
+	}
+	if len(prompts) != 1 || runsAtChef != 1 {
+		t.Fatalf("el comando repetido debía ejecutarse una vez antes del chef: %d ejecuciones, %d llamadas al Preparador", runsAtChef, len(prompts))
+	}
+}
+
+// (7): un comando que vence el tiempo límite se acepta y deja aviso en el registro.
+func TestPrepTimeoutAcceptedWithWarning(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("necesita sh")
+	}
+	const red = "grep -q dos src/a.txt"
+	const slow = red + " || exec sleep 2"
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var prompts []string
+	agents["prep"] = scriptedPrep(&prompts, prepPlan{verify: []string{red, slow}, red: []string{red}})
+	var chefCalls, prepAtChef int
+	chefAfterPrep(agents, &prompts, &chefCalls, &prepAtChef)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Target = ""
+	o.prepTimeout = 200 * time.Millisecond
+	res, err := Run(t.Context(), o)
+	if err != nil || res.Stage != StageReady {
+		t.Fatalf("%+v %v\n%s", res, err, log.String())
+	}
+	if len(prompts) != 1 || chefCalls == 0 {
+		t.Fatalf("el tiempo límite no debía rechazar el comando: %d llamadas al Preparador, %d al chef", len(prompts), chefCalls)
+	}
+	if !strings.Contains(log.String(), fmt.Sprintf("aviso: comprobación previa: %q venció el tiempo límite", slow)) {
+		t.Fatalf("falta el aviso del tiempo límite:\n%s", log.String())
+	}
+}
+
+// (8): un comando que crea un archivo versionable detiene la corrida, lo nombra
+// y el archivo sigue ahí.
+func TestPrepStopsWhenCommandLeavesFile(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("necesita sh")
+	}
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	var prompts []string
+	const red = "grep -q dos src/a.txt"
+	agents["prep"] = scriptedPrep(&prompts, prepPlan{
+		verify: []string{red, "echo x > nuevo.txt", "echo cambio >> src/a.txt", "echo cache > prueba.tmp"},
+		red:    []string{red},
+	})
+	var chefCalls, prepAtChef int
+	chefAfterPrep(agents, &prompts, &chefCalls, &prepAtChef)
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	// Los patrones de generados solo eximen archivos sin seguimiento.
+	o.IgnoreGenerated = []string{"*.tmp", "src/a.txt"}
+	res, err := Run(t.Context(), o)
+	if err == nil || !strings.Contains(err.Error(), "nuevo.txt") || !strings.Contains(err.Error(), "src/a.txt") || strings.Contains(err.Error(), "prueba.tmp") {
+		t.Fatalf("la corrida debía nombrar el archivo nuevo y el versionado, sin el efímero: %v\n%s", err, log.String())
+	}
+	if chefCalls != 0 || len(prompts) != 1 {
+		t.Fatalf("no debía llamarse al chef ni repetir el Preparador: chef=%d, Preparador=%d", chefCalls, len(prompts))
+	}
+	man, err := readManifest(res.TaskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{"nuevo.txt": "x\n", "src/a.txt": "uno\ncambio\n", "prueba.tmp": "cache\n"} {
+		if raw, err := os.ReadFile(filepath.Join(man.Worktree, path)); err != nil || string(raw) != want {
+			t.Fatalf("no debía borrarse ni revertirse %s: %q %v", path, raw, err)
+		}
+	}
 }

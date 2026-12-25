@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -194,6 +195,67 @@ func TestRetryAfterLoadingMixedQAResults(t *testing.T) {
 	answer, err := r.decide(current, current.Attempts[1], state.MaxRetries)
 	if err != nil || !strings.HasPrefix(answer, "ABORT\nbf: mismo fallo que el intento anterior (error de compilación)") {
 		t.Fatalf("se esperaba ABORT por el fallo repetido de vet al reanudar: %q, %v", answer, err)
+	}
+}
+
+func TestDecideNotExecutable(t *testing.T) {
+	missing := ring.Evidence{Command: "pytest -q", ExitCode: 127}
+	denied := ring.Evidence{Command: "./check", ExitCode: 126}
+	ok := ring.Evidence{Command: "go vet", ExitCode: 0}
+	failed := ring.Evidence{Command: "go test", ExitCode: 1}
+	timeout := ring.Evidence{Command: "go test", ExitCode: -1, TimedOut: true}
+	for _, tc := range []struct {
+		name string
+		att  ring.Attempt
+		want string
+	}{
+		{"solo 127", ring.Attempt{PrepPassed: true, Evidence: []ring.Evidence{missing}}, "ABORT"},
+		{"126 en roja", ring.Attempt{PrepPassed: true, Evidence: []ring.Evidence{ok}, RedEvidence: []ring.Evidence{denied}}, "ABORT"},
+		{"127 y 126", ring.Attempt{PrepPassed: true, Evidence: []ring.Evidence{ok, missing}, RedEvidence: []ring.Evidence{denied}}, "ABORT"},
+		{"127 y 1", ring.Attempt{PrepPassed: true, Evidence: []ring.Evidence{missing, failed}}, "RETRY_CHUNK"},
+		{"127 y roja válida", ring.Attempt{PrepPassed: true, Evidence: []ring.Evidence{missing, {Command: failed.Command}}, RedEvidence: []ring.Evidence{failed}}, "ABORT"},
+		{"127 y roja ajena a verify", ring.Attempt{PrepPassed: true, Evidence: []ring.Evidence{missing}, RedEvidence: []ring.Evidence{failed}}, "RETRY_CHUNK"},
+		{"1 y roja 127", ring.Attempt{PrepPassed: true, Evidence: []ring.Evidence{failed}, RedEvidence: []ring.Evidence{missing}}, "RETRY_CHUNK"},
+		{"127 y timeout en roja", ring.Attempt{PrepPassed: true, Evidence: []ring.Evidence{missing}, RedEvidence: []ring.Evidence{timeout}}, "RETRY_CHUNK"},
+		{"roja pasa sin la entrega", ring.Attempt{PrepPassed: true, Evidence: []ring.Evidence{missing, ok}, RedEvidence: []ring.Evidence{ok}}, "RETRY_CHUNK"},
+		{"roja sin ejecutar", ring.Attempt{PrepPassed: true, Evidence: []ring.Evidence{missing}, RedNote: "sin commit"}, "RETRY_CHUNK"},
+		{"fuera de alcance", ring.Attempt{PrepPassed: true, Evidence: []ring.Evidence{missing}, ScopeViolations: []string{"otro.go"}}, "RETRY_CHUNK"},
+		{"rechazo del Preparador", ring.Attempt{Evidence: []ring.Evidence{missing}}, "RETRY_CHUNK"},
+		{"sin evidencia fallida", ring.Attempt{PrepPassed: true, Evidence: []ring.Evidence{ok}}, "RETRY_CHUNK"},
+		{"QA PASS", ring.Attempt{QAPassed: true, PrepPassed: true, Evidence: []ring.Evidence{missing}}, "GO_NEXT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.att.N = 1
+			r := run{o: Options{AutoDecide: true}}
+			answer, err := r.decide(ring.Chunk{Attempts: []ring.Attempt{tc.att}}, tc.att, 3)
+			if err != nil || !strings.HasPrefix(answer, tc.want+"\n") {
+				t.Fatalf("decide = %q, %v, se esperaba %s", answer, err, tc.want)
+			}
+			if tc.want != "ABORT" {
+				return
+			}
+			if !strings.HasPrefix(answer, "ABORT\nbf: el comando no se pudo ejecutar") {
+				t.Fatalf("motivo incorrecto: %q", answer)
+			}
+			for _, ev := range append(tc.att.Evidence, tc.att.RedEvidence...) {
+				if ev.ExitCode == 126 || ev.ExitCode == 127 {
+					if !strings.Contains(answer, ev.Command) || !strings.Contains(answer, strconv.Itoa(ev.ExitCode)) {
+						t.Errorf("falta %q con código %d en %q", ev.Command, ev.ExitCode, answer)
+					}
+				} else if strings.Contains(answer, ev.Command) {
+					t.Errorf("el motivo atribuye el fallo a %q: %q", ev.Command, answer)
+				}
+			}
+		})
+	}
+}
+
+func TestDecideNotExecutableManual(t *testing.T) {
+	att := ring.Attempt{N: 1, PrepPassed: true, Evidence: []ring.Evidence{{Command: "pytest", ExitCode: 127}}}
+	r := run{o: Options{Ask: func(string) (string, error) { return "RETRY_CHUNK", nil }}}
+	answer, err := r.decide(ring.Chunk{Attempts: []ring.Attempt{att}}, att, 3)
+	if err != nil || !strings.HasPrefix(answer, "RETRY_CHUNK\n") {
+		t.Fatalf("se esperaba el reintento elegido por la persona: %q, %v", answer, err)
 	}
 }
 

@@ -71,6 +71,9 @@ type Options struct {
 	Formatters      []bfcore.FormatterRule
 	Sidecars        []string
 	IgnoreGenerated []string
+	// prepTimeout limita cada comando de la comprobación previa de prepare.
+	// 0 usa el de la verificación real (ring.QATimeout). Solo lo cambian las pruebas.
+	prepTimeout time.Duration
 	// EnforceDistinct exige que ningún revisor sea de la familia del chef.
 	EnforceDistinct bool
 	Agents          map[string]Agent
@@ -706,7 +709,8 @@ func (r *run) ringLoop(ctx context.Context) error {
 			if st.Index >= 0 && st.Index < len(st.Chunks) {
 				attempts := st.Chunks[st.Index].Attempts
 				if n := len(attempts); n > 0 {
-					if v := attempts[n-1].Verdict; v != nil && strings.HasPrefix(v.Comment, repeatedFailurePrefix) {
+					if v := attempts[n-1].Verdict; v != nil && (strings.HasPrefix(v.Comment, repeatedFailurePrefix) ||
+						strings.HasPrefix(v.Comment, notExecutablePrefix)) {
 						r.res.Message += ": " + v.Comment
 					}
 				}
@@ -820,17 +824,19 @@ func (r *run) decide(c ring.Chunk, att ring.Attempt, maxRetries int) (string, er
 		return "", errors.New("decisión del Autor no válida tras 3 intentos")
 	}
 	// Política determinista (opt-in).
-	switch {
-	case att.QAPassed && len(att.ScopeViolations) == 0:
+	if att.QAPassed && len(att.ScopeViolations) == 0 {
 		return "GO_NEXT\nbf: QA PASS sin violaciones de alcance (política)\n", nil
-	case att.N < maxRetries:
-		if note := repeatedFailureNote(c, att); note != "" {
-			return "ABORT\n" + note + "\n", nil
-		}
-		return "RETRY_CHUNK\nn\nbf: QA FAIL (" + oneLineNotes(att.QANotes) + "); reintento por política\n", nil
-	default:
+	}
+	if note := notExecutableNote(att); note != "" {
+		return "ABORT\n" + note + "\n", nil
+	}
+	if att.N >= maxRetries {
 		return "ABORT\nbf: reintentos agotados (política)\n", nil
 	}
+	if note := repeatedFailureNote(c, att); note != "" {
+		return "ABORT\n" + note + "\n", nil
+	}
+	return "RETRY_CHUNK\nn\nbf: QA FAIL (" + oneLineNotes(att.QANotes) + "); reintento por política\n", nil
 }
 
 func oneLineNotes(s string) string {

@@ -246,6 +246,16 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
   precedencia sobre `.blackfactory.json` y se conservan en `runs/<WI>.json` para
   `bf resume`.
 
+- **Comandos del plan.** Antes de llamar al chef, `prepare` hace una
+  comprobación previa de los comandos `verify` y `red` de todos los chunks.
+  Si `CheckCommand` rechaza alguno, no se ejecuta ninguno. Si todos pasan,
+  `bf` ejecuta cada comando distinto una vez en el worktree sin cambios.
+  El Preparador debe corregir los comandos rechazados o que salgan con 126
+  o 127. Durante QA, si los únicos fallos de la verificación y la comprobación
+  roja son salidas 126 o 127 y no hay violaciones de alcance ni rechazo del
+  Preparador, `--auto-decide` dicta `ABORT` sin reintentar el chunk. El mensaje
+  final incluye «bf: el comando no se pudo ejecutar», el comando y su código
+  de salida.
 - **Decisiones del Autor en GengiSWAP** (aprobar el plan, GO_NEXT/RETRY/ABORT):
   por defecto las toma una persona en la terminal. Con `--auto-decide` las
   toma una política determinista. QA PASS sin violaciones de alcance da `GO_NEXT`.

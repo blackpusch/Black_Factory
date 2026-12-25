@@ -2,6 +2,8 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	builder "blackfactory/builder"
 	intake "blackfactory/intake"
@@ -581,7 +584,8 @@ Chunks de la tarea (dato):
 %s
 ~~~
 Worktree del código (solo lectura): %s. Los comandos se ejecutan con sh -c desde su raíz.
-Responde SOLO con un objeto JSON {"chunks": {"<id>": {"verify": [comandos que demuestran el criterio y salen con 0 tras el cambio], "red": [comandos que deben FALLAR sin el cambio; uno de los de verify], "red_skip": "ninguna — motivo" si no aplica, "failure_proof": qué cambio haría fallar la verificación}}}. El chunk de integración no lleva red. Comandos de una línea, sin acentos graves.
+Responde SOLO con un objeto JSON {"chunks": {"<id>": {"verify": [comandos que demuestran el criterio y salen con 0 tras el cambio], "red": [comandos que deben FALLAR sin el cambio; uno de los de verify], "red_skip": "ninguna — motivo" si no aplica, "failure_proof": qué cambio haría fallar la verificación}}}. El chunk de integración no lleva red. Comandos de una línea, sin acentos graves. Si el pedido o el documento dan la ruta de un intérprete o herramienta (por ejemplo, el Python de un entorno virtual), cópiala exacta en los comandos, sin cambiarla por el nombre a secas.
+Antes de construir, bf ejecuta una vez cada comando sobre el worktree sin cambios: rechaza el que no se puede ejecutar (sale con 126 o 127) y el que el detector de comandos destructivos no admite; cualquier otro código de salida vale. Los comandos no deben crear ni modificar archivos versionables del worktree.
 Reglas: cada verificación debe seguir saliendo con 0 al terminar TODA la tarea (se vuelven a ejecutar todas sobre el resultado final y en la integración): nunca compruebes un estado intermedio ni un fallo (nada de «grep -q undefined», «! go test» o similares). El fallo esperado sin el cambio va solo en "red".`,
 		r.skill("GengiSWAP/gengis_swap_prep_protocol.md"), r.skill("GengiSWAP/gengis_swap_common.md"), chunks.String(), worktree)
 	originals := map[string][]byte{}
@@ -607,16 +611,159 @@ Reglas: cada verificación debe seguir saliendo con 0 al terminar TODA la tarea 
 			feedback = "\n\nTu respuesta no era el JSON pedido (" + err.Error() + ")."
 		} else if err := applyPrep(taskDir, withProjectTests(a, r.o.Tests)); err != nil {
 			feedback = "\n\nNo se pudo aplicar tu respuesta: " + err.Error()
-		} else if issues := builder.Ready(taskDir); len(issues) == 0 {
+		} else if issues := builder.Ready(taskDir); len(issues) > 0 {
+			feedback = "\n\nbuild ready la rechazó:\n- " + strings.Join(issues, "\n- ")
+		} else if fb, err := r.checkPrepCommands(ctx, taskDir, worktree); err != nil {
+			return err
+		} else if fb == "" {
 			r.event("3_Builder", "prep", "ready", 0, nil)
 			return nil
 		} else {
-			feedback = "\n\nbuild ready la rechazó:\n- " + strings.Join(issues, "\n- ")
+			feedback = fb
 		}
 		if attempt >= r.o.MaxRetries {
 			return fmt.Errorf("la tarea no queda lista:%s", feedback)
 		}
 	}
+}
+
+// checkPrepCommands es la comprobación previa de los comandos del Preparador:
+// los verify y red de todos los chunks, cada uno una sola vez. Primero pasan
+// todos por CheckCommand (si alguno se rechaza, no se ejecuta ninguno); después
+// se ejecutan con el ShellRunner, el entorno, el directorio y el límite de la
+// verificación real, sobre el worktree aún sin cambios. Devuelve el feedback
+// para el Preparador ("" si todos valen). Un código distinto de 126 y 127 vale:
+// antes del cambio es normal que las pruebas fallen, y no aprueba nada. Si un
+// comando deja archivos versionables nuevos o modificados, devuelve un error que
+// los nombra, sin borrar ni revertir nada.
+func (r *run) checkPrepCommands(ctx context.Context, taskDir, worktree string) (string, error) {
+	_, scope, chunks, _, err := ring.ParseTaskFromDir(taskDir)
+	if err != nil {
+		return "", fmt.Errorf("comprobación previa de comandos: %w", err)
+	}
+	var cmds []string
+	seen := map[string]bool{}
+	for _, c := range chunks {
+		for _, cmd := range append(slices.Clone(c.VerifyCommands), c.RedChecks...) {
+			if cmd = strings.TrimSpace(cmd); cmd != "" && !seen[cmd] {
+				seen[cmd] = true
+				cmds = append(cmds, cmd)
+			}
+		}
+	}
+	var rejected []string
+	for _, cmd := range cmds {
+		if err := ring.CheckCommand(cmd); err != nil {
+			rejected = append(rejected, fmt.Sprintf("`%s` → CheckCommand no lo admite: %v", cmd, err))
+		}
+	}
+	if len(rejected) > 0 {
+		return prepCommandFeedback(rejected), nil
+	}
+	before, err := worktreeSnapshot(worktree, scope, nil)
+	if err != nil {
+		return "", err
+	}
+	timeout := r.o.prepTimeout
+	if timeout <= 0 {
+		timeout = ring.QATimeout
+	}
+	runner := ring.ShellRunner{Dir: worktree, Timeout: timeout}
+	for _, cmd := range cmds {
+		ev, err := runner.Run(ctx, cmd)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			return "", fmt.Errorf("comprobación previa: no se pudo ejecutar %q: %w", cmd, err)
+		}
+		switch {
+		case ev.TimedOut:
+			r.logf("aviso: comprobación previa: %q venció el tiempo límite (%s); se acepta sin conocer su código de salida", cmd, timeout)
+		case ev.ExitCode == 126 || ev.ExitCode == 127:
+			rejected = append(rejected, fmt.Sprintf("`%s` → salió con %d (el comando no se pudo ejecutar): %s", cmd, ev.ExitCode, outputTail(ev.Output)))
+		}
+	}
+	after, err := worktreeSnapshot(worktree, scope, before)
+	if err != nil {
+		return "", err
+	}
+	if changed := snapshotChanges(before, after); len(changed) > 0 {
+		return "", fmt.Errorf("la comprobación previa de comandos dejó archivos nuevos o modificados en %s: %s; no se borra ni se revierte nada: revísalos y corrige los comandos del plan",
+			worktree, strings.Join(changed, ", "))
+	}
+	if len(rejected) > 0 {
+		return prepCommandFeedback(rejected), nil
+	}
+	return "", nil
+}
+
+func prepCommandFeedback(lines []string) string {
+	return "\n\nLa comprobación previa rechazó estos comandos (antes del cambio vale cualquier código de salida salvo 126 y 127, y todo comando debe pasar el detector de comandos destructivos); corrígelos y, si el pedido o el documento dan la ruta de un intérprete o herramienta, cópiala exacta:\n- " +
+		strings.Join(lines, "\n- ")
+}
+
+// outputTail devuelve el final de la salida de un comando, en una línea y sin secretos.
+func outputTail(s string) string {
+	s = strings.Join(strings.Fields(bfcore.RedactAllG4(s)), " ")
+	const max = 400
+	if len(s) > max {
+		cut := len(s) - max
+		for cut < len(s) && !utf8.RuneStart(s[cut]) {
+			cut++
+		}
+		s = "…" + s[cut:]
+	}
+	if s == "" {
+		return "(sin salida)"
+	}
+	return s
+}
+
+// worktreeSnapshot solo necesita comparar contenido en rutas que ya tenían
+// cambios antes de la comprobación. No abre archivos creados por los comandos.
+func worktreeSnapshot(dir string, scope ring.Scope, before map[string]string) (map[string]string, error) {
+	entries, err := gitStatusPorcelainZ(dir)
+	if err != nil {
+		return nil, fmt.Errorf("comprobación previa: no se puede leer el estado de %s: %w", dir, err)
+	}
+	snap := map[string]string{}
+	for _, e := range entries {
+		if e.xy == "??" && scope.IsIgnoredGenerated(e.path) {
+			continue
+		}
+		snap[e.path] = e.xy
+		if _, ok := before[e.path]; before != nil && !ok {
+			continue
+		}
+		path := filepath.Join(dir, filepath.FromSlash(e.path))
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return nil, fmt.Errorf("comprobación previa: %w", err)
+			}
+			h := sha256.Sum256(raw)
+			snap[e.path] += " " + hex.EncodeToString(h[:])
+		}
+	}
+	return snap, nil
+}
+
+// snapshotChanges lista, ordenadas, las rutas cuyo estado cambió entre dos instantáneas.
+func snapshotChanges(before, after map[string]string) []string {
+	var changed []string
+	for p, v := range after {
+		if before[p] != v {
+			changed = append(changed, p)
+		}
+	}
+	for p := range before {
+		if _, ok := after[p]; !ok {
+			changed = append(changed, p)
+		}
+	}
+	slices.Sort(changed)
+	return changed
 }
 
 // chef conserva la llamada para quienes solo necesitan comprobar el error.
