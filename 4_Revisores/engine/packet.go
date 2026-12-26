@@ -97,6 +97,11 @@ type PacketInfo struct {
 	BastionScanned bool                    `json:"bastion_scanned,omitempty"`
 	Bastion        []bfcore.BastionFinding `json:"bastion,omitempty"`
 	Iris           []IrisMeasurement       `json:"iris,omitempty"`
+	// IrisCommit es el commit de <tarea>/iris.json cuando el bloque iris de la
+	// base exige pantallas (siempre igual a Head); IrisExempt, los archivos de
+	// interfaz eximidos por no_screen con su motivo.
+	IrisCommit string          `json:"iris_commit,omitempty"`
+	IrisExempt []IrisExemption `json:"iris_exempt,omitempty"`
 }
 
 func git(dir string, args ...string) (string, error) {
@@ -184,6 +189,15 @@ func effectiveBase(man builder.Manifest, base, head string) (string, error) {
 		}
 	}
 	return base, nil
+}
+
+// EffectiveDiffBase expone effectiveBase con man.BaseCommit como base: es la
+// base con la que el paquete calcula los archivos cambiados. Quien necesite
+// los mismos archivos que el paquete (p. ej. la captura de IRIS del
+// Orquestador) debe usarla en lugar de man.BaseCommit, para no divergir tras
+// fusionar la rama destino.
+func EffectiveDiffBase(man builder.Manifest, head string) (string, error) {
+	return effectiveBase(man, strings.TrimSpace(man.BaseCommit), head)
 }
 
 // targetTips devuelve las puntas que representan la rama destino: la rama
@@ -539,6 +553,22 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 			return PacketInfo{}, "", err
 		}
 	}
+	// BCSX-R27: Capturas de IRIS del commit revisado
+	// IRIS con la configuración de la base: una interfaz sin pantalla declarada
+	// o unas capturas que no son del HEAD revisado detienen el paquete, aunque
+	// se genere a mano (fuera del Orquestador).
+	irisScreens, unscreened, irisExempt := IrisRequired(cfg, s.files)
+	if len(unscreened) > 0 {
+		return PacketInfo{}, "", fmt.Errorf("IRIS: interfaz sin pantalla declarada: %s", strings.Join(unscreened, ", "))
+	}
+	var irisCommit string
+	if len(irisScreens) > 0 {
+		m, err := VerifyIrisManifest(taskDir, s.head, irisScreens)
+		if err != nil {
+			return PacketInfo{}, "", err
+		}
+		irisCommit = m.Commit
+	}
 	iris, err := measureIris(taskDir, man.Worktree, s.base)
 	if err != nil {
 		return PacketInfo{}, "", fmt.Errorf("IRIS: %w", err)
@@ -569,7 +599,7 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 		Level: a.Level, LevelFiles: a.LevelFiles, SoftReasons: a.SoftReasons,
 		BCSXGuard:      bfcore.BCSXGuard(reg, s.files),
 		BastionScanned: cfg.Bastion, Bastion: bastion,
-		Iris: iris,
+		Iris: iris, IrisCommit: irisCommit, IrisExempt: irisExempt,
 	}
 	return info, s.diff, nil
 }
@@ -653,7 +683,7 @@ func packetMD(p PacketInfo, taskDir, diff string) string {
 			fmt.Fprintf(&b, "- %s %s (%s, %s)%s: %s\n", f.Tool, f.Rule, loc, f.Severity, marks, strings.ReplaceAll(f.Message, "`", "'"))
 		}
 	}
-	writeIrisMD(&b, p.Iris)
+	writeIrisMD(&b, p, taskDir)
 	b.WriteString(reworkScopeSection(p, taskDir))
 	b.WriteString(priorFindings(taskDir))
 	b.WriteString("\n## Estado de la construcción\n\n")

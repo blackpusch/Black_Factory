@@ -16,12 +16,87 @@ pero se trabaja pieza a pieza.
 | I6. Juicio dual y fusión de UI y UX | pendiente |
 | I7. Taller de Piezas | pendiente |
 | IW1. Driver web (`IRIS/web/iris_web.py`, Playwright + Chromium) | hecho |
-| IW2. Otros navegadores (p. ej. ego-lite) con el mismo recolector | pendiente |
+| IW2. Capturas en cada tarea (bloque `iris` de `.blackfactory.json`) | hecho |
+| IW3. Otros navegadores (p. ej. ego-lite) con el mismo recolector | pendiente |
 
 Si la tarea incluye capturas en `iris/`, [`4_Revisores`](../4_Revisores/README.md#medición-óptica-iris)
 guarda las mediciones en `packet.json` y las resume en `packet.md`.
 Al comprobar la revisión, `6_Filtro_de_Riesgo` recalcula las mediciones y
 rechaza el paquete si difieren de las guardadas.
+
+## Capturas en cada tarea (IW2)
+
+Con el bloque `iris` en el `.blackfactory.json` de la rama base, el
+Orquestador captura con `iris_web.py` cada pantalla que exige el cambio, sobre
+el HEAD revisado y antes de los revisores, y `4_Revisores` no genera el paquete
+sin esas capturas (BCSX-R27). Sin el bloque, nada cambia. Ejemplo genérico
+(todo inventado):
+
+```json
+{
+  "iris": {
+    "server": ["node", "muestra/servidor.js"],
+    "ready": "/salud",
+    "start_timeout_seconds": 60,
+    "screens": [
+      { "name": "inicio", "path": "/", "files": ["web/inicio.html", "web/estilos/*.css"] }
+    ],
+    "no_screen": [
+      { "files": ["web/correo/*.html"], "reason": "plantillas de correo, sin pantalla en el navegador" }
+    ]
+  }
+}
+```
+
+`width` y `height` (200–4000, por defecto 1440×1000) se pasan a `--width` y
+`--height`; `name` es el `--surface`. Detalles de cada campo en
+[Orchestrator](../Orchestrator/README.md#capturas-de-iris-en-cada-tarea-iris).
+Las capturas quedan en `<tarea>/iris/<name>/`, atadas al commit por
+`<tarea>/iris.json` (SHA-256 de los tres archivos), y las anteriores en
+`<tarea>/iris-anteriores/<commit corto>/`.
+
+### Servidor de muestra
+
+El proyecto escribe un servidor solo para IRIS, que el Orquestador arranca en
+el worktree de la tarea con el entorno filtrado. Requisitos:
+
+- escuchar **solo en `127.0.0.1`**, en el puerto que recibe en `IRIS_PORT`
+  (libre y distinto en cada captura; nunca uno fijo). `ready` debe responder
+  `200` antes de `start_timeout_seconds`;
+- servir **datos inventados**, **sin base de datos real** ni servicios con
+  datos reales. Si una pantalla pide sesión, la resuelve el propio servidor
+  con datos de prueba: Black Factory no maneja claves, cookies ni sesiones;
+- **no escribir en el repositorio**: el worktree debe seguir limpio y en el
+  mismo commit después de detenerlo. Si no, la captura falla nombrando los
+  archivos, que no se borran ni se revierten;
+- **no separar a sus hijos de su grupo de procesos** (sin `setsid`, `nohup` ni
+  demonios): el grupo entero se detiene siempre, también ante un error o una
+  cancelación, pero un hijo separado queda fuera.
+
+**Límite en Windows:** la parada usa `taskkill /T /F` sobre el proceso
+principal; si este ya terminó y dejó hijos vivos, puede que no se encuentren y
+sigan en marcha. En Unix se cierra el grupo entero. Las pruebas que dependen de
+`sh`, señales o grupos de procesos se omiten en Windows.
+
+### Bloqueos y qué hacer
+
+- **`IRIS: interfaz sin pantalla declarada: <archivos>`**: un archivo de
+  interfaz no lo cubre ninguna pantalla ni lo exime `no_screen`. Declara su
+  pantalla (o su exención con motivo) en la rama base. Si se detectó antes de
+  construir, por una ruta concreta del documento, `bf resume <registro>`
+  repite la comprobación. Si se detectó en los archivos construidos, la tarea
+  queda `incomplete` y hace falta una corrida nueva, porque la tarea usa la
+  configuración de su commit base.
+- **`IRIS: no se pudo capturar la pantalla <name>: <motivo>`**: el servidor
+  terminó antes, `ready` no respondió `200` a tiempo, `iris_web.py` salió con
+  error (por ejemplo, falta `IRIS/web/instalar.sh`) o el worktree cambió. La
+  tarea queda `incomplete`, sin revisores, con el final de la salida
+  redactado. Corrige la causa y ejecuta `bf resume <registro>`; con el mismo
+  commit y las mismas huellas, la captura se reutiliza.
+
+**Antes de activar el bloque**, declara en `screens` (o exime en `no_screen`)
+todas las pantallas que el proyecto ya usa: desde ese commit, toda tarea que
+toque un archivo de interfaz sin pantalla se detiene.
 
 ## `iris-optics` (I2)
 
@@ -201,4 +276,4 @@ motivo; con ella, la falta de Playwright es un fallo.
 `testdata/` solo contiene imágenes sintéticas. El caso `ink_720` es del banco de
 I2: 30 nodos con verdad exacta, incluidos los 6 pares APCA publicados. Los
 casos `ssim_*` se recortaron de él, y su oráculo es scikit-image 0.26.0. Ninguna
-captura ni recurso gráfico de the-game entra en el repo.
+captura ni recurso gráfico de otro proyecto entra en el repo.

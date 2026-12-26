@@ -1,6 +1,7 @@
 package bfcore
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,6 +95,48 @@ func TestValidateFormatterRule_RejectsAllShells(t *testing.T) {
 		}
 		if err := ValidateFormatterRule(rule); err == nil {
 			t.Errorf("ValidateFormatterRule(%q) expected error for forbidden shell, got nil", shell)
+		}
+	}
+}
+
+// Los mensajes de los formateadores deben quedar identicos tras extraer validateExecArgv.
+func TestValidateFormatterRule_CommandMessagesUnchanged(t *testing.T) {
+	cases := []struct {
+		cmd  []string
+		want string
+	}{
+		{nil, "regla de formateador invalida: command no puede estar vacio"},
+		{[]string{"  "}, "regla de formateador invalida: command[0] no puede estar vacio"},
+		{[]string{"go fmt"}, `regla de formateador invalida: command[0] "go fmt" no puede contener espacios`},
+		{[]string{"/usr/bin/gofmt"}, `regla de formateador invalida: command[0] "/usr/bin/gofmt" no puede contener rutas con '/' o '\'`},
+		{[]string{`bin\gofmt`}, `regla de formateador invalida: command[0] "bin\\gofmt" no puede contener rutas con '/' o '\'`},
+		{[]string{"Bash.EXE", "-c", "x"}, `regla de formateador invalida: interprete de shell prohibido "Bash.EXE"`},
+	}
+	for _, c := range cases {
+		err := ValidateFormatterRule(FormatterRule{Extensions: []string{".go"}, Command: c.cmd})
+		if err == nil || err.Error() != c.want {
+			t.Errorf("command %q: error = %v, want %q", c.cmd, err, c.want)
+		}
+	}
+}
+
+func TestValidateExecArgv(t *testing.T) {
+	out, err := validateExecArgv([]string{"gofmt", "-w"}, "p", "server")
+	if err != nil || len(out) != 2 || out[0] != "gofmt" || out[1] != "-w" {
+		t.Fatalf("validateExecArgv valido = %q, %v", out, err)
+	}
+	in := []string{"python3", "-m", "http.server"}
+	out, _ = validateExecArgv(in, "p", "server")
+	out[1] = "cambiado"
+	if in[1] != "-m" {
+		t.Fatal("validateExecArgv debe devolver una copia")
+	}
+	if _, err := validateExecArgv(nil, "iris invalido", "server"); err == nil || err.Error() != "iris invalido: server no puede estar vacio" {
+		t.Fatalf("argv vacio: %v", err)
+	}
+	for _, bad := range [][]string{{"py thon"}, {"/usr/bin/python"}, {"sh", "-c", "x"}, {"bash"}, {"cmd.exe"}, {""}} {
+		if _, err := validateExecArgv(bad, "p", "server"); err == nil || !strings.HasPrefix(err.Error(), "p: ") {
+			t.Errorf("validateExecArgv(%q) = %v, want error con prefijo", bad, err)
 		}
 	}
 }
@@ -420,4 +463,307 @@ func TestShortLaneOnlyFromBase(t *testing.T) {
 	if m, _ := MergeProjectConfig(ProjectConfig{ShortLane: true}, ProjectConfig{}); !m.ShortLane {
 		t.Fatal("short_lane de la base")
 	}
+}
+
+func TestParseProjectConfigIrisDefaults(t *testing.T) {
+	raw := []byte(`{
+		"iris": {
+			"server": ["node", "demo/server.js"],
+			"ready": "/salud",
+			"screens": [
+				{"name": "inicio", "path": "/", "files": ["web/index.html"]}
+			]
+		}
+	}`)
+	cfg, err := ParseProjectConfig(raw)
+	if err != nil {
+		t.Fatalf("ParseProjectConfig: %v", err)
+	}
+	if cfg.Iris == nil {
+		t.Fatal("cfg.Iris es nil")
+	}
+	if got := cfg.Iris.StartTimeoutSeconds; got != 60 {
+		t.Errorf("start_timeout_seconds = %d, want 60", got)
+	}
+	if len(cfg.Iris.Screens) != 1 {
+		t.Fatalf("screens = %d, want 1", len(cfg.Iris.Screens))
+	}
+	s := cfg.Iris.Screens[0]
+	if s.Width != 1440 || s.Height != 1000 {
+		t.Errorf("width x height = %dx%d, want 1440x1000", s.Width, s.Height)
+	}
+	if s.Name != "inicio" || s.Path != "/" || len(s.Files) != 1 || s.Files[0] != "web/index.html" {
+		t.Errorf("pantalla inesperada: %+v", s)
+	}
+	if cfg.Iris.Ready != "/salud" || len(cfg.Iris.Server) != 2 || cfg.Iris.Server[0] != "node" {
+		t.Errorf("iris inesperado: %+v", cfg.Iris)
+	}
+
+	// Sin bloque iris, el campo queda nil.
+	if cfg, err := ParseProjectConfig([]byte(`{"maturity":"beta"}`)); err != nil || cfg.Iris != nil {
+		t.Fatalf("sin iris: %+v %v", cfg, err)
+	}
+}
+
+func TestNormalizeIrisRejectsInvalidPathsAndNames(t *testing.T) {
+	screen := func(name, path string, files ...string) IrisScreen {
+		return IrisScreen{Name: name, Path: path, Files: files}
+	}
+	base := func() IrisConfig {
+		return IrisConfig{
+			Server:  []string{"node", "demo/server.js"},
+			Ready:   "/salud",
+			Screens: []IrisScreen{screen("inicio", "/", "web/index.html")},
+		}
+	}
+
+	// El bloque base es válido; sin esto, la tabla no probaría nada.
+	if _, err := normalizeAndValidateIris(base()); err != nil {
+		t.Fatalf("bloque base debe aceptarse: %v", err)
+	}
+	for _, ok := range []func(*IrisConfig){
+		func(c *IrisConfig) { c.Ready = "/" },
+		func(c *IrisConfig) { c.Ready = "/api/salud?x=1" },
+		func(c *IrisConfig) { c.Screens[0].Path = "/panel/ajustes#top" },
+		func(c *IrisConfig) { c.Screens[0].Name = strings.Repeat("a", 60) },
+		func(c *IrisConfig) { c.Screens[0].Name = "panel-2" },
+		func(c *IrisConfig) {
+			c.Screens = append(c.Screens, screen("ajustes", "/ajustes", "web/ajustes/**"))
+		},
+	} {
+		c := base()
+		ok(&c)
+		if _, err := normalizeAndValidateIris(c); err != nil {
+			t.Errorf("variante valida rechazada (%+v): %v", c, err)
+		}
+	}
+
+	cases := []struct {
+		name string
+		mut  func(*IrisConfig)
+	}{
+		{"ready sin barra", func(c *IrisConfig) { c.Ready = "salud" }},
+		{"ready vacio", func(c *IrisConfig) { c.Ready = "" }},
+		{"ready con doble barra inicial", func(c *IrisConfig) { c.Ready = "//h/salud" }},
+		{"ready con doble barra interna", func(c *IrisConfig) { c.Ready = "/a//b" }},
+		{"ready con esquema y dominio", func(c *IrisConfig) { c.Ready = "http://h/x" }},
+		{"path sin barra", func(c *IrisConfig) { c.Screens[0].Path = "inicio" }},
+		{"path vacio", func(c *IrisConfig) { c.Screens[0].Path = "" }},
+		{"path con doble barra inicial", func(c *IrisConfig) { c.Screens[0].Path = "//h/x" }},
+		{"path con doble barra interna", func(c *IrisConfig) { c.Screens[0].Path = "/a//b" }},
+		{"path con esquema y dominio", func(c *IrisConfig) { c.Screens[0].Path = "http://h/x" }},
+		{"path con barra invertida", func(c *IrisConfig) { c.Screens[0].Path = `/a\b` }},
+		{"path con espacio", func(c *IrisConfig) { c.Screens[0].Path = "/a b" }},
+		{"name con mayusculas", func(c *IrisConfig) { c.Screens[0].Name = "Inicio" }},
+		{"name de 61 caracteres", func(c *IrisConfig) { c.Screens[0].Name = strings.Repeat("a", 61) }},
+		{"name vacio", func(c *IrisConfig) { c.Screens[0].Name = "" }},
+		{"name con punto", func(c *IrisConfig) { c.Screens[0].Name = "a.b" }},
+		{"name repetido", func(c *IrisConfig) {
+			c.Screens = append(c.Screens, screen("inicio", "/otra", "web/otra.html"))
+		}},
+		{"files vacio", func(c *IrisConfig) { c.Screens[0].Files = []string{} }},
+		{"files nil", func(c *IrisConfig) { c.Screens[0].Files = nil }},
+		{"files con patron vacio", func(c *IrisConfig) { c.Screens[0].Files = []string{"  "} }},
+		{"files con traversal", func(c *IrisConfig) { c.Screens[0].Files = []string{"../x.html"} }},
+		{"screens vacio", func(c *IrisConfig) { c.Screens = []IrisScreen{} }},
+		{"screens nil", func(c *IrisConfig) { c.Screens = nil }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base()
+			tc.mut(&c)
+			if _, err := normalizeAndValidateIris(c); err == nil {
+				t.Fatalf("debe dar error: %+v", c)
+			}
+			// También por la vía pública: ParseProjectConfig.
+			raw, err := json.Marshal(ProjectConfig{Iris: &c})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ParseProjectConfig(raw); err == nil {
+				t.Fatalf("ParseProjectConfig debe dar error: %s", raw)
+			}
+		})
+	}
+}
+
+func TestNormalizeIrisServerAndNoScreen(t *testing.T) {
+	base := func() IrisConfig {
+		return IrisConfig{
+			Server:  []string{"node", "demo/server.js"},
+			Ready:   "/salud",
+			Screens: []IrisScreen{{Name: "inicio", Path: "/", Files: []string{"web/index.html"}}},
+		}
+	}
+	noScreen := func(reason string, files ...string) func(*IrisConfig) {
+		return func(c *IrisConfig) {
+			c.NoScreen = []IrisNoScreen{{Reason: reason, Files: files}}
+		}
+	}
+	server := func(argv ...string) func(*IrisConfig) {
+		return func(c *IrisConfig) { c.Server = argv }
+	}
+
+	valid := []struct {
+		name string
+		mut  func(*IrisConfig)
+	}{
+		{"base", func(*IrisConfig) {}},
+		{"no_screen *.html", noScreen("plantillas de correo", "*.html")},
+		{"no_screen *.*", noScreen("sin pantalla propia", "*.*")},
+	}
+	for _, tc := range valid {
+		t.Run("acepta/"+tc.name, func(t *testing.T) {
+			c := base()
+			tc.mut(&c)
+			out, err := normalizeAndValidateIris(c)
+			if err != nil {
+				t.Fatalf("debe aceptarse: %v", err)
+			}
+			if len(c.NoScreen) > 0 && (len(out.NoScreen) != 1 || out.NoScreen[0].Files[0] != c.NoScreen[0].Files[0] || out.NoScreen[0].Reason != c.NoScreen[0].Reason) {
+				t.Fatalf("no_screen alterado: %+v", out.NoScreen)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		mut  func(*IrisConfig)
+	}{
+		{"server vacio", server()},
+		{"server nil", func(c *IrisConfig) { c.Server = nil }},
+		{"server con ruta", server("/usr/bin/python")},
+		{"server con espacio", server("py thon")},
+		{"server sh -c", server("sh", "-c", "x")},
+		{"server bash", server("bash")},
+		{"server cmd.exe", server("cmd.exe")},
+		{"no_screen reason vacio", noScreen("", "web/correo.html")},
+		{"no_screen reason en blanco", noScreen("   ", "web/correo.html")},
+		{"no_screen files vacio", noScreen("motivo")},
+		{"no_screen *", noScreen("motivo", "*")},
+		{"no_screen **/*", noScreen("motivo", "**/*")},
+		{"no_screen punto", noScreen("motivo", ".")},
+		{"no_screen barra", noScreen("motivo", "/")},
+		{"no_screen patron vacio", noScreen("motivo", "  ")},
+	}
+	for _, tc := range invalid {
+		t.Run("rechaza/"+tc.name, func(t *testing.T) {
+			c := base()
+			tc.mut(&c)
+			if _, err := normalizeAndValidateIris(c); err == nil {
+				t.Fatalf("debe dar error: %+v", c)
+			}
+			raw, err := json.Marshal(ProjectConfig{Iris: &c})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ParseProjectConfig(raw); err == nil {
+				t.Fatalf("ParseProjectConfig debe dar error: %s", raw)
+			}
+		})
+	}
+}
+
+func TestParseProjectConfigIrisLimits(t *testing.T) {
+	block := func(screen string, timeout string) []byte {
+		return []byte(`{"iris": {"server": ["node", "s.js"], "ready": "/", ` + timeout +
+			`"screens": [{"name": "inicio", "path": "/", "files": ["a.html"]` + screen + `}]}}`)
+	}
+	valid := []struct{ screen, timeout string }{
+		{`, "width": 200, "height": 200`, `"start_timeout_seconds": 1, `},
+		{`, "width": 4000, "height": 4000`, `"start_timeout_seconds": 300, `},
+	}
+	for _, v := range valid {
+		if _, err := ParseProjectConfig(block(v.screen, v.timeout)); err != nil {
+			t.Errorf("%q %q debe aceptarse: %v", v.screen, v.timeout, err)
+		}
+	}
+	invalid := []struct{ screen, timeout string }{
+		{`, "width": 199`, ``},
+		{`, "width": 4001`, ``},
+		{`, "height": 199`, ``},
+		{`, "height": 4001`, ``},
+		{`, "width": -1`, ``},
+		{``, `"start_timeout_seconds": 301, `},
+		{``, `"start_timeout_seconds": -1, `},
+	}
+	for _, v := range invalid {
+		if _, err := ParseProjectConfig(block(v.screen, v.timeout)); err == nil {
+			t.Errorf("%q %q debe rechazarse", v.screen, v.timeout)
+		}
+	}
+}
+
+func TestMergeProjectConfigIrisFromBase(t *testing.T) {
+	base, err := ParseProjectConfig([]byte(`{"iris": {"server": ["node", "s.js"], "ready": "/salud",
+		"screens": [{"name": "inicio", "path": "/", "files": ["web/index.html"]}],
+		"no_screen": [{"files": ["web/correo/*.html"], "reason": "plantillas de correo"}]}}`))
+	if err != nil {
+		t.Fatalf("base: %v", err)
+	}
+	if base.Iris == nil {
+		t.Fatal("la base debe tener iris")
+	}
+	marshal := func(v any) string {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	want := marshal(base.Iris)
+
+	otherScreen := &IrisConfig{
+		Server: []string{"python3", "otro.py"}, Ready: "/", StartTimeoutSeconds: 5,
+		Screens: []IrisScreen{{Name: "ajustes", Path: "/ajustes", Width: 800, Height: 600, Files: []string{"web/ajustes.html"}}},
+	}
+	extraNoScreen := cloneIris(base.Iris)
+	extraNoScreen.NoScreen = append(extraNoScreen.NoScreen, IrisNoScreen{Files: []string{"web/*.html"}, Reason: "todo eximido"})
+
+	cases := []struct {
+		name string
+		ov   *IrisConfig
+	}{
+		{"rama-sin-iris", nil},
+		{"rama-con-otra-pantalla", otherScreen},
+		{"rama-con-no-screen-extra", extraNoScreen},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			merged, err := MergeProjectConfig(base, ProjectConfig{Iris: tc.ov})
+			if err != nil {
+				t.Fatalf("MergeProjectConfig: %v", err)
+			}
+			if merged.Iris == nil {
+				t.Fatal("el resultado debe conservar el iris de la base")
+			}
+			if got := marshal(merged.Iris); got != want {
+				t.Fatalf("iris fusionado = %s; quiero el de la base %s", got, want)
+			}
+			if merged.Iris == base.Iris {
+				t.Fatal("MergeProjectConfig devuelve el mismo puntero que la base; debe ser una copia profunda")
+			}
+			// Mutar el resultado no debe alterar la base.
+			merged.Iris.Server[0] = "mutado"
+			merged.Iris.Ready = "/mutado"
+			merged.Iris.Screens[0].Name = "mutado"
+			merged.Iris.Screens[0].Files[0] = "mutado.html"
+			merged.Iris.NoScreen[0].Files[0] = "mutado/*.html"
+			merged.Iris.NoScreen[0].Reason = "mutado"
+			if got := marshal(base.Iris); got != want {
+				t.Fatalf("mutar el resultado cambió la base: %s", got)
+			}
+		})
+	}
+
+	t.Run("base-sin-iris", func(t *testing.T) {
+		merged, err := MergeProjectConfig(ProjectConfig{}, ProjectConfig{Iris: otherScreen})
+		if err != nil {
+			t.Fatalf("MergeProjectConfig: %v", err)
+		}
+		if merged.Iris != nil {
+			t.Fatalf("la rama no debe activar iris si la base no lo tiene: %s", marshal(merged.Iris))
+		}
+	})
 }

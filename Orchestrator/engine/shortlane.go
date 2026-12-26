@@ -31,8 +31,9 @@ const StageShortPR = "short-pr"
 // BCSX-R20: Carril corto determinista
 
 // shortLanePre comprueba, antes de construir, si la tarea puede ir por el
-// carril corto. Devuelve "" si puede o el motivo por el que no.
-func shortLanePre(cfg bfcore.ProjectConfig, w intake.WorkItem, zones []string, target string, tests []string) string {
+// carril corto. Devuelve "" si puede o el motivo por el que no. baseFiles son
+// los archivos versionados en el commit base; solo se usan si hay bloque iris.
+func shortLanePre(cfg bfcore.ProjectConfig, w intake.WorkItem, zones []string, target string, tests []string, baseFiles []string) string {
 	switch {
 	case !cfg.ShortLane:
 		return "el repositorio no activa short_lane"
@@ -52,17 +53,69 @@ func shortLanePre(cfg bfcore.ProjectConfig, w intake.WorkItem, zones []string, t
 	if a := reviewers.AssessDiff("", w.AffectedPaths, nil, cfg.Levels); a.Level != reviewers.LevelA && a.Level != reviewers.LevelB {
 		return "rutas de nivel " + a.Level
 	}
+	if why := shortLaneIrisPre(cfg, w.AffectedPaths, baseFiles); len(why) > 0 {
+		return strings.Join(why, "; ")
+	}
 	return ""
+}
+
+// shortLaneIrisPre aplica IrisRequired a cada ruta afectada: la ruta se
+// expande con MatchCoverPath sobre los archivos del commit base y, si es
+// concreta (sin comodines), se evalúa también por sí misma. Rechaza la ruta que
+// exige pantalla, la que queda sin pantalla y el patrón que no coincide con
+// nada. Sin bloque iris no rechaza nada.
+func shortLaneIrisPre(cfg bfcore.ProjectConfig, affected, baseFiles []string) []string {
+	if cfg.Iris == nil {
+		return nil
+	}
+	var why []string
+	for _, p := range affected {
+		var set []string
+		for _, f := range baseFiles {
+			if bfcore.MatchCoverPath(p, f) {
+				set = append(set, f)
+			}
+		}
+		if strings.ContainsAny(p, "*?[") {
+			if len(set) == 0 {
+				why = append(why, "IRIS: el patrón "+p+" no coincide con ningún archivo del commit base")
+				continue
+			}
+		} else {
+			set = append(set, p)
+		}
+		why = append(why, shortLaneIrisWhy(cfg, set, "la ruta "+p)...)
+	}
+	return why
+}
+
+// shortLaneIrisWhy da los motivos de IRIS para un conjunto de archivos: cada
+// pantalla exigida y los archivos de interfaz sin pantalla.
+func shortLaneIrisWhy(cfg bfcore.ProjectConfig, files []string, what string) []string {
+	if cfg.Iris == nil {
+		return nil
+	}
+	screens, unscreened, _ := reviewers.IrisRequired(cfg, files)
+	var why []string
+	for _, s := range screens {
+		why = append(why, "IRIS: "+what+" exige la pantalla "+s.Name)
+	}
+	if len(unscreened) > 0 {
+		why = append(why, "IRIS: interfaz sin pantalla declarada: "+strings.Join(unscreened, ", "))
+	}
+	return why
 }
 
 // shortLanePost comprueba el cambio hecho: dentro de las rutas afectadas y de
 // los límites de la vía rápida, nivel A o B, sin zonas de riesgo, sin avisos
-// G4 ni señales de riesgo y sin hallazgos graves de BASTION.
-func shortLanePost(diff string, files, affected, zones []string, levels map[string][]string, bastion []bfcore.BastionFinding) []string {
+// G4 ni señales de riesgo, sin hallazgos graves de BASTION y, si cfg tiene
+// bloque iris, sin archivos cambiados que exijan pantalla o queden sin ella.
+func shortLanePost(diff string, files, affected, zones []string, levels map[string][]string, bastion []bfcore.BastionFinding, cfg bfcore.ProjectConfig) []string {
 	var why []string
 	if len(files) == 0 {
 		return []string{"el agente no cambió nada"}
 	}
+	why = append(why, shortLaneIrisWhy(cfg, files, "el cambio")...)
 	for _, f := range files {
 		in := false
 		for _, p := range affected {
@@ -123,7 +176,20 @@ func (r *run) shortLane(ctx context.Context) (done bool, err error) {
 		return false, err
 	}
 	zones := intake.MatchRiskZones(rz, r.o.Project, w.AffectedPaths)
-	if why := shortLanePre(cfg, w, zones, r.o.Target, r.o.Tests); why != "" {
+	var baseFiles []string
+	if cfg.ShortLane && cfg.Iris != nil {
+		out, err := gitOutput(r.o.Repo, "ls-tree", "-r", "-z", "--name-only", "HEAD")
+		if err != nil {
+			r.logf("carril corto: no aplica (IRIS: no se pudieron listar los archivos del commit base: %v); sigue el carril normal", err)
+			return false, nil
+		}
+		for _, f := range strings.Split(out, "\x00") {
+			if f != "" {
+				baseFiles = append(baseFiles, f)
+			}
+		}
+	}
+	if why := shortLanePre(cfg, w, zones, r.o.Target, r.o.Tests, baseFiles); why != "" {
 		if cfg.ShortLane {
 			r.logf("carril corto: no aplica (%s); sigue el carril normal", why)
 		}
@@ -194,7 +260,7 @@ Al terminar se ejecutarán estas pruebas, que deben pasar: %s.`,
 			return discard([]string{err.Error()})
 		}
 	}
-	why := shortLanePost(diff, files, w.AffectedPaths, intake.MatchRiskZones(rz, r.o.Project, files), cfg.Levels, bastion)
+	why := shortLanePost(diff, files, w.AffectedPaths, intake.MatchRiskZones(rz, r.o.Project, files), cfg.Levels, bastion, cfg)
 	var checks []builder.CheckResult
 	for _, c := range r.o.Tests {
 		checks = append(checks, builder.CheckResult{Chunk: "carril-corto", Command: c})

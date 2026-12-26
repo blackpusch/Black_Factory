@@ -406,6 +406,37 @@
         "TestCheckRequestG4AndEmpty",
         "TestCheckRequestFile"
       ]
+    },
+    {
+      "id": "BCSX-R27",
+      "nombre": "Capturas de IRIS del commit revisado",
+      "enunciado": "Si el .blackfactory.json del commit base declara el bloque iris (nunca desde la rama), cada pantalla cuyos files coinciden con un archivo cambiado se captura sobre el HEAD revisado antes de llamar a los revisores, con el servidor de muestra en 127.0.0.1, el worktree limpio antes y después y el grupo de procesos detenido siempre. <tarea>/iris.json guarda el commit y el sha256 de screen.png, tree.json y meta.json de cada pantalla; el paquete de revisión se niega si falta, es de otro commit, le falta una pantalla o una huella no coincide. Un archivo de interfaz sin pantalla ni no_screen detiene la tarea (y antes de construir, si figura en covers_paths). Un fallo de captura deja la tarea incompleta sin revisores.",
+      "origen": "IW2 de IRIS (2026-12-26): capturas en cada tarea",
+      "archivos": [
+        "Orchestrator/engine/iris.go",
+        "4_Revisores/engine/iris.go",
+        "4_Revisores/engine/packet.go",
+        "pkg/bfcore/project_config.go",
+        "Orchestrator/engine/pipeline.go"
+      ],
+      "pruebas": [
+        "TestParseProjectConfigIrisDefaults",
+        "TestNormalizeIrisRejectsInvalidPathsAndNames",
+        "TestNormalizeIrisServerAndNoScreen",
+        "TestMergeProjectConfigIrisFromBase",
+        "TestIrisRequired",
+        "TestVerifyIrisManifest",
+        "TestIrisScreenSHA256ChangesPacketID",
+        "TestComputeIrisRequiresManifest",
+        "TestPacketMDIrisSection",
+        "TestIrisStartServer",
+        "TestIrisServerStopsProcessGroup",
+        "TestIrisCaptureDirtyWorktree",
+        "TestIrisPromoteCaptures",
+        "TestIrisCaptureReused",
+        "TestAfterPlanIrisCapture",
+        "TestBuildIrisPrecheck"
+      ]
     }
   ]
 }

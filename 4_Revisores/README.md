@@ -124,6 +124,57 @@ Las medidas son informativas. Una carpeta `iris/` vacía, una captura
 incompleta o inválida o una huella de referencia inválida detienen la
 generación del paquete. Usa archivos regulares, sin enlaces simbólicos.
 
+#### Pantallas exigidas por el bloque `iris`
+
+Si el `.blackfactory.json` del commit base declara el bloque `iris` (formato y
+ejemplo en [Orchestrator](../Orchestrator/README.md#capturas-de-iris-en-cada-tarea-iris)),
+las capturas dejan de ser opcionales para las pantallas que exige el cambio
+(BCSX-R27). Ejemplo genérico:
+
+```json
+"iris": {
+  "server": ["node", "muestra/servidor.js"],
+  "ready": "/salud",
+  "screens": [ { "name": "inicio", "path": "/", "files": ["web/inicio.html"] } ],
+  "no_screen": [ { "files": ["web/correo/*.html"], "reason": "plantillas de correo" } ]
+}
+```
+
+`IrisRequired(cfg, files)` es la única función que calcula, para los archivos
+cambiados, las pantallas exigidas (algún archivo cumple `MatchCoverPath` con
+sus `files`), los archivos de interfaz (`reUIFile`) sin pantalla y los eximidos
+por `no_screen` con su motivo; si un archivo coincide con una pantalla y con
+`no_screen`, manda la pantalla. La comparten `compute`, el Orquestador y el
+carril corto. Al generar el paquete, `compute`:
+
+- da el error `IRIS: interfaz sin pantalla declarada: <archivos>` si algún
+  archivo de interfaz no tiene pantalla ni exención, aunque el paquete se
+  genere a mano. Declara la pantalla o la exención en la rama base: la tarea
+  usa la configuración de su commit base, así que hace falta una corrida nueva;
+- con pantallas exigidas, exige `<tarea>/iris.json` del HEAD revisado con cada
+  pantalla y las huellas SHA-256 de `screen.png`, `tree.json` y `meta.json`.
+  Falta el archivo, otro commit, una pantalla que falta o una huella distinta
+  dan error. Las capturas las hace el Orquestador; si falló, el mensaje fue
+  `IRIS: no se pudo capturar la pantalla <name>: <motivo>`: corrige la causa y
+  reanuda con `bf resume`;
+- guarda en `packet.json` `iris_commit` e `iris_exempt`, y en la sección IRIS
+  de `packet.md` la ruta absoluta de cada `screen.png`, el commit capturado y
+  cada archivo eximido con su motivo literal.
+
+Cada medición incluye `screen_sha256`: cambiar solo la imagen cambia el
+identificador del paquete y caducan los informes. Como `6_Filtro_de_Riesgo`
+recalcula con `Compute`, tampoco deja pasar esos casos. Sin pantallas exigidas,
+`<tarea>/iris/` se trata como arriba.
+
+El servidor de muestra que arranca el Orquestador escucha solo en `127.0.0.1`,
+en el puerto de `IRIS_PORT`, con datos inventados, sin base de datos real, sin
+escribir en el repositorio y sin separar a sus hijos de su grupo de procesos;
+en Windows la parada de los hijos tiene un límite (ver
+[Orchestrator](../Orchestrator/README.md#capturas-de-iris-en-cada-tarea-iris)).
+**Antes de activar el bloque**, declara todas las pantallas que el proyecto ya
+usa (o exímelas en `no_screen`): si no, cada paquete que toque esos archivos
+dará error.
+
 ### BASTION en el paquete de revisión
 
 Si el `.blackfactory.json` del commit base declara `"bastion": true`,

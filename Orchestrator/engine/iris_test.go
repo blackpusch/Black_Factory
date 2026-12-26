@@ -1,0 +1,2077 @@
+package orchestrator
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/draw"
+	"image/png"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	builder "blackfactory/builder"
+	bfcore "blackfactory/pkg/bfcore"
+	reviewers "blackfactory/reviewers"
+)
+
+// irisHelperArg activa TestIrisHelperServer como servidor de muestra simulado.
+const irisHelperArg = "iris-helper-server"
+
+// TestIrisHelperServer no es una prueba: es el servidor HTTP que lanza el
+// script sh simulado de TestIrisStartServer. Espera un poco, escucha en
+// 127.0.0.1:$IRIS_PORT y responde 200 solo en /listo.
+func TestIrisHelperServer(t *testing.T) {
+	if !slices.Contains(os.Args, irisHelperArg) {
+		t.Skip("solo se usa como servidor simulado de IRIS")
+	}
+	port := os.Getenv("IRIS_PORT")
+	time.Sleep(400 * time.Millisecond) // obliga a esperar a ready
+	mux := http.NewServeMux()
+	mux.HandleFunc("/listo", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		fmt.Println("iris-helper: listen:", err)
+		os.Exit(9)
+	}
+	fmt.Printf("iris-helper escuchando en %s\n", port)
+	_ = http.Serve(ln, mux)
+	os.Exit(0)
+}
+
+func TestIrisStartServer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("el servidor simulado usa sh")
+	}
+	old := irisReadyPollInterval
+	irisReadyPollInterval = 50 * time.Millisecond
+	t.Cleanup(func() { irisReadyPollInterval = old })
+
+	newWorktree := func(t *testing.T) string {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "iris-dir-marker"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	cfgFor := func(server []string, timeout int) bfcore.IrisConfig {
+		return bfcore.IrisConfig{
+			Server:              server,
+			Ready:               "/listo",
+			StartTimeoutSeconds: timeout,
+			Screens:             []bfcore.IrisScreen{{Name: "inicio", Path: "/", Files: []string{"web/**"}}},
+		}
+	}
+	wantCaptureErr := func(t *testing.T, srv *irisServer, err error) *irisCaptureError {
+		t.Helper()
+		if err == nil {
+			srv.stop()
+			t.Fatal("se esperaba un error de captura")
+		}
+		if srv != nil {
+			t.Fatalf("con error no debe devolverse servidor")
+		}
+		var ce *irisCaptureError
+		if !errors.As(err, &ce) {
+			t.Fatalf("error de tipo %T, se esperaba *irisCaptureError: %v", err, err)
+		}
+		if ce.Screen != "inicio" {
+			t.Fatalf("pantalla %q, se esperaba inicio", ce.Screen)
+		}
+		if !strings.HasPrefix(err.Error(), "IRIS: no se pudo capturar la pantalla inicio: ") {
+			t.Fatalf("mensaje sin el prefijo literal: %q", err.Error())
+		}
+		return ce
+	}
+
+	t.Run("exito", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wt := newWorktree(t)
+		script := `test -f ./iris-dir-marker || { echo "dir incorrecto" >&2; exit 7; }
+test -n "$IRIS_PORT" || { echo "sin IRIS_PORT" >&2; exit 8; }
+echo "sh: puerto=$IRIS_PORT"
+exec "$0" -test.run='^TestIrisHelperServer$' -- ` + irisHelperArg
+		srv, err := irisStartServer(context.Background(), wt, cfgFor([]string{"sh", "-c", script, exe}, 20), "inicio")
+		if err != nil {
+			var ce *irisCaptureError
+			if errors.As(err, &ce) {
+				t.Fatalf("arranque: %v\nsalida:\n%s", err, ce.Output)
+			}
+			t.Fatalf("arranque: %v", err)
+		}
+		defer srv.stop()
+
+		// Al volver, ready ya responde 200 en el puerto de IRIS_PORT.
+		resp, err := http.Get(srv.baseURL() + "/listo")
+		if err != nil {
+			t.Fatalf("ready no responde tras el arranque: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("ready respondió %d", resp.StatusCode)
+		}
+		// Esperar la línea del servidor (la escritura es asíncrona).
+		port := strconv.Itoa(srv.port)
+		var out string
+		for i := 0; i < 50; i++ {
+			out = srv.out.String()
+			if strings.Contains(out, "iris-helper escuchando en "+port) {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !strings.Contains(out, "sh: puerto="+port) || !strings.Contains(out, "iris-helper escuchando en "+port) {
+			t.Fatalf("el servidor no recibió IRIS_PORT=%s; salida:\n%s", port, out)
+		}
+
+		srv.stop()
+		if !srv.exited() {
+			t.Fatal("stop no esperó al proceso")
+		}
+		if _, err := http.Get(srv.baseURL() + "/listo"); err == nil {
+			t.Fatal("el servidor sigue respondiendo tras stop")
+		}
+	})
+
+	t.Run("termina-antes", func(t *testing.T) {
+		start := time.Now()
+		srv, err := irisStartServer(context.Background(), newWorktree(t),
+			cfgFor([]string{"sh", "-c", "echo boom-servidor >&2; exit 3"}, 30), "inicio")
+		ce := wantCaptureErr(t, srv, err)
+		if !strings.Contains(ce.Reason, "terminó antes") {
+			t.Fatalf("motivo inesperado: %q", ce.Reason)
+		}
+		if !strings.Contains(ce.Output, "boom-servidor") {
+			t.Fatalf("la salida no se conservó: %q", ce.Output)
+		}
+		if d := time.Since(start); d > 10*time.Second {
+			t.Fatalf("tardó %s: no detectó que el proceso terminó", d)
+		}
+	})
+
+	t.Run("nunca-responde", func(t *testing.T) {
+		start := time.Now()
+		srv, err := irisStartServer(context.Background(), newWorktree(t),
+			cfgFor([]string{"sh", "-c", "echo esperando; sleep 30"}, 1), "inicio")
+		ce := wantCaptureErr(t, srv, err)
+		d := time.Since(start)
+		if d < time.Second {
+			t.Fatalf("falló en %s, antes de start_timeout_seconds", d)
+		}
+		if d > 10*time.Second {
+			t.Fatalf("tardó %s: no respetó start_timeout_seconds", d)
+		}
+		if !strings.Contains(ce.Reason, "no respondió 200") {
+			t.Fatalf("motivo inesperado: %q", ce.Reason)
+		}
+		if !strings.Contains(ce.Output, "esperando") {
+			t.Fatalf("la salida no se conservó: %q", ce.Output)
+		}
+	})
+
+	t.Run("bufer-limitado", func(t *testing.T) {
+		b := newIrisTailBuffer(8)
+		_, _ = b.Write([]byte("abcdef"))
+		_, _ = b.Write([]byte("ghijkl"))
+		if got := b.String(); !strings.HasSuffix(got, "efghijkl") || strings.Contains(got, "abcd") {
+			t.Fatalf("búfer: %q", got)
+		}
+		_, _ = b.Write([]byte("0123456789"))
+		if got := b.String(); !strings.HasSuffix(got, "23456789") {
+			t.Fatalf("búfer: %q", got)
+		}
+	})
+}
+
+// irisFakeCapture es el programa de captura simulado (lo ejecuta sh): añade
+// sus argumentos a LOG (uno por línea, cada ejecución termina en «---»); con
+// --surface rota sale con 1; con --surface vacia sale con 0 sin escribir
+// nada; en otro caso crea la salida con screen.png, tree.json y meta.json.
+const irisFakeCapture = `log='LOG'
+{ for a in "$@"; do printf '%s\n' "$a"; done; echo ---; } >> "$log"
+out="$2"; surface=""; prev=""
+for a in "$@"; do
+  if [ "$prev" = "--surface" ]; then surface="$a"; fi
+  prev="$a"
+done
+if [ "$surface" = "rota" ]; then echo "fallo-captura $surface" >&2; exit 1; fi
+if [ "$surface" = "vacia" ]; then exit 0; fi
+mkdir "$out" || exit 1
+printf '\211PNG\r\n\032\n%s' "$surface" > "$out/screen.png"
+printf '{"nodes":[],"surface":"%s"}' "$surface" > "$out/tree.json"
+printf '{"project":"x","surface":"%s"}' "$surface" > "$out/meta.json"
+`
+
+func TestIrisCaptureScreenArgs(t *testing.T) {
+	// Valores por defecto de las variables del paquete.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := irisPython(), filepath.Join(home, ".blackfactory", "iris", "venv", "bin", "python"); got != want {
+		t.Fatalf("irisPython() = %q, se esperaba %q", got, want)
+	}
+	root := filepath.Join(t.TempDir(), "fabrica")
+	if got, want := irisScript(root), filepath.Join(root, "IRIS", "web", "iris_web.py"); got != want {
+		t.Fatalf("irisScript() = %q, se esperaba %q", got, want)
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("el programa de captura simulado usa sh")
+	}
+
+	scripts := t.TempDir()
+	logPath := filepath.Join(scripts, "args.log")
+	scriptPath := filepath.Join(scripts, "captura.sh")
+	if err := os.WriteFile(scriptPath, []byte(strings.Replace(irisFakeCapture, "LOG", logPath, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldPy, oldScript := irisPython, irisScript
+	t.Cleanup(func() { irisPython, irisScript = oldPy, oldScript })
+	var gotRoot string
+	irisPython = func() string { return "sh" }
+	irisScript = func(factoryRoot string) string { gotRoot = factoryRoot; return scriptPath }
+
+	readRuns := func(t *testing.T) [][]string {
+		t.Helper()
+		data, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("el programa simulado no registró argumentos: %v", err)
+		}
+		var runs [][]string
+		var cur []string
+		for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+			if line == "---" {
+				runs = append(runs, cur)
+				cur = nil
+				continue
+			}
+			cur = append(cur, line)
+		}
+		return runs
+	}
+	tmpDirs := func(t *testing.T, taskDir string) []string {
+		t.Helper()
+		m, err := filepath.Glob(filepath.Join(taskDir, irisTmpPattern))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	const base = "http://127.0.0.1:4567"
+
+	t.Run("argumentos-y-salida", func(t *testing.T) {
+		_ = os.Remove(logPath)
+		taskDir := t.TempDir()
+		screens := []bfcore.IrisScreen{
+			{Name: "inicio", Path: "/", Files: []string{"web/**"}},
+			{Name: "panel", Path: "/panel?vista=1", Width: 800, Height: 600, Files: []string{"web/panel/**"}},
+		}
+		tmp, hashes, err := irisCaptureScreens(context.Background(), root, "demo", taskDir, base, screens)
+		if err != nil {
+			var ce *irisCaptureError
+			if errors.As(err, &ce) {
+				t.Fatalf("captura: %v\nsalida:\n%s", err, ce.Output)
+			}
+			t.Fatalf("captura: %v", err)
+		}
+		if gotRoot != root {
+			t.Fatalf("irisScript recibió %q, se esperaba FactoryRoot %q", gotRoot, root)
+		}
+		if filepath.Dir(tmp) != taskDir || !strings.HasPrefix(filepath.Base(tmp), ".iris-tmp-") {
+			t.Fatalf("carpeta temporal %q fuera de <tarea>/.iris-tmp-*", tmp)
+		}
+		if got := tmpDirs(t, taskDir); len(got) != 1 || got[0] != tmp {
+			t.Fatalf("carpetas temporales %v, se esperaba solo %s", got, tmp)
+		}
+		want := [][]string{
+			{base + "/", filepath.Join(tmp, "inicio"), "--project", "demo", "--surface", "inicio", "--width", "1440", "--height", "1000"},
+			{base + "/panel?vista=1", filepath.Join(tmp, "panel"), "--project", "demo", "--surface", "panel", "--width", "800", "--height", "600"},
+		}
+		runs := readRuns(t)
+		if len(runs) != len(want) {
+			t.Fatalf("%d ejecuciones, se esperaban %d: %q", len(runs), len(want), runs)
+		}
+		for i := range want {
+			if !slices.Equal(runs[i], want[i]) {
+				t.Fatalf("argumentos de la ejecución %d:\n got %q\nwant %q", i, runs[i], want[i])
+			}
+		}
+		if len(hashes) != 2 || hashes[0].Name != "inicio" || hashes[1].Name != "panel" {
+			t.Fatalf("huellas: %+v", hashes)
+		}
+		for _, h := range hashes {
+			dir := filepath.Join(tmp, h.Name)
+			if err := irisValidateCapture(dir); err != nil {
+				t.Fatalf("captura %s inválida: %v", h.Name, err)
+			}
+			sum := sha256.Sum256(irisMustRead(t, filepath.Join(dir, "screen.png")))
+			if h.ScreenPNG != hex.EncodeToString(sum[:]) {
+				t.Fatalf("huella de screen.png de %s incorrecta", h.Name)
+			}
+			if h.TreeJSON == "" || h.MetaJSON == "" || h.TreeJSON == h.MetaJSON {
+				t.Fatalf("huellas de %s: %+v", h.Name, h)
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(taskDir, "iris")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("la captura no debe crear <tarea>/iris: %v", err)
+		}
+	})
+
+	t.Run("sale-con-1", func(t *testing.T) {
+		_ = os.Remove(logPath)
+		taskDir := t.TempDir()
+		screens := []bfcore.IrisScreen{
+			{Name: "inicio", Path: "/", Files: []string{"web/**"}},
+			{Name: "rota", Path: "/rota", Files: []string{"web/rota/**"}},
+		}
+		tmp, hashes, err := irisCaptureScreens(context.Background(), root, "demo", taskDir, base, screens)
+		if err == nil {
+			t.Fatalf("se esperaba un fallo; tmp=%s huellas=%+v", tmp, hashes)
+		}
+		var ce *irisCaptureError
+		if !errors.As(err, &ce) {
+			t.Fatalf("error de tipo %T, se esperaba *irisCaptureError: %v", err, err)
+		}
+		if ce.Screen != "rota" {
+			t.Fatalf("pantalla %q, se esperaba rota", ce.Screen)
+		}
+		if !strings.HasPrefix(err.Error(), "IRIS: no se pudo capturar la pantalla rota: ") {
+			t.Fatalf("mensaje sin el nombre de la pantalla: %q", err.Error())
+		}
+		if !strings.Contains(ce.Reason, "código 1") {
+			t.Fatalf("motivo inesperado: %q", ce.Reason)
+		}
+		if !strings.Contains(ce.Output, "fallo-captura rota") {
+			t.Fatalf("la salida del programa no se conservó: %q", ce.Output)
+		}
+		if got := tmpDirs(t, taskDir); len(got) != 0 {
+			t.Fatalf("quedaron carpetas temporales: %v", got)
+		}
+		if runs := readRuns(t); len(runs) != 2 {
+			t.Fatalf("%d ejecuciones, se esperaban 2", len(runs))
+		}
+	})
+
+	t.Run("sin-archivos", func(t *testing.T) {
+		taskDir := t.TempDir()
+		_, _, err := irisCaptureScreens(context.Background(), root, "demo", taskDir, base,
+			[]bfcore.IrisScreen{{Name: "vacia", Path: "/", Files: []string{"web/**"}}})
+		var ce *irisCaptureError
+		if !errors.As(err, &ce) || ce.Screen != "vacia" {
+			t.Fatalf("se esperaba un fallo de la pantalla vacia: %v", err)
+		}
+	})
+}
+
+func TestIrisCaptureDirtyWorktree(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("el servidor y el programa de captura simulados usan sh")
+	}
+	old := irisReadyPollInterval
+	irisReadyPollInterval = 50 * time.Millisecond
+	t.Cleanup(func() { irisReadyPollInterval = old })
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scripts := t.TempDir()
+	logPath := filepath.Join(scripts, "args.log")
+	scriptPath := filepath.Join(scripts, "captura.sh")
+	if err := os.WriteFile(scriptPath, []byte(strings.Replace(irisFakeCapture, "LOG", logPath, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldPy, oldScript := irisPython, irisScript
+	t.Cleanup(func() { irisPython, irisScript = oldPy, oldScript })
+	irisPython = func() string { return "sh" }
+	irisScript = func(string) string { return scriptPath }
+
+	const original = "<h1>inicio</h1>\n"
+	newRepo := func(t *testing.T) (repo, head string) {
+		t.Helper()
+		repo = t.TempDir()
+		git(t, repo, "init", "-q", "-b", "main")
+		git(t, repo, "config", "user.email", "t@t")
+		git(t, repo, "config", "user.name", "t")
+		git(t, repo, "config", "commit.gpgsign", "false")
+		if err := os.MkdirAll(filepath.Join(repo, "web"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "web", "index.html"), []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo, "add", "-A")
+		git(t, repo, "commit", "-qm", "inicial")
+		return repo, git(t, repo, "rev-parse", "HEAD")
+	}
+	helper := `exec "$0" -test.run='^TestIrisHelperServer$' -- ` + irisHelperArg
+	cfgFor := func(script string, args ...string) bfcore.IrisConfig {
+		return bfcore.IrisConfig{
+			Server:              append([]string{"sh", "-c", script, exe}, args...),
+			Ready:               "/listo",
+			StartTimeoutSeconds: 20,
+			Screens:             []bfcore.IrisScreen{{Name: "inicio", Path: "/", Files: []string{"web/**"}}},
+		}
+	}
+	wantCaptureErr := func(t *testing.T, err error, taskDir string, wants ...string) *irisCaptureError {
+		t.Helper()
+		var ce *irisCaptureError
+		if !errors.As(err, &ce) {
+			t.Fatalf("error de tipo %T, se esperaba *irisCaptureError: %v", err, err)
+		}
+		if !strings.HasPrefix(err.Error(), "IRIS: no se pudo capturar la pantalla inicio: ") {
+			t.Fatalf("mensaje sin el prefijo literal: %q", err.Error())
+		}
+		for _, w := range wants {
+			if !strings.Contains(err.Error(), w) {
+				t.Fatalf("el mensaje no contiene %q: %q", w, err.Error())
+			}
+		}
+		if m, _ := filepath.Glob(filepath.Join(taskDir, irisTmpPattern)); len(m) != 0 {
+			t.Fatalf("quedaron carpetas temporales: %v", m)
+		}
+		if _, err := os.Lstat(filepath.Join(taskDir, "iris")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("un fallo no debe crear <tarea>/iris: %v", err)
+		}
+		return ce
+	}
+	screens := cfgFor("").Screens
+
+	t.Run("servidor-modifica-versionado", func(t *testing.T) {
+		repo, head := newRepo(t)
+		taskDir := t.TempDir()
+		_ = os.Remove(logPath)
+		script := "printf 'cambiado por el servidor\\n' >> web/index.html\n" + helper
+		tmp, got, _, err := irisCaptureWithServer(context.Background(), scripts, "demo", repo, taskDir, head, cfgFor(script), screens)
+		if err == nil {
+			t.Fatalf("se esperaba un fallo; tmp=%s commit=%s", tmp, got)
+		}
+		wantCaptureErr(t, err, taskDir, "web/index.html", "después de detener el servidor", "no se borra ni se revierte")
+		// El archivo sigue modificado: la captura no lo revierte ni lo borra.
+		data := irisMustRead(t, filepath.Join(repo, "web", "index.html"))
+		if string(data) != original+"cambiado por el servidor\n" {
+			t.Fatalf("el archivo versionado fue alterado por la captura: %q", data)
+		}
+		if st := git(t, repo, "status", "--porcelain=v1", "--untracked-files=all"); st != "M web/index.html" {
+			t.Fatalf("estado de git tras la prueba: %q", st)
+		}
+		if _, err := os.Stat(logPath); err != nil {
+			t.Fatalf("la captura debía ejecutarse con el servidor en marcha: %v", err)
+		}
+	})
+
+	t.Run("sucio-antes-no-arranca", func(t *testing.T) {
+		repo, head := newRepo(t)
+		taskDir := t.TempDir()
+		_ = os.Remove(logPath)
+		extra := filepath.Join(repo, "web", "nuevo.html")
+		if err := os.WriteFile(extra, []byte("sin versionar"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(t.TempDir(), "arrancado")
+		_, _, _, err := irisCaptureWithServer(context.Background(), scripts, "demo", repo, taskDir, head,
+			cfgFor(`touch "$1"; `+helper, marker), screens)
+		wantCaptureErr(t, err, taskDir, "web/nuevo.html", "antes de arrancar el servidor")
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("el servidor no debía arrancar con el worktree sucio: %v", err)
+		}
+		if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("no debía ejecutarse la captura: %v", err)
+		}
+		if data := irisMustRead(t, extra); string(data) != "sin versionar" {
+			t.Fatalf("el archivo sin versionar fue alterado: %q", data)
+		}
+	})
+
+	t.Run("otro-commit-antes", func(t *testing.T) {
+		repo, _ := newRepo(t)
+		taskDir := t.TempDir()
+		marker := filepath.Join(t.TempDir(), "arrancado")
+		other := strings.Repeat("0", 40)
+		_, _, _, err := irisCaptureWithServer(context.Background(), scripts, "demo", repo, taskDir, other,
+			cfgFor(`touch "$1"; `+helper, marker), screens)
+		wantCaptureErr(t, err, taskDir, "se esperaba "+other)
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("el servidor no debía arrancar en otro commit: %v", err)
+		}
+	})
+
+	t.Run("servidor-cambia-commit", func(t *testing.T) {
+		repo, head := newRepo(t)
+		taskDir := t.TempDir()
+		script := "git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m servidor || exit 5\n" + helper
+		_, _, _, err := irisCaptureWithServer(context.Background(), scripts, "demo", repo, taskDir, head, cfgFor(script), screens)
+		wantCaptureErr(t, err, taskDir, "después de detener el servidor", "se esperaba "+head)
+		if now := git(t, repo, "rev-parse", "HEAD"); now == head {
+			t.Fatal("el commit del servidor debía conservarse (no se revierte nada)")
+		}
+	})
+
+	t.Run("limpio", func(t *testing.T) {
+		repo, head := newRepo(t)
+		taskDir := t.TempDir()
+		tmp, got, hashes, err := irisCaptureWithServer(context.Background(), scripts, "demo", repo, taskDir, "", cfgFor(helper), screens)
+		if err != nil {
+			var ce *irisCaptureError
+			if errors.As(err, &ce) {
+				t.Fatalf("captura: %v\nsalida:\n%s", err, ce.Output)
+			}
+			t.Fatalf("captura: %v", err)
+		}
+		if got != head {
+			t.Fatalf("commit capturado %q, se esperaba %q", got, head)
+		}
+		if filepath.Dir(tmp) != taskDir || len(hashes) != 1 || hashes[0].Name != "inicio" {
+			t.Fatalf("tmp=%s huellas=%+v", tmp, hashes)
+		}
+		if err := irisValidateCapture(filepath.Join(tmp, "inicio")); err != nil {
+			t.Fatalf("captura inválida: %v", err)
+		}
+		if st := git(t, repo, "status", "--porcelain=v1", "--untracked-files=all"); st != "" {
+			t.Fatalf("el worktree debía seguir limpio: %q", st)
+		}
+	})
+}
+
+func irisMustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// irisPIDAlive equivale a kill(pid, 0): sin señal, solo comprueba si el
+// proceso existe. Usa os.Process.Signal para compilar en todos los sistemas.
+func irisPIDAlive(pid int) bool {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	return p.Signal(syscall.Signal(0)) == nil
+}
+
+// irisReadPID lee un PID escrito por el servidor simulado; espera hasta
+// timeout a que el archivo exista.
+func irisReadPID(t *testing.T, path string, timeout time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(data))); perr == nil && pid > 0 {
+				return pid
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no apareció un PID válido en %s (err=%v, contenido=%q)", path, err, data)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestIrisServerStopsProcessGroup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("el servidor simulado usa sh y kill(pid, 0)")
+	}
+	old := irisReadyPollInterval
+	irisReadyPollInterval = 50 * time.Millisecond
+	t.Cleanup(func() { irisReadyPollInterval = old })
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Prefijo común: el principal escribe su PID, lanza un hijo en su mismo
+	// grupo (que hereda la salida) y escribe el PID del hijo. Las escrituras
+	// son atómicas (archivo temporal y mv).
+	const prefix = `echo $$ > main.pid.tmp && mv main.pid.tmp main.pid
+sleep 300 &
+echo $! > child.pid.tmp && mv child.pid.tmp child.pid
+`
+	helper := `exec "$0" -test.run='^TestIrisHelperServer$' -- ` + irisHelperArg
+	cfgFor := func(script string, timeout int) bfcore.IrisConfig {
+		return bfcore.IrisConfig{
+			Server:              []string{"sh", "-c", script, exe},
+			Ready:               "/listo",
+			StartTimeoutSeconds: timeout,
+			Screens:             []bfcore.IrisScreen{{Name: "inicio", Path: "/", Files: []string{"web/**"}}},
+		}
+	}
+	// pidsOf lee los dos PID y registra una limpieza que los mata si la
+	// prueba falla, para no dejar procesos sueltos.
+	pidsOf := func(t *testing.T, wt string) (mainPID, childPID int) {
+		t.Helper()
+		mainPID = irisReadPID(t, filepath.Join(wt, "main.pid"), 10*time.Second)
+		childPID = irisReadPID(t, filepath.Join(wt, "child.pid"), 10*time.Second)
+		t.Cleanup(func() {
+			if !t.Failed() {
+				return // ya se comprobó que están muertos; el PID podría reutilizarse
+			}
+			for _, pid := range []int{mainPID, childPID} {
+				if p, err := os.FindProcess(pid); err == nil {
+					_ = p.Kill()
+				}
+			}
+		})
+		return mainPID, childPID
+	}
+	// wantDead exige que kill(pid, 0) falle para los dos PID (con un margen
+	// para que el sistema recoja al hijo huérfano).
+	wantDead := func(t *testing.T, mainPID, childPID int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			mainAlive, childAlive := irisPIDAlive(mainPID), irisPIDAlive(childPID)
+			if !mainAlive && !childAlive {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("procesos vivos tras detener: principal %d vivo=%v, hijo %d vivo=%v",
+					mainPID, mainAlive, childPID, childAlive)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	wantCaptureErr := func(t *testing.T, srv *irisServer, err error) *irisCaptureError {
+		t.Helper()
+		if err == nil {
+			srv.stop()
+			t.Fatal("se esperaba un error de captura")
+		}
+		if srv != nil {
+			t.Fatal("con error no debe devolverse servidor")
+		}
+		var ce *irisCaptureError
+		if !errors.As(err, &ce) {
+			t.Fatalf("error de tipo %T, se esperaba *irisCaptureError: %v", err, err)
+		}
+		return ce
+	}
+	waitDone := func(t *testing.T, srv *irisServer) {
+		t.Helper()
+		select {
+		case <-srv.done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("el proceso principal no terminó")
+		}
+	}
+
+	t.Run("fallo-termina-antes", func(t *testing.T) {
+		wt := t.TempDir()
+		start := time.Now()
+		srv, err := irisStartServer(context.Background(), wt,
+			cfgFor(prefix+"echo boom-servidor >&2; exit 3", 30), "inicio")
+		ce := wantCaptureErr(t, srv, err)
+		if !strings.Contains(ce.Reason, "terminó antes") {
+			t.Fatalf("motivo inesperado: %q", ce.Reason)
+		}
+		if !strings.Contains(ce.Output, "boom-servidor") {
+			t.Fatalf("la salida no se conservó: %q", ce.Output)
+		}
+		// El hijo conserva la salida abierta: aun así se detecta enseguida
+		// que el principal terminó.
+		if d := time.Since(start); d > 15*time.Second {
+			t.Fatalf("tardó %s: no detectó que el principal terminó", d)
+		}
+		mainPID, childPID := pidsOf(t, wt)
+		wantDead(t, mainPID, childPID)
+	})
+
+	t.Run("fallo-nunca-responde", func(t *testing.T) {
+		wt := t.TempDir()
+		srv, err := irisStartServer(context.Background(), wt, cfgFor(prefix+"sleep 300", 1), "inicio")
+		ce := wantCaptureErr(t, srv, err)
+		if !strings.Contains(ce.Reason, "no respondió 200") {
+			t.Fatalf("motivo inesperado: %q", ce.Reason)
+		}
+		mainPID, childPID := pidsOf(t, wt)
+		wantDead(t, mainPID, childPID)
+	})
+
+	t.Run("cancelado-durante-arranque", func(t *testing.T) {
+		wt := t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		type result struct {
+			srv *irisServer
+			err error
+		}
+		resc := make(chan result, 1)
+		go func() {
+			srv, err := irisStartServer(ctx, wt, cfgFor(prefix+"sleep 300", 60), "inicio")
+			resc <- result{srv, err}
+		}()
+		mainPID, childPID := pidsOf(t, wt)
+		if !irisPIDAlive(mainPID) || !irisPIDAlive(childPID) {
+			t.Fatal("los procesos deberían estar vivos antes de cancelar")
+		}
+		cancel()
+		var res result
+		select {
+		case res = <-resc:
+		case <-time.After(20 * time.Second):
+			t.Fatal("irisStartServer no volvió tras cancelar")
+		}
+		ce := wantCaptureErr(t, res.srv, res.err)
+		if !strings.Contains(ce.Reason, "cancelada") && !strings.Contains(ce.Reason, "terminó antes") {
+			t.Fatalf("motivo inesperado: %q", ce.Reason)
+		}
+		wantDead(t, mainPID, childPID)
+	})
+
+	t.Run("cancelado-tras-arranque", func(t *testing.T) {
+		wt := t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv, err := irisStartServer(ctx, wt, cfgFor(prefix+helper, 20), "inicio")
+		if err != nil {
+			t.Fatalf("arranque: %v", err)
+		}
+		defer srv.stop()
+		mainPID, childPID := pidsOf(t, wt)
+		if !irisPIDAlive(mainPID) || !irisPIDAlive(childPID) {
+			t.Fatal("los procesos deberían estar vivos tras el arranque")
+		}
+		cancel() // sin llamar a stop: basta con cancelar el contexto
+		waitDone(t, srv)
+		wantDead(t, mainPID, childPID)
+	})
+
+	t.Run("principal-ya-terminado", func(t *testing.T) {
+		wt := t.TempDir()
+		srv, err := irisStartServer(context.Background(), wt, cfgFor(prefix+helper, 20), "inicio")
+		if err != nil {
+			t.Fatalf("arranque: %v", err)
+		}
+		defer srv.stop()
+		mainPID, childPID := pidsOf(t, wt)
+		p, err := os.FindProcess(mainPID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Kill(); err != nil {
+			t.Fatalf("no se pudo matar al principal: %v", err)
+		}
+		waitDone(t, srv)
+		if !irisPIDAlive(childPID) {
+			t.Fatal("el hijo debería seguir vivo tras terminar solo el principal")
+		}
+		srv.stop()
+		if !srv.exited() {
+			t.Fatal("stop no esperó al proceso")
+		}
+		wantDead(t, mainPID, childPID)
+	})
+
+	t.Run("detener-en-exito", func(t *testing.T) {
+		wt := t.TempDir()
+		srv, err := irisStartServer(context.Background(), wt, cfgFor(prefix+helper, 20), "inicio")
+		if err != nil {
+			t.Fatalf("arranque: %v", err)
+		}
+		mainPID, childPID := pidsOf(t, wt)
+		srv.stop()
+		srv.stop() // idempotente
+		wantDead(t, mainPID, childPID)
+	})
+}
+
+// irisFakeTmp crea en taskDir una carpeta temporal de capturas como la que deja
+// irisCaptureScreens, con una captura válida por pantalla cuyo contenido
+// depende de label, y devuelve la carpeta y sus huellas.
+func irisFakeTmp(t *testing.T, taskDir, label string, names ...string) (string, []reviewers.IrisManifestScreen) {
+	t.Helper()
+	tmp, err := os.MkdirTemp(taskDir, irisTmpPattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hashes []reviewers.IrisManifestScreen
+	for _, name := range names {
+		dir := filepath.Join(tmp, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		files := map[string]string{
+			"screen.png": string(irisPNGSignature) + label + "/" + name,
+			"tree.json":  fmt.Sprintf(`{"nodes":[],"label":%q}`, label),
+			"meta.json":  fmt.Sprintf(`{"surface":%q,"label":%q}`, name, label),
+		}
+		for f, content := range files {
+			if err := os.WriteFile(filepath.Join(dir, f), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h, err := reviewers.IrisFileHashes(name, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes = append(hashes, h)
+	}
+	return tmp, hashes
+}
+
+// irisSnapshot devuelve el contenido de cada archivo regular de taskDir (ruta
+// relativa → contenido), sin las carpetas temporales de captura.
+func irisSnapshot(t *testing.T, taskDir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(taskDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && strings.HasPrefix(d.Name(), ".iris-tmp-") {
+			return filepath.SkipDir
+		}
+		if d.Type().IsRegular() {
+			rel, _ := filepath.Rel(taskDir, p)
+			out[filepath.ToSlash(rel)] = string(irisMustRead(t, p))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestIrisPromoteCaptures(t *testing.T) {
+	screens := []bfcore.IrisScreen{
+		{Name: "inicio", Path: "/", Files: []string{"web/**"}},
+		{Name: "panel", Path: "/panel", Files: []string{"web/panel/**"}},
+	}
+	names := []string{"inicio", "panel"}
+	// c1 y c2 comparten el commit corto; c3 tiene otro.
+	c1 := "abcdef0123" + strings.Repeat("1", 30)
+	c2 := "abcdef0123" + strings.Repeat("2", 30)
+	c3 := "9876543210" + strings.Repeat("3", 30)
+	shortC := irisShortCommit(c1)
+	if shortC != "abcdef0123" || irisShortCommit(c2) != shortC {
+		t.Fatalf("commit corto inesperado: %q", shortC)
+	}
+
+	promote := func(t *testing.T, taskDir, commit, label string) {
+		t.Helper()
+		tmp, hashes := irisFakeTmp(t, taskDir, label, names...)
+		if err := irisPromoteCaptures(taskDir, tmp, commit, hashes); err != nil {
+			t.Fatalf("promover %s: %v", label, err)
+		}
+		if _, err := os.Lstat(tmp); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("la carpeta temporal %s debía pasar a iris: %v", tmp, err)
+		}
+		if m, _ := filepath.Glob(filepath.Join(taskDir, irisTmpPattern)); len(m) != 0 {
+			t.Fatalf("quedaron carpetas temporales: %v", m)
+		}
+		m, err := reviewers.VerifyIrisManifest(taskDir, commit, screens)
+		if err != nil {
+			t.Fatalf("iris.json tras promover %s: %v", label, err)
+		}
+		if m.Commit != commit {
+			t.Fatalf("iris.json con commit %s, se esperaba %s", m.Commit, commit)
+		}
+	}
+	// wantLabel exige que dir tenga la captura de label.
+	wantLabel := func(t *testing.T, dir, label string) {
+		t.Helper()
+		for _, name := range names {
+			got := string(irisMustRead(t, filepath.Join(dir, name, "screen.png")))
+			if want := string(irisPNGSignature) + label + "/" + name; got != want {
+				t.Fatalf("%s/%s/screen.png = %q, se esperaba la captura %s", dir, name, got, label)
+			}
+		}
+	}
+	archiveEntries := func(t *testing.T, taskDir string) []string {
+		t.Helper()
+		ents, err := os.ReadDir(filepath.Join(taskDir, irisArchiveDir))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, e := range ents {
+			out = append(out, e.Name())
+		}
+		return out
+	}
+
+	t.Run("dos-commits-y-sufijo", func(t *testing.T) {
+		taskDir := t.TempDir()
+
+		// Primera captura: no hay nada que archivar.
+		promote(t, taskDir, c1, "primera")
+		wantLabel(t, filepath.Join(taskDir, "iris"), "primera")
+		if got := archiveEntries(t, taskDir); len(got) != 0 {
+			t.Fatalf("la primera captura no debe archivar nada: %v", got)
+		}
+
+		// Segunda, en otro commit: la primera pasa a iris-anteriores/<short>.
+		promote(t, taskDir, c2, "segunda")
+		wantLabel(t, filepath.Join(taskDir, "iris"), "segunda")
+		if got := archiveEntries(t, taskDir); !slices.Equal(got, []string{shortC}) {
+			t.Fatalf("iris-anteriores = %v, se esperaba [%s]", got, shortC)
+		}
+		wantLabel(t, filepath.Join(taskDir, irisArchiveDir, shortC), "primera")
+
+		// Tercera: la segunda es de un commit cuyo corto ya existe → <short>-2.
+		promote(t, taskDir, c3, "tercera")
+		wantLabel(t, filepath.Join(taskDir, "iris"), "tercera")
+		if got := archiveEntries(t, taskDir); !slices.Equal(got, []string{shortC, shortC + "-2"}) {
+			t.Fatalf("iris-anteriores = %v, se esperaba [%s %s-2]", got, shortC, shortC)
+		}
+		wantLabel(t, filepath.Join(taskDir, irisArchiveDir, shortC), "primera")
+		wantLabel(t, filepath.Join(taskDir, irisArchiveDir, shortC+"-2"), "segunda")
+
+		// Cuarta: archiva la tercera con su propio corto.
+		promote(t, taskDir, c1, "cuarta")
+		if got := archiveEntries(t, taskDir); !slices.Equal(got, []string{"9876543210", shortC, shortC + "-2"}) {
+			t.Fatalf("iris-anteriores = %v", got)
+		}
+		wantLabel(t, filepath.Join(taskDir, irisArchiveDir, "9876543210"), "tercera")
+	})
+
+	t.Run("sufijo-siguiente-libre", func(t *testing.T) {
+		archive := t.TempDir()
+		for _, n := range []string{"abc", "abc-2"} {
+			if err := os.Mkdir(filepath.Join(archive, n), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := irisArchiveTarget(archive, "abc")
+		if err != nil || got != filepath.Join(archive, "abc-3") {
+			t.Fatalf("irisArchiveTarget = %q, %v; se esperaba abc-3", got, err)
+		}
+	})
+
+	// Los fallos: cada caso parte de una captura terminada (c1, con una
+	// anterior archivada) y comprueba que sigue intacta y verificable.
+	setup := func(t *testing.T) (string, map[string]string) {
+		t.Helper()
+		taskDir := t.TempDir()
+		promote(t, taskDir, c3, "antigua")
+		promote(t, taskDir, c1, "vigente")
+		return taskDir, irisSnapshot(t, taskDir)
+	}
+	wantUntouched := func(t *testing.T, taskDir string, before map[string]string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("se esperaba un fallo")
+		}
+		var ce *irisCaptureError
+		if !errors.As(err, &ce) || !strings.HasPrefix(err.Error(), "IRIS: no se pudo capturar la pantalla ") {
+			t.Fatalf("error de tipo %T sin el prefijo literal: %v", err, err)
+		}
+		after := irisSnapshot(t, taskDir)
+		if len(after) != len(before) {
+			t.Fatalf("archivos tras el fallo: %d, antes: %d\nantes: %v\ndespués: %v", len(after), len(before), irisSortedKeys(before), irisSortedKeys(after))
+		}
+		for k, v := range before {
+			if after[k] != v {
+				t.Fatalf("el fallo modificó %s", k)
+			}
+		}
+		if _, err := reviewers.VerifyIrisManifest(taskDir, c1, screens); err != nil {
+			t.Fatalf("la captura terminada dejó de verificarse: %v", err)
+		}
+		wantLabel(t, filepath.Join(taskDir, "iris"), "vigente")
+		if m, _ := filepath.Glob(filepath.Join(taskDir, irisTmpPattern)); len(m) != 0 {
+			t.Fatalf("quedaron carpetas temporales: %v", m)
+		}
+	}
+	restore := func(t *testing.T) {
+		oldRename, oldWrite := irisRename, irisWriteManifest
+		t.Cleanup(func() { irisRename, irisWriteManifest = oldRename, oldWrite })
+	}
+
+	t.Run("fallo-al-archivar", func(t *testing.T) {
+		restore(t)
+		taskDir, before := setup(t)
+		tmp, hashes := irisFakeTmp(t, taskDir, "nueva", names...)
+		irisRename = func(string, string) error { return errors.New("rename simulado") }
+		err := irisPromoteCaptures(taskDir, tmp, c2, hashes)
+		irisRename = os.Rename
+		if err == nil {
+			t.Fatal("se esperaba un fallo")
+		}
+		_ = os.RemoveAll(tmp) // tmp no es una captura terminada
+		wantUntouched(t, taskDir, before, err)
+	})
+
+	t.Run("fallo-al-renombrar-la-nueva", func(t *testing.T) {
+		restore(t)
+		taskDir, before := setup(t)
+		tmp, hashes := irisFakeTmp(t, taskDir, "nueva", names...)
+		calls := 0
+		irisRename = func(from, to string) error {
+			calls++
+			if calls == 2 { // 1: archivar; 2: tmp → iris; 3: deshacer
+				return errors.New("rename simulado")
+			}
+			return os.Rename(from, to)
+		}
+		err := irisPromoteCaptures(taskDir, tmp, c2, hashes)
+		if calls != 3 {
+			t.Fatalf("%d renombrados, se esperaban 3 (archivar, promover y deshacer)", calls)
+		}
+		wantUntouched(t, taskDir, before, err)
+	})
+
+	t.Run("fallo-al-escribir-iris-json", func(t *testing.T) {
+		restore(t)
+		taskDir, before := setup(t)
+		tmp, hashes := irisFakeTmp(t, taskDir, "nueva", names...)
+		irisWriteManifest = func(string, reviewers.IrisManifest) error { return errors.New("escritura simulada") }
+		err := irisPromoteCaptures(taskDir, tmp, c2, hashes)
+		wantUntouched(t, taskDir, before, err)
+	})
+
+	t.Run("huella-distinta", func(t *testing.T) {
+		taskDir, before := setup(t)
+		tmp, hashes := irisFakeTmp(t, taskDir, "nueva", names...)
+		if err := os.WriteFile(filepath.Join(tmp, "panel", "screen.png"), append(irisPNGSignature, 'x'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := irisPromoteCaptures(taskDir, tmp, c2, hashes)
+		_ = os.RemoveAll(tmp)
+		wantUntouched(t, taskDir, before, err)
+	})
+
+	t.Run("falta-una-pantalla", func(t *testing.T) {
+		taskDir, before := setup(t)
+		tmp, hashes := irisFakeTmp(t, taskDir, "nueva", "inicio")
+		hashes = append(hashes, reviewers.IrisManifestScreen{Name: "panel", ScreenPNG: strings.Repeat("0", 64), TreeJSON: strings.Repeat("0", 64), MetaJSON: strings.Repeat("0", 64)})
+		err := irisPromoteCaptures(taskDir, tmp, c2, hashes)
+		_ = os.RemoveAll(tmp)
+		wantUntouched(t, taskDir, before, err)
+	})
+
+	t.Run("commit-invalido", func(t *testing.T) {
+		taskDir, before := setup(t)
+		tmp, hashes := irisFakeTmp(t, taskDir, "nueva", names...)
+		err := irisPromoteCaptures(taskDir, tmp, "abcdef0", hashes)
+		_ = os.RemoveAll(tmp)
+		wantUntouched(t, taskDir, before, err)
+	})
+
+	t.Run("tmp-fuera-de-la-tarea", func(t *testing.T) {
+		taskDir, before := setup(t)
+		tmp, hashes := irisFakeTmp(t, t.TempDir(), "nueva", names...)
+		err := irisPromoteCaptures(taskDir, tmp, c2, hashes)
+		wantUntouched(t, taskDir, before, err)
+		if _, err := os.Lstat(tmp); err != nil {
+			t.Fatalf("una carpeta ajena no debe tocarse: %v", err)
+		}
+	})
+}
+
+// irisEvents devuelve los eventos IRIS/captura de la telemetría.
+func irisEvents(t *testing.T, path string) []map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("evento inválido %q: %v", line, err)
+		}
+		if ev["stage"] == "IRIS" && ev["actor"] == "captura" {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// Al reanudar con el mismo commit, la captura vigente (iris.json del HEAD y
+// huellas correctas) se reutiliza: el programa de captura no se ejecuta, el
+// evento dice «reutilizada» y el paquete de revisión conserva su identificador,
+// así que los informes ya entregados siguen valiendo.
+func TestIrisCaptureReused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("el programa de captura simulado usa sh")
+	}
+	oldPoll := irisReadyPollInterval
+	irisReadyPollInterval = 50 * time.Millisecond
+	t.Cleanup(func() { irisReadyPollInterval = oldPoll })
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Programa de captura simulado: cuenta sus ejecuciones y escribe una
+	// captura válida para optics (PNG real y contrato iris-capture/1).
+	scripts := t.TempDir()
+	runsLog := filepath.Join(scripts, "runs.log")
+	pngPath := filepath.Join(scripts, "screen.png")
+	img := image.NewGray(image.Rect(0, 0, 16, 8))
+	draw.Draw(img, img.Bounds(), image.White, image.Point{}, draw.Src)
+	draw.Draw(img, image.Rect(4, 2, 12, 6), image.Black, image.Point{}, draw.Src)
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pngPath, pngBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := `echo run >> '` + runsLog + `'
+out="$2"
+mkdir "$out" || exit 1
+cp '` + pngPath + `' "$out/screen.png" || exit 1
+printf '%s' '{"contract":"iris-capture/1","nodes":[{"id":"ok","role":"button","box":[0,0,16,8],"font_px":16}]}' > "$out/tree.json"
+printf '%s' '{"contract":"iris-capture/1","surface":"inicio","scale":1,"units":"screen_px","screen":{"width":16,"height":8}}' > "$out/meta.json"
+`
+	scriptPath := filepath.Join(scripts, "captura.sh")
+	if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldPy, oldScript, oldClock := irisPython, irisScript, irisClock
+	t.Cleanup(func() { irisPython, irisScript, irisClock = oldPy, oldScript, oldClock })
+	irisPython = func() string { return "sh" }
+	irisScript = func(string) string { return scriptPath }
+	// Reloj simulado: cada lectura avanza 1,5 s.
+	tick := fixedNow
+	irisClock = func() time.Time { tick = tick.Add(1500 * time.Millisecond); return tick }
+	runCount := func() int {
+		raw, err := os.ReadFile(runsLog)
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(string(raw), "run\n")
+	}
+
+	// Repositorio: la base activa IRIS; la tarea cambia una interfaz cubierta.
+	repo, vault, work := setup(t)
+	irisBlock := map[string]any{"iris": map[string]any{
+		"server":                []string{"env", exe, "-test.run=^TestIrisHelperServer$", "--", irisHelperArg},
+		"ready":                 "/listo",
+		"start_timeout_seconds": 30,
+		"screens":               []map[string]any{{"name": "inicio", "path": "/", "files": []string{"web/**"}}},
+	}}
+	cfgJSON, err := json.Marshal(irisBlock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bfcore.ParseProjectConfig(cfgJSON); err != nil {
+		t.Fatalf("bloque iris de prueba inválido: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), append(cfgJSON, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "base con iris")
+	base := git(t, repo, "rev-parse", "HEAD")
+	if err := os.MkdirAll(filepath.Join(repo, "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "web", "index.html"), []byte("<h1>inicio</h1>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "interfaz")
+	head := git(t, repo, "rev-parse", "HEAD")
+
+	// Tarea fuera del worktree, con su build.json y su documento.
+	taskDir := filepath.Join(work, "tasks", "iris-reutilizada")
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	doc := filepath.Join(vault, "projects", "demo", "plans", "iris.md")
+	if err := os.MkdirAll(filepath.Dir(doc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(doc, []byte("# Plan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manRaw, err := json.MarshalIndent(builder.Manifest{Doc: doc, DocType: "plan", Repo: repo, Worktree: repo, Branch: "main",
+		BaseCommit: base, CreatedAt: fixedNow.Format(time.RFC3339)}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "build.json"), manRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	telemetry := filepath.Join(work, "events.jsonl")
+	root, _ := filepath.Abs(filepath.Join("..", ".."))
+	newRun := func(log *bytes.Buffer) *run {
+		return &run{o: Options{FactoryRoot: root, Project: "demo", Telemetry: telemetry,
+			Now: func() time.Time { return fixedNow }, Log: log}}
+	}
+	captureErr := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			return
+		}
+		var ce *irisCaptureError
+		if errors.As(err, &ce) {
+			t.Fatalf("captura: %v\nsalida:\n%s", err, ce.Output)
+		}
+		t.Fatalf("captura: %v", err)
+	}
+
+	// 1. Primera corrida: captura de verdad (una ejecución, evento ok).
+	var log1 bytes.Buffer
+	captureErr(t, newRun(&log1).irisCapture(context.Background(), taskDir))
+	if n := runCount(); n != 1 {
+		t.Fatalf("la primera captura ejecutó el programa %d veces, se esperaba 1", n)
+	}
+	evs := irisEvents(t, telemetry)
+	if len(evs) != 1 || evs[0]["outcome"] != irisOutcomeOK || evs[0]["pantallas"] != float64(1) || evs[0]["duration_ms"] != float64(1500) {
+		t.Fatalf("eventos tras la primera captura: %v", evs)
+	}
+	m, err := reviewers.VerifyIrisManifest(taskDir, head, []bfcore.IrisScreen{{Name: "inicio"}})
+	if err != nil || m.Commit != head {
+		t.Fatalf("iris.json tras la primera captura: %+v %v", m, err)
+	}
+	manifestBefore := irisMustRead(t, filepath.Join(taskDir, reviewers.IrisManifestFile))
+	capturesBefore := irisSnapshot(t, filepath.Join(taskDir, "iris"))
+
+	// Paquete e informes del panel con esa captura.
+	p1, err := reviewers.Packet(taskDir, vault, fixedNow)
+	if err != nil {
+		t.Fatalf("paquete: %v", err)
+	}
+	if p1.IrisCommit != head || len(p1.Required) == 0 {
+		t.Fatalf("paquete: iris_commit=%q required=%v", p1.IrisCommit, p1.Required)
+	}
+	for _, role := range p1.Required {
+		file := filepath.Join(taskDir, "review", role+"_respuesta.md")
+		if err := os.WriteFile(file, []byte("[✅ LGTM]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reviewers.Submit(taskDir, p1.ID, role, file, fixedNow); err != nil {
+			t.Fatalf("submit %s: %v", role, err)
+		}
+	}
+	reportsBefore := map[string][]byte{}
+	for _, role := range p1.Required {
+		reportsBefore[role] = irisMustRead(t, filepath.Join(taskDir, "review", role+".json"))
+	}
+
+	// 2. Reanudación con el mismo commit: una corrida nueva reutiliza la captura.
+	var log2 bytes.Buffer
+	captureErr(t, newRun(&log2).irisCapture(context.Background(), taskDir))
+	if n := runCount(); n != 1 {
+		t.Fatalf("al reanudar con el mismo commit el programa de captura se ejecutó %d veces más", n-1)
+	}
+	evs = irisEvents(t, telemetry)
+	if len(evs) != 2 || evs[1]["outcome"] != "reutilizada" || evs[1]["pantallas"] != float64(1) || evs[1]["duration_ms"] != float64(1500) {
+		t.Fatalf("eventos tras reanudar: %v", evs)
+	}
+	if raw, _ := os.ReadFile(telemetry); !strings.Contains(string(raw), "reutilizada") {
+		t.Fatalf("el registro de eventos no contiene «reutilizada»:\n%s", raw)
+	}
+	if !strings.Contains(log2.String(), "se reutilizan las capturas") {
+		t.Fatalf("el registro de la corrida no anota la reutilización:\n%s", log2.String())
+	}
+	if got := irisMustRead(t, filepath.Join(taskDir, reviewers.IrisManifestFile)); !bytes.Equal(got, manifestBefore) {
+		t.Fatal("iris.json cambió al reutilizar la captura")
+	}
+	capturesAfter := irisSnapshot(t, filepath.Join(taskDir, "iris"))
+	if len(capturesAfter) != len(capturesBefore) {
+		t.Fatalf("capturas tras reutilizar: %v, antes: %v", irisSortedKeys(capturesAfter), irisSortedKeys(capturesBefore))
+	}
+	for k, v := range capturesBefore {
+		if capturesAfter[k] != v {
+			t.Fatalf("reutilizar modificó iris/%s", k)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(taskDir, irisArchiveDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("reutilizar no debe archivar la captura: %v", err)
+	}
+
+	// El paquete regenerado tiene el mismo identificador y los informes siguen
+	// vigentes: no falta ni caduca ninguno.
+	p2, err := reviewers.Packet(taskDir, vault, fixedNow)
+	if err != nil {
+		t.Fatalf("paquete tras reanudar: %v", err)
+	}
+	if p2.ID != p1.ID {
+		t.Fatalf("el identificador del paquete cambió al reanudar: %s → %s", p1.ID, p2.ID)
+	}
+	st, err := reviewers.GetStatus(taskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Current || !st.Complete || len(st.Missing) != 0 || len(st.Stale) != 0 {
+		t.Fatalf("los informes no se reutilizan: %+v", st)
+	}
+	for _, role := range p1.Required {
+		if got := irisMustRead(t, filepath.Join(taskDir, "review", role+".json")); !bytes.Equal(got, reportsBefore[role]) {
+			t.Fatalf("el informe de %s cambió al reanudar", role)
+		}
+	}
+
+	// Control: con un commit nuevo la captura no se reutiliza.
+	if err := os.WriteFile(filepath.Join(repo, "web", "index.html"), []byte("<h1>inicio 2</h1>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "commit", "-qam", "interfaz 2")
+	var log3 bytes.Buffer
+	captureErr(t, newRun(&log3).irisCapture(context.Background(), taskDir))
+	if n := runCount(); n != 2 {
+		t.Fatalf("con otro commit el programa debía ejecutarse una vez más (total %d)", n)
+	}
+	if evs = irisEvents(t, telemetry); len(evs) != 3 || evs[2]["outcome"] != irisOutcomeOK {
+		t.Fatalf("eventos tras el commit nuevo: %v", evs)
+	}
+}
+
+// Tras fusionar la rama destino en la tarea, irisCapture calcula los archivos
+// cambiados desde la misma base efectiva que el paquete de revisión
+// (reviewers.EffectiveDiffBase), no desde man.BaseCommit: una interfaz que
+// entró con el merge no es de la tarea y no exige pantalla, pero una interfaz
+// propia de la tarea sí.
+func TestIrisCaptureEffectiveBaseAfterMerge(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("repositorio git con worktree y rutas POSIX")
+	}
+	repo, vault, work := setup(t)
+	irisBlock := map[string]any{"iris": map[string]any{
+		"server":  []string{"env", "true"},
+		"ready":   "/listo",
+		"screens": []map[string]any{{"name": "inicio", "path": "/", "files": []string{"web/**"}}},
+	}}
+	cfgJSON, err := json.Marshal(irisBlock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bfcore.ParseProjectConfig(cfgJSON); err != nil {
+		t.Fatalf("bloque iris de prueba inválido: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), append(cfgJSON, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "base con iris")
+	base := git(t, repo, "rev-parse", "HEAD")
+
+	// Worktree de la tarea en su propia rama desde la base.
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, repo, "worktree", "add", "-q", "-b", "bf/tarea", wt, base)
+
+	// La rama destino avanza con una interfaz que ninguna pantalla cubre.
+	if err := os.MkdirAll(filepath.Join(repo, "ui"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "ui", "ajena.html"), []byte("<p>ajena</p>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "main avanza")
+	mainTip := git(t, repo, "rev-parse", "HEAD")
+
+	// La tarea cambia algo sin interfaz y fusiona la rama destino.
+	if err := os.WriteFile(filepath.Join(wt, "src", "b.txt"), []byte("dos\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, wt, "add", "-A")
+	git(t, wt, "commit", "-qm", "tarea")
+	git(t, wt, "merge", "-q", "--no-edit", "main")
+	head := git(t, wt, "rev-parse", "HEAD")
+
+	taskDir := filepath.Join(work, "tasks", "iris-merge")
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	doc := filepath.Join(vault, "projects", "demo", "plans", "iris-merge.md")
+	if err := os.MkdirAll(filepath.Dir(doc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(doc, []byte("# Plan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	man := builder.Manifest{Doc: doc, DocType: "plan", Repo: repo, Worktree: wt, Branch: "bf/tarea",
+		BaseCommit: base, CreatedAt: fixedNow.Format(time.RFC3339)}
+	manRaw, err := json.MarshalIndent(man, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "build.json"), manRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// La base efectiva del paquete es la punta de la rama destino fusionada.
+	eff, err := reviewers.EffectiveDiffBase(man, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eff != mainTip {
+		t.Fatalf("base efectiva = %s, se esperaba la punta de main %s", eff, mainTip)
+	}
+	// Control: desde man.BaseCommit el merge arrastraría la interfaz ajena.
+	fromBase, err := irisChangedFiles(context.Background(), wt, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(fromBase, "ui/ajena.html") {
+		t.Fatalf("control: base..HEAD debería incluir ui/ajena.html: %v", fromBase)
+	}
+
+	telemetry := filepath.Join(work, "events.jsonl")
+	root, _ := filepath.Abs(filepath.Join("..", ".."))
+	newRun := func(log *bytes.Buffer) *run {
+		return &run{o: Options{FactoryRoot: root, Project: "demo", Telemetry: telemetry,
+			Now: func() time.Time { return fixedNow }, Log: log}}
+	}
+
+	// 1. Solo la interfaz fusionada: no se exige nada ni se emite evento.
+	var log1 bytes.Buffer
+	if err := newRun(&log1).irisCapture(context.Background(), taskDir); err != nil {
+		t.Fatalf("la interfaz que entró con el merge no debe bloquear: %v\n%s", err, log1.String())
+	}
+	if evs := irisEvents(t, telemetry); len(evs) != 0 {
+		t.Fatalf("sin pantallas exigidas no debe haber eventos: %v", evs)
+	}
+
+	// 2. La tarea agrega su propia interfaz sin pantalla: se bloquea nombrando
+	// solo esa, no la que entró con el merge.
+	if err := os.MkdirAll(filepath.Join(wt, "ui"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "ui", "propia.html"), []byte("<p>propia</p>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, wt, "add", "-A")
+	git(t, wt, "commit", "-qm", "interfaz propia")
+	var log2 bytes.Buffer
+	err = newRun(&log2).irisCapture(context.Background(), taskDir)
+	var ue *irisUnscreenedError
+	if !errors.As(err, &ue) {
+		t.Fatalf("se esperaba irisUnscreenedError, se obtuvo %v", err)
+	}
+	if !slices.Equal(ue.Files, []string{"ui/propia.html"}) {
+		t.Fatalf("archivos sin pantalla = %v, se esperaba solo ui/propia.html", ue.Files)
+	}
+}
+
+// irisPipelineHelperArg activa TestIrisPipelineHelper como servidor de muestra
+// simulado de las corridas completas; el argumento siguiente es el modo.
+const irisPipelineHelperArg = "iris-pipeline-helper"
+
+// irisFakeSecret es un token con forma de secreto (se arma en ejecución para
+// que el fuente no lo contenga literal).
+func irisFakeSecret() string { return "Bear" + "er " + strings.Repeat("q7", 8) }
+
+// TestIrisPipelineHelper no es una prueba: es el servidor de muestra que lanza
+// el bloque iris de TestAfterPlanIrisCapture. Modos: «termina» (escribe un
+// secreto y sale con 3), «cuelga» (nunca escucha), «ensucia» (modifica
+// src/a.txt del worktree y sirve) y cualquier otro (sirve 200 en /listo).
+func TestIrisPipelineHelper(t *testing.T) {
+	i := slices.Index(os.Args, irisPipelineHelperArg)
+	if i < 0 {
+		t.Skip("solo se usa como servidor simulado de IRIS")
+	}
+	mode := ""
+	if i+1 < len(os.Args) {
+		mode = os.Args[i+1]
+	}
+	switch mode {
+	case "termina":
+		fmt.Println("arranque fallido: " + irisFakeSecret())
+		os.Exit(3)
+	case "cuelga":
+		fmt.Println("esperando sin escuchar")
+		time.Sleep(time.Minute)
+		os.Exit(0)
+	case "ensucia":
+		f, err := os.OpenFile(filepath.Join("src", "a.txt"), os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			fmt.Println("iris-helper:", err)
+			os.Exit(9)
+		}
+		_, _ = f.WriteString("sucio\n")
+		_ = f.Close()
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/listo", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("<h1>inicio</h1>")) })
+	ln, err := net.Listen("tcp", "127.0.0.1:"+os.Getenv("IRIS_PORT"))
+	if err != nil {
+		fmt.Println("iris-helper: listen:", err)
+		os.Exit(9)
+	}
+	_ = http.Serve(ln, mux)
+	os.Exit(0)
+}
+
+// irisReviewObs es lo que ve un revisor simulado al ser llamado.
+type irisReviewObs struct {
+	role   string
+	runs   int    // ejecuciones del programa de captura hasta ese momento
+	head   string // HEAD del worktree
+	commit string // commit de <tarea>/iris.json
+}
+
+// Corridas completas con agentes simulados: irisCapture se ejecuta en
+// afterPlan después de reverify y antes del primer revisor, se repite tras un
+// REWORK con el commit nuevo, y cualquier fallo (o una interfaz sin pantalla)
+// deja la tarea incompleta sin llamar a ningún revisor.
+func TestAfterPlanIrisCapture(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("el programa de captura simulado usa sh")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPoll, oldPy, oldScript := irisReadyPollInterval, irisPython, irisScript
+	t.Cleanup(func() { irisReadyPollInterval, irisPython, irisScript = oldPoll, oldPy, oldScript })
+	irisReadyPollInterval = 50 * time.Millisecond
+	irisPython = func() string { return "sh" }
+
+	// PNG real para que measureIris acepte la captura.
+	img := image.NewGray(image.Rect(0, 0, 16, 8))
+	draw.Draw(img, img.Bounds(), image.White, image.Point{}, draw.Src)
+	draw.Draw(img, image.Rect(4, 2, 12, 6), image.Black, image.Point{}, draw.Src)
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+
+	type scenario struct {
+		screenFiles []string
+		screenName  string
+		mode        string // modo del servidor simulado
+		timeout     int
+		rework      bool
+		extraFile   string // archivo extra que el chef escribe (relativo al worktree)
+	}
+	type outcome struct {
+		res      Result
+		log      string
+		obs      []irisReviewObs
+		runs     int
+		work     string
+		events   string
+		rounds   int32
+		repoBase string
+	}
+
+	runScenario := func(t *testing.T, sc scenario) outcome {
+		t.Helper()
+		scripts := t.TempDir()
+		runsLog := filepath.Join(scripts, "runs.log")
+		pngPath := filepath.Join(scripts, "screen.png")
+		if err := os.WriteFile(pngPath, pngBuf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		script := `echo "$6" >> '` + runsLog + `'
+if [ "$6" = "rota" ]; then echo "fallo-captura $6" >&2; exit 1; fi
+out="$2"
+mkdir "$out" || exit 1
+cp '` + pngPath + `' "$out/screen.png" || exit 1
+printf '%s' '{"contract":"iris-capture/1","nodes":[{"id":"ok","role":"button","box":[0,0,16,8],"font_px":16}]}' > "$out/tree.json"
+printf '{"contract":"iris-capture/1","surface":"%s","scale":1,"units":"screen_px","screen":{"width":16,"height":8}}' "$6" > "$out/meta.json"
+`
+		scriptPath := filepath.Join(scripts, "captura.sh")
+		if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		irisScript = func(string) string { return scriptPath }
+		runCount := func() int {
+			raw, err := os.ReadFile(runsLog)
+			if err != nil {
+				return 0
+			}
+			return strings.Count(string(raw), "\n")
+		}
+
+		repo, vault, work := setup(t)
+		timeout := sc.timeout
+		if timeout == 0 {
+			timeout = 30
+		}
+		block := map[string]any{"iris": map[string]any{
+			"server":                []string{"env", exe, "-test.run=^TestIrisPipelineHelper$", "--", irisPipelineHelperArg, sc.mode},
+			"ready":                 "/listo",
+			"start_timeout_seconds": timeout,
+			"screens":               []map[string]any{{"name": sc.screenName, "path": "/", "files": sc.screenFiles}},
+		}}
+		cfgJSON, err := json.Marshal(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bfcore.ParseProjectConfig(cfgJSON); err != nil {
+			t.Fatalf("bloque iris de prueba inválido: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), append(cfgJSON, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo, "add", "-A")
+		git(t, repo, "commit", "-qm", "base con iris")
+		base := git(t, repo, "rev-parse", "HEAD")
+
+		agents, rounds := mockFactory(t, "FTD", sc.rework)
+		if sc.extraFile != "" {
+			chef := agents["chef"].(MockAgent)
+			agents["chef"] = MockAgent{ID: chef.ID, Fam: chef.Fam, Fn: func(req AgentRequest) (string, error) {
+				p := filepath.Join(req.WorkDir, sc.extraFile)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					return "", err
+				}
+				if err := os.WriteFile(p, []byte("<h1>vista</h1>\n"), 0o644); err != nil {
+					return "", err
+				}
+				return chef.Fn(req)
+			}}
+		}
+		var mu sync.Mutex
+		var obs []irisReviewObs
+		for role, a := range agents {
+			if !strings.HasPrefix(role, "reviewer:") {
+				continue
+			}
+			ma := a.(MockAgent)
+			agents[role] = MockAgent{ID: ma.ID, Fam: ma.Fam, Fn: func(req AgentRequest) (string, error) {
+				o := irisReviewObs{role: role, runs: runCount()}
+				if len(req.AddDirs) >= 2 {
+					if out, err := exec.Command("git", "-C", req.AddDirs[0], "rev-parse", "HEAD").Output(); err == nil {
+						o.head = strings.TrimSpace(string(out))
+					}
+					if m, err := reviewers.ReadIrisManifest(req.AddDirs[1]); err == nil {
+						o.commit = m.Commit
+					}
+				}
+				mu.Lock()
+				obs = append(obs, o)
+				mu.Unlock()
+				return ma.Fn(req)
+			}}
+		}
+
+		var log bytes.Buffer
+		res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+		if err != nil {
+			t.Fatalf("corrida: %v\n%s", err, log.String())
+		}
+		ev, _ := os.ReadFile(filepath.Join(work, "events.jsonl"))
+		mu.Lock()
+		defer mu.Unlock()
+		return outcome{res: res, log: log.String(), obs: append([]irisReviewObs(nil), obs...), runs: runCount(),
+			work: work, events: string(ev), rounds: *rounds, repoBase: base}
+	}
+
+	recordStage := func(t *testing.T, o outcome) string {
+		t.Helper()
+		rec, err := ReadRecord(filepath.Join(o.work, "runs", strings.TrimSuffix(filepath.Base(o.res.WorkItem), ".md")+".json"))
+		if err != nil {
+			t.Fatalf("registro de la corrida: %v", err)
+		}
+		return rec.Stage
+	}
+
+	t.Run("antes-del-revisor-y-tras-rework", func(t *testing.T) {
+		o := runScenario(t, scenario{screenFiles: []string{"src/**"}, screenName: "inicio", rework: true})
+		if o.res.Stage != StageIntegrated && o.res.Stage != StageHITL {
+			t.Fatalf("etapa %q (%s), se esperaba que la revisión continuara\n%s", o.res.Stage, o.res.Message, o.log)
+		}
+		if o.res.Cycles != 2 || o.rounds != 2 {
+			t.Fatalf("ciclos %d, rondas %d: se esperaba un REWORK\n%s", o.res.Cycles, o.rounds, o.log)
+		}
+		if o.runs != 2 {
+			t.Fatalf("el programa de captura se ejecutó %d veces, se esperaban 2 (una por commit revisado)\n%s", o.runs, o.log)
+		}
+		if len(o.obs) == 0 {
+			t.Fatal("no se llamó a ningún revisor")
+		}
+		for _, ob := range o.obs {
+			if ob.runs < 1 || ob.commit == "" || ob.commit != ob.head {
+				t.Fatalf("el revisor %s se llamó sin la captura del HEAD (capturas=%d iris.json=%q HEAD=%q)", ob.role, ob.runs, ob.commit, ob.head)
+			}
+		}
+		var quality []irisReviewObs
+		for _, ob := range o.obs {
+			if ob.role == "reviewer:quality" {
+				quality = append(quality, ob)
+			}
+		}
+		if len(quality) != 2 {
+			t.Fatalf("llamadas al revisor de calidad: %+v", quality)
+		}
+		if quality[0].runs != 1 || quality[1].runs != 2 {
+			t.Fatalf("la captura no se repitió tras el REWORK: %+v", quality)
+		}
+		if quality[0].head == quality[1].head || quality[1].commit != quality[1].head {
+			t.Fatalf("la segunda revisión no usa la captura del commit nuevo: %+v", quality)
+		}
+		if _, err := os.Stat(filepath.Join(o.res.TaskDir, irisArchiveDir, irisShortCommit(quality[0].head))); err != nil {
+			t.Fatalf("la captura anterior no se archivó: %v", err)
+		}
+		// En la telemetría, la primera captura va antes del primer evento de 4_Revisores.
+		firstIris, firstReview, oks := -1, -1, 0
+		for i, line := range strings.Split(strings.TrimSpace(o.events), "\n") {
+			var ev map[string]any
+			if json.Unmarshal([]byte(line), &ev) != nil {
+				continue
+			}
+			if ev["stage"] == "IRIS" && ev["actor"] == "captura" {
+				if firstIris < 0 {
+					firstIris = i
+				}
+				if ev["outcome"] == irisOutcomeOK {
+					oks++
+				}
+			}
+			if ev["stage"] == "4_Revisores" && firstReview < 0 {
+				firstReview = i
+			}
+		}
+		if firstIris < 0 || firstReview < 0 || firstIris > firstReview || oks != 2 {
+			t.Fatalf("orden de eventos: IRIS en %d, 4_Revisores en %d, capturas ok %d\n%s", firstIris, firstReview, oks, o.events)
+		}
+	})
+
+	failures := []struct {
+		name      string
+		sc        scenario
+		screen    string
+		reason    string
+		wantRuns  int
+		checkFunc func(t *testing.T, o outcome)
+	}{
+		{name: "servidor-termina-antes", sc: scenario{screenFiles: []string{"src/**"}, screenName: "inicio", mode: "termina"},
+			screen: "inicio", reason: "terminó antes", wantRuns: 0,
+			checkFunc: func(t *testing.T, o outcome) {
+				if !strings.Contains(o.res.Message, "final de la salida (redactado):") || !strings.Contains(o.res.Message, "arranque fallido") {
+					t.Fatalf("el mensaje no lleva el final de la salida: %q", o.res.Message)
+				}
+				if strings.Contains(o.res.Message, irisFakeSecret()) || !strings.Contains(o.res.Message, "[REDACTED:G4:") {
+					t.Fatalf("la salida no pasó por RedactAllG4: %q", o.res.Message)
+				}
+			}},
+		{name: "servidor-no-responde", sc: scenario{screenFiles: []string{"src/**"}, screenName: "inicio", mode: "cuelga", timeout: 1},
+			screen: "inicio", reason: "no respondió 200", wantRuns: 0},
+		{name: "programa-de-captura-falla", sc: scenario{screenFiles: []string{"src/**"}, screenName: "rota"},
+			screen: "rota", reason: "código 1", wantRuns: 1,
+			checkFunc: func(t *testing.T, o outcome) {
+				if !strings.Contains(o.res.Message, "fallo-captura rota") {
+					t.Fatalf("el mensaje no lleva la salida del programa: %q", o.res.Message)
+				}
+			}},
+		{name: "worktree-sucio", sc: scenario{screenFiles: []string{"src/**"}, screenName: "inicio", mode: "ensucia"},
+			screen: "inicio", reason: "src/a.txt", wantRuns: 1,
+			checkFunc: func(t *testing.T, o outcome) {
+				man, err := readManifest(o.res.TaskDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, _ := os.ReadFile(filepath.Join(man.Worktree, "src", "a.txt"))
+				if !strings.Contains(string(got), "sucio") {
+					t.Fatalf("el archivo modificado no debe revertirse: %q", got)
+				}
+			}},
+	}
+	for _, f := range failures {
+		t.Run(f.name, func(t *testing.T) {
+			o := runScenario(t, f.sc)
+			prefix := "IRIS: no se pudo capturar la pantalla " + f.screen + ": "
+			if o.res.Stage != StageIncomplete || !strings.HasPrefix(o.res.Message, prefix) {
+				t.Fatalf("etapa %q, mensaje %q; se esperaba incomplete con el prefijo %q\n%s", o.res.Stage, o.res.Message, prefix, o.log)
+			}
+			if !strings.Contains(o.res.Message, f.reason) {
+				t.Fatalf("el mensaje no explica el motivo (%q): %q", f.reason, o.res.Message)
+			}
+			if len(o.obs) != 0 {
+				t.Fatalf("se llamó a %d revisores tras un fallo de IRIS", len(o.obs))
+			}
+			if o.runs != f.wantRuns {
+				t.Fatalf("el programa de captura se ejecutó %d veces, se esperaban %d", o.runs, f.wantRuns)
+			}
+			if st := recordStage(t, o); st != StageIncomplete {
+				t.Fatalf("el registro guardado tiene la etapa %q", st)
+			}
+			if _, err := os.Stat(filepath.Join(o.res.TaskDir, "review", "packet.md")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("no debe generarse el paquete de revisión: %v", err)
+			}
+			if f.checkFunc != nil {
+				f.checkFunc(t, o)
+			}
+		})
+	}
+
+	t.Run("interfaz-sin-pantalla-al-construir", func(t *testing.T) {
+		o := runScenario(t, scenario{screenFiles: []string{"src/a.txt"}, screenName: "inicio", extraFile: "src/vista.html"})
+		prefix := "IRIS: interfaz sin pantalla declarada: "
+		if o.res.Stage != StageIncomplete || !strings.HasPrefix(o.res.Message, prefix) ||
+			!strings.Contains(o.res.Message, "src/vista.html") || !strings.Contains(o.res.Message, "declarar la pantalla exige una corrida nueva)") {
+			t.Fatalf("etapa %q, mensaje %q\n%s", o.res.Stage, o.res.Message, o.log)
+		}
+		if !slices.Contains(o.res.Missing, "src/vista.html") {
+			t.Fatalf("faltantes: %v", o.res.Missing)
+		}
+		if len(o.obs) != 0 || o.runs != 0 {
+			t.Fatalf("revisores %d, capturas %d: se esperaban 0 y 0", len(o.obs), o.runs)
+		}
+		if st := recordStage(t, o); st != StageIncomplete {
+			t.Fatalf("el registro guardado tiene la etapa %q", st)
+		}
+	})
+
+	t.Run("cambio-sin-interfaz", func(t *testing.T) {
+		o := runScenario(t, scenario{screenFiles: []string{"web/**"}, screenName: "inicio"})
+		if o.res.Stage != StageIntegrated && o.res.Stage != StageHITL {
+			t.Fatalf("etapa %q (%s)\n%s", o.res.Stage, o.res.Message, o.log)
+		}
+		if o.runs != 0 {
+			t.Fatalf("un cambio sin interfaz ejecutó el programa de captura %d veces", o.runs)
+		}
+		if len(o.obs) == 0 {
+			t.Fatal("la revisión debía continuar")
+		}
+		if strings.Contains(o.events, `"stage":"IRIS"`) {
+			t.Fatalf("sin pantallas exigidas no debe haber evento de captura:\n%s", o.events)
+		}
+	})
+}
+
+// Bloqueo previo de IRIS en build: con una ruta concreta de interfaz sin
+// pantalla en covers_paths, la corrida se detiene antes de builder.Task (sin
+// prep, sin chef, sin carpeta de tarea y con la misma etapa). Tras declarar la
+// pantalla en la base, bf resume continúa sin redactar de nuevo el documento.
+// Los patrones y directorios solo se anotan en el registro.
+func TestBuildIrisPrecheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	irisBlock := func(t *testing.T, screens ...map[string]any) []byte {
+		t.Helper()
+		all := append([]map[string]any{{"name": "otra", "path": "/", "files": []string{"web/**"}}}, screens...)
+		raw, err := json.Marshal(map[string]any{"iris": map[string]any{
+			"server":  []string{"env", "true"},
+			"ready":   "/listo",
+			"screens": all,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bfcore.ParseProjectConfig(raw); err != nil {
+			t.Fatalf("bloque iris de prueba inválido: %v", err)
+		}
+		return append(raw, '\n')
+	}
+	// prepareRepo agrega src/vista.html y el bloque iris (sin pantalla para la
+	// vista) en un commit de la base.
+	prepareRepo := func(t *testing.T) (repo, vault, work string) {
+		t.Helper()
+		repo, vault, work = setup(t)
+		if err := os.WriteFile(filepath.Join(repo, "src", "vista.html"), []byte("<h1>vista</h1>\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), irisBlock(t), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo, "add", "-A")
+		git(t, repo, "commit", "-qm", "base con iris")
+		return repo, vault, work
+	}
+	type counters struct{ spec, prep, chef int32 }
+	countAgents := func(agents map[string]Agent, c *counters) {
+		for role, ptr := range map[string]*int32{"spec": &c.spec, "prep": &c.prep, "chef": &c.chef} {
+			ma := agents[role].(MockAgent)
+			ptr := ptr
+			agents[role] = MockAgent{ID: ma.ID, Fam: ma.Fam, Fn: func(req AgentRequest) (string, error) {
+				atomic.AddInt32(ptr, 1)
+				return ma.Fn(req)
+			}}
+		}
+	}
+	dirEntries := func(t *testing.T, dir string) []string {
+		t.Helper()
+		ents, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, e := range ents {
+			names = append(names, e.Name())
+		}
+		return names
+	}
+
+	t.Run("ruta-concreta-sin-pantalla-y-resume", func(t *testing.T) {
+		repo, vault, work := prepareRepo(t)
+		agents, _ := mockFactory(t, "FTD", false)
+		in := agents["intake"].(MockAgent)
+		agents["intake"] = MockAgent{ID: in.ID, Fam: in.Fam, Fn: func(req AgentRequest) (string, error) {
+			return `{"authorizes_change":"yes","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["src/a.txt","src/vista.html"],"open_decisions":[]}`, nil
+		}}
+		var c counters
+		countAgents(agents, &c)
+
+		var log bytes.Buffer
+		res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+		prefix := "IRIS: interfaz sin pantalla declarada: "
+		if err == nil || !strings.HasPrefix(err.Error(), prefix) || !strings.Contains(err.Error(), "src/vista.html") {
+			t.Fatalf("se esperaba la parada de IRIS, error %v (etapa %q)\n%s", err, res.Stage, log.String())
+		}
+		if strings.Contains(err.Error(), "src/a.txt") {
+			t.Fatalf("un archivo sin interfaz no debe aparecer como sin pantalla: %v", err)
+		}
+		if p, ch := atomic.LoadInt32(&c.prep), atomic.LoadInt32(&c.chef); p != 0 || ch != 0 {
+			t.Fatalf("llamadas al prep %d y al chef %d: se esperaban 0", p, ch)
+		}
+		if c.spec == 0 {
+			t.Fatal("el documento debía redactarse en la primera corrida")
+		}
+		if res.TaskDir != "" {
+			t.Fatalf("no debe crearse la tarea: %q", res.TaskDir)
+		}
+		if names := dirEntries(t, filepath.Join(work, "gengis", "gengis_task")); len(names) != 0 {
+			t.Fatalf("no debe existir ninguna carpeta de tarea: %v", names)
+		}
+		if names := dirEntries(t, filepath.Join(work, "worktrees")); len(names) != 0 {
+			t.Fatalf("no debe crearse ningún worktree: %v", names)
+		}
+		recPath := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+		rec, rerr := ReadRecord(recPath)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if res.Stage != StageDocDraft || rec.Stage != StageDocDraft || rec.TaskDir != "" {
+			t.Fatalf("la etapa debía conservarse en %q: resultado %q, registro %q (tarea %q)", StageDocDraft, res.Stage, rec.Stage, rec.TaskDir)
+		}
+		if !strings.Contains(err.Error(), "bf resume "+recPath) {
+			t.Fatalf("la parada debe indicar cómo reanudar: %v", err)
+		}
+		if !strings.Contains(log.String(), prefix) {
+			t.Fatalf("el registro no anota la parada de IRIS:\n%s", log.String())
+		}
+
+		// Reanudar sin declarar la pantalla repite la comprobación.
+		specBefore := atomic.LoadInt32(&c.spec)
+		var log2 bytes.Buffer
+		if _, err := Resume(context.Background(), opts(repo, vault, work, agents, &log2), recPath); err == nil || !strings.HasPrefix(err.Error(), prefix) {
+			t.Fatalf("bf resume sin declarar la pantalla debía detenerse de nuevo: %v\n%s", err, log2.String())
+		}
+		if atomic.LoadInt32(&c.spec) != specBefore || atomic.LoadInt32(&c.prep) != 0 || atomic.LoadInt32(&c.chef) != 0 {
+			t.Fatalf("la reanudación bloqueada llamó a agentes: %+v", c)
+		}
+
+		// Declarar la pantalla con un commit en la base y reanudar.
+		if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"),
+			irisBlock(t, map[string]any{"name": "vista", "path": "/vista", "files": []string{"src/vista.html"}}), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo, "add", ".blackfactory.json")
+		git(t, repo, "commit", "-qm", "declarar la pantalla de la vista")
+		var log3 bytes.Buffer
+		done, err := Resume(context.Background(), opts(repo, vault, work, agents, &log3), recPath)
+		if err != nil {
+			t.Fatalf("bf resume tras declarar la pantalla: %v\n%s", err, log3.String())
+		}
+		if got := atomic.LoadInt32(&c.spec); got != specBefore {
+			t.Fatalf("bf resume volvió a redactar el documento (%d llamadas al redactor, antes %d)", got, specBefore)
+		}
+		if atomic.LoadInt32(&c.prep) == 0 || atomic.LoadInt32(&c.chef) == 0 || done.TaskDir == "" {
+			t.Fatalf("la construcción no continuó: %+v, tarea %q\n%s", c, done.TaskDir, log3.String())
+		}
+		if strings.Contains(log3.String(), prefix) {
+			t.Fatalf("con la pantalla declarada no debe haber bloqueo:\n%s", log3.String())
+		}
+		if done.Stage != StageIntegrated && done.Stage != StageHITL {
+			t.Fatalf("etapa %q (%s)\n%s", done.Stage, done.Message, log3.String())
+		}
+	})
+
+	t.Run("directorio-se-anota-y-sigue", func(t *testing.T) {
+		repo, vault, work := prepareRepo(t)
+		agents, _ := mockFactory(t, "FTD", false) // affected_paths: ["src/"]
+		var c counters
+		countAgents(agents, &c)
+		var log bytes.Buffer
+		res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+		if err != nil {
+			t.Fatalf("corrida: %v\n%s", err, log.String())
+		}
+		note := "» de covers_paths es un patrón o un directorio"
+		if !strings.Contains(log.String(), "IRIS: «src/"+note) && !strings.Contains(log.String(), "IRIS: «src"+note) {
+			t.Fatalf("el registro no anota el directorio:\n%s", log.String())
+		}
+		if strings.Contains(log.String(), "IRIS: interfaz sin pantalla declarada") {
+			t.Fatalf("un directorio no debe detener la corrida:\n%s", log.String())
+		}
+		if atomic.LoadInt32(&c.prep) == 0 || atomic.LoadInt32(&c.chef) == 0 || res.TaskDir == "" {
+			t.Fatalf("la corrida no siguió: %+v, tarea %q (etapa %q)", c, res.TaskDir, res.Stage)
+		}
+	})
+
+	t.Run("patron-y-directorio-se-anotan", func(t *testing.T) {
+		repo, _, work := prepareRepo(t)
+		doc := filepath.Join(t.TempDir(), "doc.md")
+		content := "---\nid: x\ntitle: x\ntype: ftd\ncovers_paths: [src/*.html, src, src/a.txt]\n---\n# x\n"
+		if err := os.WriteFile(doc, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var log bytes.Buffer
+		r := &run{o: Options{Repo: repo, WorkDir: work, Log: &log}}
+		r.res.WorkItem = "wi.md"
+		if err := r.irisBuildPrecheck(doc); err != nil {
+			t.Fatalf("un patrón o un directorio no deben detener la corrida: %v", err)
+		}
+		for _, p := range []string{"src/*.html", "src"} {
+			if !strings.Contains(log.String(), "IRIS: «"+p+"» de covers_paths es un patrón o un directorio") {
+				t.Fatalf("el registro no anota %q:\n%s", p, log.String())
+			}
+		}
+		if strings.Contains(log.String(), "«src/a.txt»") {
+			t.Fatalf("una ruta concreta no es un patrón:\n%s", log.String())
+		}
+
+		// La misma ruta concreta de interfaz sí detiene la comprobación.
+		content = strings.Replace(content, "src/a.txt]", "src/vista.html]", 1)
+		if err := os.WriteFile(doc, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var pe *irisPrecheckError
+		if err := r.irisBuildPrecheck(doc); !errors.As(err, &pe) || !slices.Equal(pe.Files, []string{"src/vista.html"}) {
+			t.Fatalf("se esperaba el bloqueo por src/vista.html: %v", err)
+		}
+	})
+}
+
+func irisSortedKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}

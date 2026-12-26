@@ -623,7 +623,82 @@ func issueLines[T fmt.Stringer](issues []T) string {
 
 // ---------------------------------------------------------------- 3_Builder + GengiSWAP
 
+// irisPrecheckError detiene build antes de crear la tarea: el documento
+// declara en covers_paths archivos de interfaz concretos que ninguna pantalla
+// ni ninguna exención de no_screen del .blackfactory.json de HEAD cubre.
+type irisPrecheckError struct {
+	Files  []string
+	Record string
+}
+
+func (e *irisPrecheckError) Error() string {
+	return "IRIS: interfaz sin pantalla declarada: " + bfcore.RedactAllG4(strings.Join(e.Files, ", ")) +
+		" (declara su pantalla en el bloque iris del .blackfactory.json de la rama base y reanuda: bf resume " + e.Record + ")"
+}
+
+// irisCoverIsConcrete indica si p (de covers_paths) es una ruta concreta de
+// archivo: sin comodines, sin barra final y que no sea un directorio en HEAD
+// del repositorio ni en su árbol de trabajo.
+func irisCoverIsConcrete(repo, p string) bool {
+	raw := strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
+	norm := bfcore.NormalizeCoverPath(raw)
+	if norm == "" || strings.HasSuffix(raw, "/") || strings.ContainsAny(norm, "*?[") {
+		return false
+	}
+	if t, err := gitOutput(repo, "cat-file", "-t", "HEAD:"+norm); err == nil && strings.TrimSpace(t) == "tree" {
+		return false
+	}
+	if fi, err := os.Stat(filepath.Join(repo, filepath.FromSlash(norm))); err == nil && fi.IsDir() {
+		return false
+	}
+	return true
+}
+
+// irisBuildPrecheck es el bloqueo previo de IRIS al inicio de build, antes de
+// builder.Task: con el bloque iris del .blackfactory.json de HEAD, las rutas
+// concretas de covers_paths del documento pasan por IrisRequired y, si alguna
+// es interfaz sin pantalla, devuelve *irisPrecheckError sin tocar la etapa (así
+// bf resume repite la comprobación). Los patrones y directorios solo se anotan.
+func (r *run) irisBuildPrecheck(doc string) error {
+	cfg, err := bfcore.LoadProjectConfigFromGit(r.o.Repo, "HEAD")
+	if err != nil {
+		return fmt.Errorf("cargando .blackfactory.json: %w", err)
+	}
+	if cfg.Iris == nil {
+		return nil
+	}
+	raw, err := os.ReadFile(doc)
+	if err != nil {
+		return fmt.Errorf("IRIS: no se puede leer el documento: %w", err)
+	}
+	d, err := bfcore.ParseDocument(filepath.Base(doc), string(raw))
+	if err != nil {
+		return fmt.Errorf("IRIS: %w", err)
+	}
+	var concrete []string
+	for _, p := range d.Meta.CoversPaths {
+		if irisCoverIsConcrete(r.o.Repo, p) {
+			concrete = append(concrete, bfcore.NormalizeCoverPath(p))
+			continue
+		}
+		r.logf("IRIS: «%s» de covers_paths es un patrón o un directorio: la comprobación previa no lo evalúa (se comprueban los archivos cambiados tras construir)", p)
+	}
+	if len(concrete) == 0 {
+		return nil
+	}
+	_, unscreened, _ := reviewers.IrisRequired(cfg, concrete)
+	if len(unscreened) == 0 {
+		return nil
+	}
+	e := &irisPrecheckError{Files: unscreened, Record: r.recordPath()}
+	r.logf("%s", e.Error())
+	return e
+}
+
 func (r *run) build(ctx context.Context, doc string) (Result, error) {
+	if err := r.irisBuildPrecheck(doc); err != nil {
+		return r.res, err
+	}
 	res, err := builder.Task(builder.TaskOptions{
 		DocPath:         doc,
 		Repo:            r.o.Repo,
@@ -887,6 +962,19 @@ func (r *run) afterPlan(ctx context.Context) (Result, error) {
 			}
 			r.res.Stage, r.res.Missing = StageIncomplete, bad
 			r.res.Message = "una verificación de la tarea ya no se cumple sobre el HEAD final (¿un chunk verificaba un estado intermedio?)"
+			return r.res, r.save()
+		}
+		// BCSX-R27: Capturas de IRIS del commit revisado
+		// IRIS: las pantallas que exige el cambio se capturan sobre el HEAD final
+		// antes de gastar revisores (y de nuevo tras cada REWORK, con el commit
+		// nuevo). Sin pantalla declarada o con un fallo, la tarea queda incompleta
+		// sin llamar a ningún revisor.
+		if err := r.irisCapture(ctx, r.res.TaskDir); err != nil {
+			if ctx.Err() != nil {
+				return r.res, err
+			}
+			r.res.Stage, r.res.Message, r.res.Missing = StageIncomplete, irisFailureMessage(err), irisFailureMissing(err)
+			r.logf("%s", r.res.Message)
 			return r.res, r.save()
 		}
 		d, err := r.reviewAndDecide(ctx)
@@ -1298,6 +1386,7 @@ func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
 
 func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
 	o := r.o
+	freshPlan := false // el plan acaba de crearse desde la spec aprobada
 	switch rec.Stage {
 	case StageShortPR:
 		return r.res, fmt.Errorf("la tarea terminó en el carril corto con el PR %s: no hay nada que reanudar", rec.PR)
@@ -1331,11 +1420,16 @@ func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
 		if err := r.save(); err != nil {
 			return r.res, err
 		}
+		freshPlan = true
 		fallthrough
 	case StagePlanDraft:
-		spec := strings.TrimPrefix(r.res.Message, "spec aprobada: ")
-		if err := r.writePlan(ctx, r.res.Doc, spec); err != nil {
-			return r.res, err
+		// Al reanudar (p. ej. tras el bloqueo previo de IRIS en build), un plan
+		// que ya pasa su gate no se vuelve a redactar.
+		if rep, err := specwriter.Gate(r.res.Doc, false); freshPlan || err != nil || !rep.OK {
+			spec := strings.TrimPrefix(r.res.Message, "spec aprobada: ")
+			if err := r.writePlan(ctx, r.res.Doc, spec); err != nil {
+				return r.res, err
+			}
 		}
 		return r.build(ctx, r.res.Doc)
 	}

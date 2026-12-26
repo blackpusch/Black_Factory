@@ -1,0 +1,1015 @@
+package orchestrator
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	bfcore "blackfactory/pkg/bfcore"
+	reviewers "blackfactory/reviewers"
+	ring "gengiswap/ring"
+)
+
+// irisOutputLimit es el máximo de bytes de la salida del servidor de muestra
+// que se conservan (solo el final).
+const irisOutputLimit = 64 << 10
+
+// Variables del paquete que las pruebas pueden ajustar.
+var (
+	// irisReadyPollInterval es la pausa entre sondeos de la ruta ready.
+	irisReadyPollInterval = 100 * time.Millisecond
+	// irisReadyRequestTimeout es la espera máxima de cada sondeo HTTP.
+	irisReadyRequestTimeout = 2 * time.Second
+	// irisStopTimeout es la espera máxima, tras matar el grupo, a que el
+	// principal termine y se cierre su salida.
+	irisStopTimeout = 10 * time.Second
+	// irisCaptureTimeout es la espera máxima de cada ejecución del programa de
+	// captura (una por pantalla).
+	irisCaptureTimeout = 3 * time.Minute
+
+	// irisPython es el intérprete que ejecuta el programa de captura; por
+	// defecto $HOME/.blackfactory/iris/venv/bin/python.
+	irisPython = func() string {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			home = os.Getenv("HOME")
+		}
+		return filepath.Join(home, ".blackfactory", "iris", "venv", "bin", "python")
+	}
+	// irisScript es el programa de captura; por defecto
+	// FactoryRoot/IRIS/web/iris_web.py.
+	irisScript = func(factoryRoot string) string {
+		return filepath.Join(factoryRoot, "IRIS", "web", "iris_web.py")
+	}
+)
+
+// irisTmpPattern es el patrón de la carpeta temporal de capturas, dentro de la
+// carpeta de la tarea: <tarea>/.iris-tmp-*.
+const irisTmpPattern = ".iris-tmp-*"
+
+// irisPNGSignature son los 8 primeros bytes de todo PNG.
+var irisPNGSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+// irisCaptureError es el error de una captura de IRIS. Output guarda el final
+// de la salida del servidor de muestra sin redactar: quien lo muestre debe
+// pasarlo antes por RedactAllG4.
+type irisCaptureError struct {
+	Screen string
+	Reason string
+	Output string
+}
+
+func (e *irisCaptureError) Error() string {
+	return fmt.Sprintf("IRIS: no se pudo capturar la pantalla %s: %s", e.Screen, e.Reason)
+}
+
+// irisTailBuffer es un io.Writer seguro entre goroutines que conserva solo los
+// últimos limit bytes escritos.
+type irisTailBuffer struct {
+	mu      sync.Mutex
+	limit   int
+	buf     []byte
+	dropped int64
+}
+
+func newIrisTailBuffer(limit int) *irisTailBuffer {
+	if limit <= 0 {
+		limit = irisOutputLimit
+	}
+	return &irisTailBuffer{limit: limit}
+}
+
+func (b *irisTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(p)
+	if len(p) >= b.limit {
+		b.dropped += int64(len(b.buf) + len(p) - b.limit)
+		b.buf = append(b.buf[:0], p[len(p)-b.limit:]...)
+		return n, nil
+	}
+	if over := len(b.buf) + len(p) - b.limit; over > 0 {
+		b.dropped += int64(over)
+		b.buf = append(b.buf[:0], b.buf[over:]...)
+	}
+	b.buf = append(b.buf, p...)
+	return n, nil
+}
+
+// String devuelve el final conservado de la salida.
+func (b *irisTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.dropped > 0 {
+		return fmt.Sprintf("[… %d bytes anteriores omitidos …]\n%s", b.dropped, b.buf)
+	}
+	return string(b.buf)
+}
+
+// irisServer es un servidor de muestra en marcha.
+type irisServer struct {
+	cmd      *exec.Cmd
+	port     int
+	out      *irisTailBuffer
+	outR     *os.File      // extremo de lectura del pipe de salida
+	outDone  chan struct{} // se cierra cuando la copia de la salida termina
+	done     chan struct{} // se cierra cuando el proceso principal termina
+	waitErr  error         // resultado de cmd.Wait (válido tras <-done)
+	cancel   context.CancelFunc
+	once     sync.Once
+	killOnce sync.Once
+}
+
+// baseURL es la raíz http del servidor, sin barra final.
+func (s *irisServer) baseURL() string {
+	return "http://127.0.0.1:" + strconv.Itoa(s.port)
+}
+
+// exited indica si el proceso principal ya terminó.
+func (s *irisServer) exited() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// killGroup termina el grupo de procesos entero del servidor llamando
+// directamente a cmd.Cancel, la función que fija commandContext para cada
+// sistema (proc_unix.go / proc_windows.go). exec.Cmd solo llama a Cancel si el
+// contexto vence mientras el principal sigue vivo; llamarla aquí cubre también
+// el caso de que el principal ya haya terminado dejando hijos en su grupo (en
+// Unix el identificador del grupo no se reutiliza mientras quede algún
+// miembro). Es idempotente y no usa llamadas exclusivas de un sistema.
+func (s *irisServer) killGroup() {
+	s.killOnce.Do(func() {
+		if s.cmd == nil {
+			return
+		}
+		if s.cmd.Cancel != nil {
+			_ = s.cmd.Cancel()
+			return
+		}
+		if s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+		}
+	})
+}
+
+// stop detiene el servidor y todo su grupo de procesos: cancela el contexto
+// propio de commandContext, mata el grupo aunque el principal ya haya
+// terminado y espera (con un límite) a que el principal termine y a que se
+// cierre su salida. Es idempotente.
+func (s *irisServer) stop() {
+	s.once.Do(func() {
+		s.cancel()
+		s.killGroup()
+		wctx, wcancel := context.WithTimeout(context.Background(), irisStopTimeout)
+		defer wcancel()
+		select {
+		case <-s.done:
+		case <-wctx.Done():
+		}
+		if s.outDone != nil {
+			select {
+			case <-s.outDone:
+			case <-wctx.Done():
+			}
+		}
+		if s.outR != nil {
+			_ = s.outR.Close()
+		}
+	})
+}
+
+// irisFreePort devuelve un puerto TCP libre de 127.0.0.1.
+func irisFreePort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || addr.Port == 0 {
+		return 0, errors.New("no se pudo determinar el puerto asignado")
+	}
+	return addr.Port, nil
+}
+
+// irisServerEnv es SanitizedEnv(os.Environ()) más IRIS_PORT (sustituye
+// cualquier IRIS_PORT heredado).
+func irisServerEnv(port int) []string {
+	base := ring.SanitizedEnv(os.Environ())
+	env := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		if k, _, _ := strings.Cut(kv, "="); strings.EqualFold(k, "IRIS_PORT") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "IRIS_PORT="+strconv.Itoa(port))
+}
+
+// irisStartServer arranca cfg.Server en worktree con un puerto libre de
+// 127.0.0.1 (en IRIS_PORT) y espera a que http://127.0.0.1:PORT+cfg.Ready
+// responda 200 antes de cfg.StartTimeoutSeconds. Falla con *irisCaptureError
+// (a nombre de screen) si el servidor no arranca, termina antes o no responde
+// a tiempo; en ese caso el servidor y su grupo ya están detenidos. Si tiene
+// éxito, el llamador debe hacer `defer s.stop()` en cuanto lo recibe. Si se
+// cancela ctx, el grupo entero se mata aunque el principal ya haya terminado.
+func irisStartServer(ctx context.Context, worktree string, cfg bfcore.IrisConfig, screen string) (*irisServer, error) {
+	out := newIrisTailBuffer(irisOutputLimit)
+	fail := func(reason string) error {
+		return &irisCaptureError{Screen: screen, Reason: reason, Output: out.String()}
+	}
+	if len(cfg.Server) == 0 || strings.TrimSpace(cfg.Server[0]) == "" {
+		return nil, fail("iris.server está vacío")
+	}
+	port, err := irisFreePort()
+	if err != nil {
+		return nil, fail("no se pudo elegir un puerto libre de 127.0.0.1: " + err.Error())
+	}
+
+	// La salida va a un pipe propio (un *os.File), no a un io.Writer: así
+	// cmd.Wait vuelve en cuanto el principal termina aunque algún hijo siga
+	// con la salida abierta, y la copia al búfer se hace aquí.
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return nil, fail("no se pudo crear el pipe de salida: " + err.Error())
+	}
+
+	sctx, cancel := context.WithCancel(ctx)
+	cmd := commandContext(sctx, cfg.Server[0], cfg.Server[1:]...)
+	cmd.Dir = worktree
+	cmd.Env = irisServerEnv(port)
+	cmd.Stdin = nil
+	cmd.Stdout = outW
+	cmd.Stderr = outW
+	startErr := cmd.Start()
+	_ = outW.Close() // el hijo tiene su copia; el padre no escribe
+	if startErr != nil {
+		cancel()
+		_ = outR.Close()
+		return nil, fail("no se pudo arrancar el servidor: " + startErr.Error())
+	}
+	s := &irisServer{
+		cmd:     cmd,
+		port:    port,
+		out:     out,
+		outR:    outR,
+		outDone: make(chan struct{}),
+		done:    make(chan struct{}),
+		cancel:  cancel,
+	}
+	// Desde aquí, cualquier salida sin éxito (error, pánico) detiene el
+	// servidor y su grupo.
+	ok := false
+	defer func() {
+		if !ok {
+			s.stop()
+		}
+	}()
+	go func() {
+		_, _ = io.Copy(out, outR)
+		close(s.outDone)
+	}()
+	go func() {
+		s.waitErr = cmd.Wait()
+		close(s.done)
+	}()
+	// Si se cancela el contexto (el del llamador o el propio, al detener),
+	// se mata el grupo entero aunque el principal ya haya terminado.
+	go func() {
+		<-sctx.Done()
+		s.killGroup()
+	}()
+
+	timeout := time.Duration(cfg.StartTimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = time.Duration(bfcore.IrisDefaultStartTimeoutSeconds) * time.Second
+	}
+	if err := s.waitReady(ctx, cfg.Ready, timeout); err != nil {
+		s.stop() // antes de leer la salida, para conservarla entera
+		return nil, fail(err.Error())
+	}
+	ok = true
+	return s, nil
+}
+
+// waitReady sondea ready hasta recibir 200, hasta que venza timeout, se
+// cancele ctx o el proceso principal termine.
+func (s *irisServer) waitReady(ctx context.Context, ready string, timeout time.Duration) error {
+	url := s.baseURL() + ready
+	client := &http.Client{
+		Timeout:   irisReadyRequestTimeout,
+		Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	last := "sin respuesta"
+	exitedErr := func() error {
+		if s.waitErr != nil {
+			return fmt.Errorf("el servidor terminó antes de que %s respondiera 200 (%v)", ready, s.waitErr)
+		}
+		return fmt.Errorf("el servidor terminó antes de que %s respondiera 200 (salió con código 0)", ready)
+	}
+	for {
+		select {
+		case <-s.done:
+			return exitedErr()
+		case <-ctx.Done():
+			return fmt.Errorf("espera de %s cancelada: %v", ready, ctx.Err())
+		case <-deadline.C:
+			return fmt.Errorf("%s no respondió 200 en %s (último: %s)", ready, timeout, last)
+		default:
+		}
+
+		rctx, rcancel := context.WithTimeout(ctx, irisReadyRequestTimeout)
+		req, err := http.NewRequestWithContext(rctx, http.MethodGet, url, nil)
+		if err != nil {
+			rcancel()
+			return fmt.Errorf("ruta ready inválida %q: %v", ready, err)
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			rcancel()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+			last = "HTTP " + strconv.Itoa(resp.StatusCode)
+		} else {
+			rcancel()
+			last = err.Error()
+		}
+
+		select {
+		case <-s.done:
+			return exitedErr()
+		case <-ctx.Done():
+			return fmt.Errorf("espera de %s cancelada: %v", ready, ctx.Err())
+		case <-deadline.C:
+			return fmt.Errorf("%s no respondió 200 en %s (último: %s)", ready, timeout, last)
+		case <-time.After(irisReadyPollInterval):
+		}
+	}
+}
+
+// irisCaptureScreens captura cada pantalla de screens contra el servidor de
+// baseURL hacia una carpeta temporal nueva <tarea>/.iris-tmp-*/<name> y
+// devuelve esa carpeta y las huellas de cada captura (en el orden de screens).
+// Si alguna falla, borra la carpeta temporal (nunca una captura terminada en
+// <tarea>/iris) y devuelve el *irisCaptureError de esa pantalla.
+func irisCaptureScreens(ctx context.Context, factoryRoot, project, taskDir, baseURL string, screens []bfcore.IrisScreen) (string, []reviewers.IrisManifestScreen, error) {
+	if len(screens) == 0 {
+		return "", nil, errors.New("IRIS: no hay pantallas que capturar")
+	}
+	tmp, err := os.MkdirTemp(taskDir, irisTmpPattern)
+	if err != nil {
+		return "", nil, &irisCaptureError{Screen: screens[0].Name, Reason: "no se pudo crear la carpeta temporal: " + err.Error()}
+	}
+	hashes := make([]reviewers.IrisManifestScreen, 0, len(screens))
+	for _, sc := range screens {
+		h, err := irisCaptureScreen(ctx, factoryRoot, project, baseURL, tmp, sc)
+		if err != nil {
+			_ = os.RemoveAll(tmp)
+			return "", nil, err
+		}
+		hashes = append(hashes, h)
+	}
+	return tmp, hashes, nil
+}
+
+// irisCaptureScreen ejecuta irisPython irisScript con
+// `url salida --project P --surface name --width W --height H`, donde url es
+// baseURL+sc.Path y salida es tmpDir/<name> (que el programa crea). Comprueba
+// que la captura tenga screen.png, tree.json y meta.json válidos y devuelve sus
+// huellas. Cualquier fallo es un *irisCaptureError a nombre de la pantalla, con
+// el final de la salida del programa en Output (sin redactar).
+func irisCaptureScreen(ctx context.Context, factoryRoot, project, baseURL, tmpDir string, sc bfcore.IrisScreen) (reviewers.IrisManifestScreen, error) {
+	out := newIrisTailBuffer(irisOutputLimit)
+	fail := func(reason string) error {
+		return &irisCaptureError{Screen: sc.Name, Reason: reason, Output: out.String()}
+	}
+	if sc.Name == "" || sc.Name == "." || sc.Name == ".." || filepath.Base(sc.Name) != sc.Name || strings.ContainsAny(sc.Name, `/\:`) {
+		return reviewers.IrisManifestScreen{}, fail(fmt.Sprintf("nombre de pantalla inválido %q", sc.Name))
+	}
+	width, height := sc.Width, sc.Height
+	if width <= 0 {
+		width = bfcore.IrisDefaultWidth
+	}
+	if height <= 0 {
+		height = bfcore.IrisDefaultHeight
+	}
+	dest := filepath.Join(tmpDir, sc.Name)
+	args := []string{
+		irisScript(factoryRoot),
+		baseURL + sc.Path,
+		dest,
+		"--project", project,
+		"--surface", sc.Name,
+		"--width", strconv.Itoa(width),
+		"--height", strconv.Itoa(height),
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, irisCaptureTimeout)
+	defer cancel()
+	cmd := commandContext(cctx, irisPython(), args...)
+	cmd.Dir = tmpDir
+	cmd.Env = ring.SanitizedEnv(os.Environ())
+	cmd.Stdin = nil
+	cmd.Stdout = out
+	cmd.Stderr = out
+	if err := cmd.Start(); err != nil {
+		return reviewers.IrisManifestScreen{}, fail("no se pudo arrancar el programa de captura: " + err.Error())
+	}
+	// Tras terminar, se mata también lo que el programa haya dejado en su
+	// grupo (por ejemplo, un navegador).
+	defer func() {
+		if cmd.Cancel != nil {
+			_ = cmd.Cancel()
+		}
+	}()
+	if err := cmd.Wait(); err != nil && !(errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()) {
+		// ErrWaitDelay con salida 0 solo indica que algún resto del grupo
+		// mantuvo la salida abierta: la captura se valida igual abajo.
+		if cctx.Err() != nil && ctx.Err() == nil {
+			return reviewers.IrisManifestScreen{}, fail(fmt.Sprintf("el programa de captura no terminó en %s", irisCaptureTimeout))
+		}
+		if ctx.Err() != nil {
+			return reviewers.IrisManifestScreen{}, fail("captura cancelada: " + ctx.Err().Error())
+		}
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && ee.ExitCode() >= 0 {
+			return reviewers.IrisManifestScreen{}, fail(fmt.Sprintf("el programa de captura salió con código %d", ee.ExitCode()))
+		}
+		return reviewers.IrisManifestScreen{}, fail("el programa de captura falló: " + err.Error())
+	}
+
+	fi, err := os.Lstat(dest)
+	if err != nil {
+		return reviewers.IrisManifestScreen{}, fail("el programa de captura no creó " + dest + ": " + err.Error())
+	}
+	if !fi.IsDir() {
+		return reviewers.IrisManifestScreen{}, fail(dest + " debe ser un directorio")
+	}
+	if err := irisValidateCapture(dest); err != nil {
+		return reviewers.IrisManifestScreen{}, fail(err.Error())
+	}
+	h, err := reviewers.IrisFileHashes(sc.Name, dest)
+	if err != nil {
+		return reviewers.IrisManifestScreen{}, fail(err.Error())
+	}
+	return h, nil
+}
+
+// irisDirtyListLimit es el máximo de archivos que se nombran en el mensaje de
+// un worktree sucio; el resto se resume con «y N más».
+const irisDirtyListLimit = 50
+
+// irisGitHead devuelve el commit completo de HEAD en worktree.
+func irisGitHead(ctx context.Context, worktree string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", "-C", worktree, "rev-parse", "--verify", "HEAD^{commit}")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse HEAD: %v: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	head := strings.TrimSpace(string(out))
+	if head == "" {
+		return "", errors.New("git rev-parse HEAD no devolvió ningún commit")
+	}
+	return head, nil
+}
+
+// irisGitDirty devuelve los archivos que `git status --porcelain=v1 -z
+// --untracked-files=all` lista en worktree, como «XY ruta» (o «XY origen ->
+// destino» en renombrados y copias). Vacío significa limpio. Solo lee: no
+// borra ni revierte nada (y no toma el bloqueo opcional del índice).
+func irisGitDirty(ctx context.Context, worktree string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", worktree,
+		"status", "--porcelain=v1", "-z", "--untracked-files=all")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git status: %v: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	var files []string
+	for _, e := range parseGitStatusZ(out) {
+		if e.oldPath != "" {
+			files = append(files, e.xy+" "+e.oldPath+" -> "+e.path)
+			continue
+		}
+		files = append(files, e.xy+" "+e.path)
+	}
+	return files, nil
+}
+
+// irisCheckWorktree comprueba que worktree esté limpio (sin cambios ni
+// archivos sin versionar) y que HEAD sea head. when describe el momento
+// («antes de arrancar el servidor», «después de detener el servidor»). Si no
+// se cumple, devuelve un motivo que nombra los archivos; nunca los borra ni
+// los revierte. Devuelve también el HEAD leído.
+func irisCheckWorktree(ctx context.Context, worktree, head, when string) (string, string) {
+	cur, err := irisGitHead(ctx, worktree)
+	if err != nil {
+		return "", fmt.Sprintf("no se pudo leer el commit del worktree %s: %v", when, err)
+	}
+	dirty, err := irisGitDirty(ctx, worktree)
+	if err != nil {
+		return cur, fmt.Sprintf("no se pudo comprobar el estado del worktree %s: %v", when, err)
+	}
+	var problems []string
+	if head != "" && cur != head {
+		problems = append(problems, fmt.Sprintf("HEAD es %s y se esperaba %s", cur, head))
+	}
+	if len(dirty) > 0 {
+		shown := dirty
+		extra := ""
+		if len(shown) > irisDirtyListLimit {
+			extra = fmt.Sprintf(" y %d más", len(shown)-irisDirtyListLimit)
+			shown = shown[:irisDirtyListLimit]
+		}
+		problems = append(problems, fmt.Sprintf("archivos modificados o sin versionar: %s%s",
+			strings.Join(shown, ", "), extra))
+	}
+	if len(problems) == 0 {
+		return cur, ""
+	}
+	return cur, fmt.Sprintf("el worktree no está limpio o cambió de commit %s: %s (no se borra ni se revierte nada)",
+		when, strings.Join(problems, "; "))
+}
+
+// irisCaptureWithServer captura screens del commit head de worktree:
+// comprueba que el worktree esté limpio y en head antes de arrancar el
+// servidor, lo arranca, captura cada pantalla hacia <tarea>/.iris-tmp-*/<name>,
+// lo detiene (siempre, con defer) y vuelve a comprobar que el worktree siga
+// limpio y en el mismo commit. Si head está vacío, se usa el HEAD leído antes de
+// arrancar. Devuelve la carpeta temporal, el commit capturado y las huellas.
+// Cualquier fallo es un *irisCaptureError, deja sin carpeta temporal y no toca
+// ningún archivo del worktree.
+func irisCaptureWithServer(ctx context.Context, factoryRoot, project, worktree, taskDir, head string, cfg bfcore.IrisConfig, screens []bfcore.IrisScreen) (string, string, []reviewers.IrisManifestScreen, error) {
+	if len(screens) == 0 {
+		return "", "", nil, errors.New("IRIS: no hay pantallas que capturar")
+	}
+	first := screens[0].Name
+	cur, reason := irisCheckWorktree(ctx, worktree, head, "antes de arrancar el servidor")
+	if reason != "" {
+		return "", "", nil, &irisCaptureError{Screen: first, Reason: reason}
+	}
+	if head == "" {
+		head = cur
+	}
+
+	srv, err := irisStartServer(ctx, worktree, cfg, first)
+	if err != nil {
+		return "", "", nil, err
+	}
+	tmp, hashes, capErr := func() (string, []reviewers.IrisManifestScreen, error) {
+		defer srv.stop()
+		return irisCaptureScreens(ctx, factoryRoot, project, taskDir, srv.baseURL(), screens)
+	}()
+	srv.stop() // ya detenido; garantiza la salida completa antes de leerla
+
+	// La comprobación posterior no debe depender de un ctx ya cancelado.
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	_, after := irisCheckWorktree(cctx, worktree, head, "después de detener el servidor")
+	if capErr != nil {
+		var ce *irisCaptureError
+		if after != "" && errors.As(capErr, &ce) {
+			ce.Reason += "; además, " + after
+		}
+		return "", "", nil, capErr
+	}
+	if after != "" {
+		_ = os.RemoveAll(tmp) // solo la carpeta temporal de esta captura
+		return "", "", nil, &irisCaptureError{Screen: first, Reason: after, Output: srv.out.String()}
+	}
+	return tmp, head, hashes, nil
+}
+
+// Carpetas de capturas dentro de la tarea: <tarea>/iris (las vigentes, ligadas
+// a <tarea>/iris.json) y <tarea>/iris-anteriores/<commit corto> (las que
+// reemplazó cada promoción).
+const (
+	irisDirName      = "iris"
+	irisArchiveDir   = "iris-anteriores"
+	irisShortLen     = 10
+	irisArchiveLimit = 10000
+)
+
+// Operaciones de archivo de la promoción; las pruebas las sustituyen para
+// provocar fallos en cada paso.
+var (
+	irisRename        = os.Rename
+	irisWriteManifest = reviewers.WriteIrisManifest
+)
+
+// irisShortCommit es el commit corto con el que se archiva una captura.
+func irisShortCommit(commit string) string {
+	if len(commit) > irisShortLen {
+		return commit[:irisShortLen]
+	}
+	return commit
+}
+
+// irisArchiveTarget devuelve la primera ruta libre entre
+// <archive>/<short>, <archive>/<short>-2, <archive>/<short>-3…
+func irisArchiveTarget(archive, short string) (string, error) {
+	for n := 1; n <= irisArchiveLimit; n++ {
+		name := short
+		if n > 1 {
+			name = short + "-" + strconv.Itoa(n)
+		}
+		p := filepath.Join(archive, name)
+		if _, err := os.Lstat(p); errors.Is(err, os.ErrNotExist) {
+			return p, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("demasiadas capturas archivadas como %s en %s", short, archive)
+}
+
+// irisPromoteCaptures promueve la captura terminada en tmp (una carpeta
+// <tarea>/.iris-tmp-* con una subcarpeta por pantalla) a <tarea>/iris y la liga
+// al commit con <tarea>/iris.json:
+//
+//  1. comprueba todo antes de mover nada: tmp está directamente en taskDir,
+//     commit es un hash completo y cada pantalla de hashes está en tmp con
+//     exactamente esas huellas;
+//  2. mueve el <tarea>/iris anterior (si existe) a
+//     <tarea>/iris-anteriores/<commit corto de su iris.json>, agregando -2,
+//     -3… si ya existe;
+//  3. renombra tmp a <tarea>/iris;
+//  4. escribe iris.json de forma atómica.
+//
+// Si algo falla, deshace los renombrados hechos (la captura anterior vuelve a
+// <tarea>/iris y su iris.json nunca se reescribió) y devuelve un
+// *irisCaptureError: ninguna captura terminada se borra ni se modifica. Lo
+// único que se borra es lo que quede en tmp (si tmp es de verdad una carpeta
+// temporal de taskDir).
+func irisPromoteCaptures(taskDir, tmp, commit string, hashes []reviewers.IrisManifestScreen) (retErr error) {
+	screen := "?"
+	if len(hashes) > 0 {
+		screen = hashes[0].Name
+	}
+	fail := func(format string, args ...any) error {
+		return &irisCaptureError{Screen: screen, Reason: "no se pudieron promover las capturas: " + fmt.Sprintf(format, args...)}
+	}
+
+	// 1. Comprobaciones previas: nada se ha movido todavía.
+	if len(hashes) == 0 {
+		return fail("no hay pantallas que promover")
+	}
+	absTask, err := filepath.Abs(taskDir)
+	if err != nil {
+		return fail("%v", err)
+	}
+	absTmp, err := filepath.Abs(tmp)
+	if err != nil {
+		return fail("%v", err)
+	}
+	if filepath.Dir(absTmp) != absTask || !strings.HasPrefix(filepath.Base(absTmp), ".iris-tmp-") {
+		return fail("%s no es una carpeta temporal de capturas de %s", tmp, taskDir)
+	}
+	if fi, err := os.Lstat(absTmp); err != nil || !fi.IsDir() {
+		return fail("la carpeta temporal %s no existe o no es un directorio", tmp)
+	}
+	// Desde aquí tmp es nuestra carpeta temporal: ante cualquier fallo se
+	// borra lo que quede en ella (nunca es una captura terminada).
+	defer func() {
+		if retErr != nil {
+			_ = os.RemoveAll(absTmp)
+		}
+	}()
+	if !irisValidCommit(commit) {
+		return fail("commit inválido %q", commit)
+	}
+	seen := map[string]bool{}
+	for _, h := range hashes {
+		if seen[h.Name] {
+			return fail("pantalla %q repetida", h.Name)
+		}
+		seen[h.Name] = true
+		got, err := reviewers.IrisFileHashes(h.Name, filepath.Join(absTmp, h.Name))
+		if err != nil {
+			return fail("%v", err)
+		}
+		if got != h {
+			return fail("la captura %q no coincide con sus huellas", h.Name)
+		}
+	}
+	cur := filepath.Join(absTask, irisDirName)
+	hadOld := false
+	if fi, err := os.Lstat(cur); err == nil {
+		if !fi.IsDir() {
+			return fail("%s existe y no es un directorio", cur)
+		}
+		hadOld = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fail("%v", err)
+	}
+
+	// 2. Archivar la captura anterior.
+	archived := ""
+	if hadOld {
+		short := "sin-commit"
+		if old, err := reviewers.ReadIrisManifest(absTask); err == nil {
+			short = irisShortCommit(old.Commit)
+		}
+		archive := filepath.Join(absTask, irisArchiveDir)
+		if err := os.MkdirAll(archive, 0o755); err != nil {
+			return fail("%v", err)
+		}
+		dest, err := irisArchiveTarget(archive, short)
+		if err != nil {
+			return fail("%v", err)
+		}
+		if err := irisRename(cur, dest); err != nil {
+			return fail("no se pudo archivar %s: %v", cur, err)
+		}
+		archived = dest
+	}
+	restoreOld := func() string {
+		if archived == "" {
+			return ""
+		}
+		if err := irisRename(archived, cur); err != nil {
+			return fmt.Sprintf("; además, no se pudo devolver %s a %s (la captura anterior sigue intacta en %s): %v", archived, cur, archived, err)
+		}
+		return ""
+	}
+
+	// 3. La captura nueva pasa a <tarea>/iris.
+	if err := irisRename(absTmp, cur); err != nil {
+		return fail("no se pudo renombrar %s a %s: %v%s", tmp, cur, err, restoreOld())
+	}
+
+	// 4. iris.json (atómico: el anterior sigue entero hasta el rename final).
+	if err := irisWriteManifest(absTask, reviewers.IrisManifest{Commit: commit, Screens: hashes}); err != nil {
+		if rerr := irisRename(cur, absTmp); rerr != nil {
+			// La captura nueva se queda en iris con el iris.json anterior, que
+			// no la verifica; la anterior sigue intacta en el archivo.
+			return fail("no se pudo escribir %s: %v; además, no se pudo retirar la captura nueva de %s: %v",
+				reviewers.IrisManifestFile, err, cur, rerr)
+		}
+		return fail("no se pudo escribir %s: %v%s", reviewers.IrisManifestFile, err, restoreOld())
+	}
+	return nil
+}
+
+// Resultados del evento r.event("IRIS", "captura", …).
+const (
+	irisOutcomeOK     = "ok"
+	irisOutcomeFail   = "fallo"
+	irisOutcomeReused = "reutilizada"
+)
+
+// irisClock es el reloj con el que se mide la duración de la captura; las
+// pruebas lo sustituyen.
+var irisClock = time.Now
+
+// irisUnscreenedError indica archivos de interfaz cambiados que no cubre
+// ninguna pantalla ni ninguna exención de no_screen del commit base.
+type irisUnscreenedError struct {
+	Files []string
+}
+
+func (e *irisUnscreenedError) Error() string {
+	return "IRIS: interfaz sin pantalla declarada: " + strings.Join(e.Files, ", ") +
+		" (la configuración de la tarea es la de su commit base: declarar la pantalla exige una corrida nueva)"
+}
+
+// irisChangedFiles devuelve los archivos cambiados entre base y HEAD en
+// worktree (git diff --name-only base..HEAD; un renombrado cuenta origen y
+// destino). irisCapture le pasa la base efectiva del paquete
+// (reviewers.EffectiveDiffBase), no man.BaseCommit.
+func irisChangedFiles(ctx context.Context, worktree, base string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "git", "-C", worktree, "diff", "--name-only", "-z", "--no-renames", base+"..HEAD")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git diff --name-only %s..HEAD: %v: %s", irisShortCommit(base), err, strings.TrimSpace(stderr.String()))
+	}
+	var files []string
+	for _, f := range strings.Split(string(out), "\x00") {
+		if f != "" {
+			files = append(files, f)
+		}
+	}
+	return files, nil
+}
+
+// BCSX-R27: Capturas de IRIS del commit revisado
+
+// irisCapture asegura que <tarea>/iris tenga las capturas del HEAD actual de
+// cada pantalla que exige el bloque iris del commit base de la tarea:
+//
+//   - sin bloque iris o sin pantallas exigidas, no hace nada (ni emite evento);
+//   - con archivos de interfaz sin pantalla, devuelve *irisUnscreenedError;
+//   - si <tarea>/iris.json es del HEAD actual y VerifyIrisManifest pasa, reutiliza
+//     la captura sin ejecutar el servidor ni el programa de captura;
+//   - en otro caso captura con el servidor de muestra y promueve las capturas.
+//
+// Cada intento emite r.event("IRIS", "captura", ok|fallo|reutilizada, duración,
+// {pantallas: n}). Un fallo de captura es un *irisCaptureError (su Output sin
+// redactar: quien lo muestre debe pasarlo por RedactAllG4).
+func (r *run) irisCapture(ctx context.Context, taskDir string) (retErr error) {
+	start := irisClock()
+	screensN := 0
+	outcome := ""
+	defer func() {
+		if outcome == "" && retErr == nil {
+			return // IRIS no exige nada: sin evento
+		}
+		if retErr != nil {
+			outcome = irisOutcomeFail
+		}
+		extra := map[string]any{"pantallas": screensN}
+		var ce *irisCaptureError
+		if errors.As(retErr, &ce) {
+			extra["pantalla"] = ce.Screen
+		}
+		r.event("IRIS", "captura", outcome, irisClock().Sub(start), extra)
+	}()
+
+	man, err := readManifest(taskDir)
+	if err != nil {
+		return fmt.Errorf("IRIS: leyendo build.json: %w", err)
+	}
+	base := strings.TrimSpace(man.BaseCommit)
+	if base == "" || strings.TrimSpace(man.Worktree) == "" {
+		return errors.New("IRIS: build.json no tiene worktree o base_commit")
+	}
+	cfg, err := bfcore.LoadProjectConfigFromGit(man.Worktree, base)
+	if err != nil {
+		return fmt.Errorf("IRIS: .blackfactory.json de la base %s: %w", irisShortCommit(base), err)
+	}
+	if cfg.Iris == nil {
+		return nil
+	}
+	head, err := irisGitHead(ctx, man.Worktree)
+	if err != nil {
+		return fmt.Errorf("IRIS: %w", err)
+	}
+	// Misma base que el paquete (4_Revisores snapshot): tras fusionar la rama
+	// destino, los archivos que entraron con el merge no son de la tarea.
+	diffBase, err := reviewers.EffectiveDiffBase(man, head)
+	if err != nil {
+		return fmt.Errorf("IRIS: base efectiva: %w", err)
+	}
+	files, err := irisChangedFiles(ctx, man.Worktree, diffBase)
+	if err != nil {
+		return fmt.Errorf("IRIS: %w", err)
+	}
+	screens, unscreened, _ := reviewers.IrisRequired(cfg, files)
+	screensN = len(screens)
+	if len(unscreened) > 0 {
+		return &irisUnscreenedError{Files: unscreened}
+	}
+	if len(screens) == 0 {
+		return nil
+	}
+
+	if m, err := reviewers.VerifyIrisManifest(taskDir, head, screens); err == nil {
+		r.logf("IRIS: se reutilizan las capturas de %s (%d pantallas; iris.json corresponde al HEAD)", irisShortCommit(m.Commit), len(screens))
+		outcome = irisOutcomeReused
+		return nil
+	} else if !errors.Is(err, reviewers.ErrIrisManifestMissing) {
+		r.logf("IRIS: se recaptura: %v", err)
+	}
+
+	tmp, commit, hashes, err := irisCaptureWithServer(ctx, r.o.FactoryRoot, r.o.Project, man.Worktree, taskDir, head, *cfg.Iris, screens)
+	if err != nil {
+		return err
+	}
+	if err := irisPromoteCaptures(taskDir, tmp, commit, hashes); err != nil {
+		return err
+	}
+	r.logf("IRIS: %d pantallas capturadas en %s", len(screens), irisShortCommit(commit))
+	outcome = irisOutcomeOK
+	return nil
+}
+
+// irisMessageTailLimit es el máximo de bytes del final de la salida que se
+// agrega al mensaje de un fallo de captura.
+const irisMessageTailLimit = 4000
+
+// irisFailureMessage es el mensaje con el que una tarea queda incompleta por
+// IRIS: «IRIS: interfaz sin pantalla declarada: …» o «IRIS: no se pudo
+// capturar la pantalla X: motivo» seguido del final de la salida. Todo pasa
+// por RedactAllG4 (la salida del servidor puede contener secretos).
+func irisFailureMessage(err error) string {
+	var ue *irisUnscreenedError
+	if errors.As(err, &ue) {
+		return bfcore.RedactAllG4(ue.Error())
+	}
+	var ce *irisCaptureError
+	if errors.As(err, &ce) {
+		msg := bfcore.RedactAllG4(ce.Error())
+		if tail := irisRedactedTail(ce.Output, irisMessageTailLimit); tail != "" {
+			msg += "\nfinal de la salida (redactado):\n" + tail
+		}
+		return msg
+	}
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "IRIS:") {
+		msg = "IRIS: " + msg
+	}
+	return bfcore.RedactAllG4(msg)
+}
+
+// irisFailureMissing devuelve los archivos sin pantalla de un
+// *irisUnscreenedError (nada en otro caso).
+func irisFailureMissing(err error) []string {
+	var ue *irisUnscreenedError
+	if errors.As(err, &ue) {
+		return append([]string(nil), ue.Files...)
+	}
+	return nil
+}
+
+// irisRedactedTail redacta out con RedactAllG4 y conserva sus últimos limit
+// bytes (cortando en un límite de carácter).
+func irisRedactedTail(out string, limit int) string {
+	s := strings.TrimSpace(bfcore.RedactAllG4(out))
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	s = s[len(s)-limit:]
+	for len(s) > 0 && !utf8.RuneStart(s[0]) {
+		s = s[1:]
+	}
+	return "…" + s
+}
+
+// irisValidCommit acepta un hash de commit completo (SHA-1 o SHA-256).
+func irisValidCommit(commit string) bool {
+	if len(commit) != 40 && len(commit) != 64 {
+		return false
+	}
+	for _, c := range commit {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// irisValidateCapture exige que dir tenga screen.png (con firma PNG),
+// tree.json y meta.json (JSON válido) como archivos regulares.
+func irisValidateCapture(dir string) error {
+	read := func(name string) ([]byte, error) {
+		path := filepath.Join(dir, name)
+		fi, err := os.Lstat(path)
+		if err != nil {
+			return nil, fmt.Errorf("falta %s en la captura", name)
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s debe ser un archivo regular", name)
+		}
+		return os.ReadFile(path)
+	}
+	png, err := read("screen.png")
+	if err != nil {
+		return err
+	}
+	if !bytes.HasPrefix(png, irisPNGSignature) {
+		return errors.New("screen.png no es un PNG")
+	}
+	for _, name := range []string{"tree.json", "meta.json"} {
+		data, err := read(name)
+		if err != nil {
+			return err
+		}
+		if !json.Valid(data) {
+			return fmt.Errorf("%s no es JSON válido", name)
+		}
+	}
+	return nil
+}

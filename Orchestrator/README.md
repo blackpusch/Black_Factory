@@ -141,6 +141,123 @@ Para cambios pequeños, sin spec, builder ni revisores (BCSX-R20). Lo decide
    (`[bf] carril corto descartado: …`) y la tarea sigue por el **carril
    normal** completo.
 
+Con el bloque `iris` activo (ver «Capturas de IRIS en cada tarea»), el carril
+corto tampoco aplica si una ruta afectada (expandida con los archivos del
+commit base, o la ruta concreta por sí misma) o un archivo cambiado exige una
+pantalla o es interfaz sin pantalla, ni si un patrón no coincide con ningún
+archivo del commit base. Esas tareas van por el carril normal, que sí captura.
+
+## Capturas de IRIS en cada tarea (`iris`)
+
+Si el `.blackfactory.json` del repositorio declara el bloque `iris`, cada tarea
+que toca una pantalla se captura con [IRIS](../IRIS/README.md) sobre el HEAD
+revisado, después de `build reverify` y antes de llamar a los revisores
+(BCSX-R27). Se repite tras cada REWORK y tras la sincronización automática con
+la rama destino. Sin el bloque, nada cambia.
+
+Ejemplo genérico (nombres, rutas y comando inventados):
+
+```json
+{
+  "iris": {
+    "server": ["node", "muestra/servidor.js"],
+    "ready": "/salud",
+    "start_timeout_seconds": 60,
+    "screens": [
+      { "name": "inicio", "path": "/", "files": ["web/inicio.html", "web/estilos/*.css"] },
+      { "name": "ajustes", "path": "/ajustes", "width": 1280, "height": 800,
+        "files": ["web/ajustes/**"] }
+    ],
+    "no_screen": [
+      { "files": ["web/correo/*.html"], "reason": "plantillas de correo, sin pantalla en el navegador" }
+    ]
+  }
+}
+```
+
+- `server`: lista de argumentos sin shell, con las reglas de `formatters`: el
+  primer elemento sin espacios ni ruta y ningún intérprete de shell (`sh`,
+  `bash`, `cmd.exe`…). Se ejecuta en el worktree de la tarea.
+- `ready` y cada `path`: rutas locales que empiezan por una sola `/`, sin `//`,
+  sin esquema ni dominio. `ready` debe responder `200` antes de
+  `start_timeout_seconds` (1–300, por defecto 60).
+- `screens`: al menos una. `name` cumple `^[a-z0-9-]{1,60}$` y no se repite;
+  `files` (no vacío) son los patrones de `covers_paths` que exigen esa
+  pantalla; `width` y `height` van de 200 a 4000 (por defecto 1440×1000).
+- `no_screen`: exime archivos de interfaz, cada grupo con un `reason` no vacío
+  que aparece en `packet.md`. No se admiten patrones de todo el repositorio
+  (`*`, `**`, `**/*`) ni que no designen una ruta (`.`, `/`). Si un archivo
+  coincide con una pantalla y con `no_screen`, manda la pantalla.
+- **El bloque se lee siempre del commit base** (`MergeProjectConfig` ignora el
+  de la rama): la tarea no puede quitar pantallas, añadir exenciones ni
+  desactivar IRIS. Un bloque inválido es un error de configuración.
+
+**Servidor de muestra.** Es un servidor que el proyecto escribe solo para IRIS y
+que debe:
+
+- escuchar **solo en `127.0.0.1`**, en el puerto que recibe en la variable
+  `IRIS_PORT` (BF elige uno libre en cada captura; nunca un puerto fijo);
+- servir **datos inventados**, sin conectarse a ninguna **base de datos real**
+  ni a servicios externos con datos reales, y resolver él mismo la sesión si la
+  pantalla la pide (BF no maneja claves, cookies ni sesiones);
+- **no escribir en el repositorio**: BF comprueba con `git status
+  --porcelain=v1 -z --untracked-files=all` que el worktree esté limpio y en el
+  mismo commit antes de arrancarlo y después de detenerlo. Si no lo está, la
+  captura falla nombrando los archivos, sin borrarlos ni revertirlos. Escribe
+  los temporales fuera del worktree o en rutas de `.gitignore`;
+- **no separar a sus hijos de su grupo de procesos** (nada de `setsid`,
+  `nohup`, demonios ni `start` desacoplado): al terminar, o ante cualquier
+  error o cancelación, BF detiene el servidor y su grupo entero, pero un hijo
+  separado a propósito queda fuera.
+
+El entorno del servidor pasa por `SanitizedEnv` y su salida se guarda en un
+búfer limitado (los últimos 64 KiB), que se muestra redactada con RedactAllG4.
+
+**Límite en Windows.** La parada usa `taskkill /T /F` sobre el proceso
+principal. Si el principal ya terminó y dejó hijos vivos, Windows no siempre
+los encuentra por el árbol: BF hace lo posible, pero pueden quedar procesos.
+En Unix se cierra el grupo entero. Las pruebas con `sh`, señales o grupos de
+procesos se omiten en Windows.
+
+**Qué se guarda.** Cada pantalla exigida se captura con
+`$HOME/.blackfactory/iris/venv/bin/python IRIS/web/iris_web.py` (instalado por
+la persona con `IRIS/web/instalar.sh`) en una carpeta temporal y se promueve de
+forma atómica a `<tarea>/iris/<name>/`. `<tarea>/iris.json` ata las capturas al
+commit completo con el SHA-256 de `screen.png`, `tree.json` y `meta.json`. La
+captura anterior pasa a `<tarea>/iris-anteriores/<commit corto>/` (con `-2`,
+`-3`… si ya existe); no se borra ninguna captura terminada. Si `iris.json`
+corresponde al HEAD y sus huellas coinciden, `bf resume` reutiliza la captura.
+Cada intento emite el evento `IRIS`/`captura` con la duración, el número de
+pantallas y el resultado (`ok`, `fallo` o `reutilizada`).
+
+**Los dos mensajes de bloqueo y qué hacer:**
+
+- `IRIS: interfaz sin pantalla declarada: <archivos> …` — el cambio toca
+  archivos de interfaz que ninguna pantalla cubre ni `no_screen` exime.
+  - Antes de construir (una ruta concreta de `covers_paths`): la corrida se
+    detiene sin crear la tarea, sin prep ni chef, y conserva su etapa.
+    Declara la pantalla (o la exención con su motivo) en el bloque `iris` con
+    un commit en la rama base y ejecuta `bf resume <registro>`: repite la
+    comprobación sin redactar de nuevo el documento. Los patrones y directorios
+    de `covers_paths` no se evalúan aquí; solo se anotan en el registro.
+  - Después de construir (archivos realmente cambiados): la tarea queda en
+    `incomplete`, sin capturar ni llamar a los revisores. Su configuración es
+    la de su commit base, así que **declarar la pantalla exige una corrida
+    nueva**: declárala en la rama base y lanza otra `bf run`.
+- `IRIS: no se pudo capturar la pantalla <name>: <motivo>` — el servidor
+  terminó antes de responder, `ready` no dio `200` a tiempo, el programa de
+  captura salió con error o el worktree cambió de estado o de commit. La
+  tarea queda en `incomplete`, sin revisores, con el final de la salida
+  redactado. Corrige la causa (el servidor de muestra, la instalación de
+  `IRIS/web` o el archivo que el servidor modificó, que sigue modificado) y
+  ejecuta `bf resume <registro>`.
+
+**Antes de activar el bloque**, declara en `screens` (o exime en `no_screen`)
+todas las pantallas que el proyecto ya usa. Desde que el bloque está en la
+rama base, toda tarea que toque un archivo de interfaz sin pantalla se detiene,
+y el carril corto deja de aplicar a esos archivos. Comprueba también que el
+servidor de muestra arranca con `IRIS_PORT` y que `ready` responde `200`.
+
 ## Consumo, cuota, timeouts y caídas de red
 
 - Cada invocación usa el modo JSON de su CLI y registra en la telemetría de la
@@ -232,7 +349,7 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
   shell), `sidecars` (`[".uid", ".import"]`), `ignore_generated` (`[".godot/**"]`) y
   `free_providers` (`true` permite OpenCode y Grok en `intake` y `retro`; ver
   «Proveedores gratuitos») y `approver_keys` (claves públicas de `bf-llave`: las
-  aprobaciones HITL se firman con Touch ID; ver `6_Filtro_de_Riesgo/README.md`) `bastion` (`true` activa los escáneres de seguridad; ver `BASTION/README.md`) y `short_lane` (`true` permite el carril corto; ver «Carril corto»).
+  aprobaciones HITL se firman con Touch ID; ver `6_Filtro_de_Riesgo/README.md`) `bastion` (`true` activa los escáneres de seguridad; ver `BASTION/README.md`), `short_lane` (`true` permite el carril corto; ver «Carril corto») e `iris` (capturas de pantalla en cada tarea; ver «Capturas de IRIS en cada tarea»).
 - `levels` asigna niveles A, C y D por ruta. Las rutas sin patrón son B. El gate
   usa los niveles del commit base y detiene la tarea si la configuración es
   ilegible o inválida. A amplía la vía rápida a 40 archivos y 200 KiB, B conserva
@@ -311,7 +428,7 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
 
 - Decide qué FTD, lecciones y zonas de riesgo de la bóveda corresponden a la
   tarea. Sin `--project`, es el nombre del repositorio normalizado (p. ej.
-  `ecomfy-call-distribution`), no un `default` común que mezclaría repositorios.
+  `mi-app-web`), no un `default` común que mezclaría repositorios.
 - Viaja al WorkItem (`project`), al documento (`projects/<proyecto>/…`) y al
   paquete de revisión, que lo deduce de la ruta del documento, así que se
   conserva al reanudar.

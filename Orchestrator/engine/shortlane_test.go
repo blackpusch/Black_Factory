@@ -18,7 +18,7 @@ func TestShortLanePre(t *testing.T) {
 	on := bfcore.ProjectConfig{ShortLane: true, Levels: map[string][]string{"C": {"core/"}}}
 	ok := intake.WorkItem{Lane: intake.LaneFTD, ScopeSize: "bounded", DecisionsInterdependent: "false", AffectedPaths: []string{"src/a.go"}}
 	tests := []string{"go test ./..."}
-	if why := shortLanePre(on, ok, nil, "main", tests); why != "" {
+	if why := shortLanePre(on, ok, nil, "main", tests, nil); why != "" {
 		t.Fatalf("debería aplicar: %s", why)
 	}
 	mod := func(f func(*intake.WorkItem)) intake.WorkItem { w := ok; f(&w); return w }
@@ -39,7 +39,7 @@ func TestShortLanePre(t *testing.T) {
 		"zona de riesgo":      {on, ok, []string{"RZ-001"}, "main", tests},
 		"nivel C":             {on, mod(func(w *intake.WorkItem) { w.AffectedPaths = []string{"core/x.go"} }), nil, "main", tests},
 	} {
-		if why := shortLanePre(c.cfg, c.w, c.zones, c.target, c.tests); why == "" {
+		if why := shortLanePre(c.cfg, c.w, c.zones, c.target, c.tests, nil); why == "" {
 			t.Errorf("%s: no debería aplicar", name)
 		}
 	}
@@ -48,21 +48,96 @@ func TestShortLanePre(t *testing.T) {
 func TestShortLanePost(t *testing.T) {
 	t.Parallel()
 	diff := "diff --git a/src/a.go b/src/a.go\n--- a/src/a.go\n+++ b/src/a.go\n@@ -1 +1,2 @@\n package a\n+var X = 1\n"
-	if why := shortLanePost(diff, []string{"src/a.go"}, []string{"src/"}, nil, nil, nil); len(why) != 0 {
+	none := bfcore.ProjectConfig{}
+	if why := shortLanePost(diff, []string{"src/a.go"}, []string{"src/"}, nil, nil, nil, none); len(why) != 0 {
 		t.Fatalf("debería pasar: %v", why)
 	}
 	for name, why := range map[string][]string{
-		"fuera de rutas": shortLanePost(diff, []string{"src/a.go", "README.md"}, []string{"src/"}, nil, nil, nil),
-		"nada":           shortLanePost("", nil, []string{"src/"}, nil, nil, nil),
-		"secreto G4":     shortLanePost(diff+"+const k = \"AKIAABCDEFGHIJKLMNOP\"\n", []string{"src/a.go"}, []string{"src/"}, nil, nil, nil),
-		"nivel C":        shortLanePost(diff, []string{"src/a.go"}, []string{"src/"}, nil, map[string][]string{"C": {"src/"}}, nil),
-		"zona":           shortLanePost(diff, []string{"src/a.go"}, []string{"src/"}, []string{"RZ-001"}, nil, nil),
+		"fuera de rutas": shortLanePost(diff, []string{"src/a.go", "README.md"}, []string{"src/"}, nil, nil, nil, none),
+		"nada":           shortLanePost("", nil, []string{"src/"}, nil, nil, nil, none),
+		"secreto G4":     shortLanePost(diff+"+const k = \"AKIAABCDEFGHIJKLMNOP\"\n", []string{"src/a.go"}, []string{"src/"}, nil, nil, nil, none),
+		"nivel C":        shortLanePost(diff, []string{"src/a.go"}, []string{"src/"}, nil, map[string][]string{"C": {"src/"}}, nil, none),
+		"zona":           shortLanePost(diff, []string{"src/a.go"}, []string{"src/"}, []string{"RZ-001"}, nil, nil, none),
 		"BASTION grave": shortLanePost(diff, []string{"src/a.go"}, []string{"src/"}, nil, nil,
-			[]bfcore.BastionFinding{{Tool: "gitleaks", Rule: "aws", File: "src/a.go", Grave: true}}),
-		"diff enorme": shortLanePost(diff+strings.Repeat("+x\n", 60000), []string{"src/a.go"}, []string{"src/"}, nil, nil, nil),
+			[]bfcore.BastionFinding{{Tool: "gitleaks", Rule: "aws", File: "src/a.go", Grave: true}}, none),
+		"diff enorme": shortLanePost(diff+strings.Repeat("+x\n", 60000), []string{"src/a.go"}, []string{"src/"}, nil, nil, nil, none),
 	} {
 		if len(why) == 0 {
 			t.Errorf("%s: debería descartarse", name)
+		}
+	}
+}
+
+func TestShortLaneIris(t *testing.T) {
+	t.Parallel()
+	iris := &bfcore.IrisConfig{
+		Server: []string{"python3", "-m", "http.server"},
+		Ready:  "/",
+		Screens: []bfcore.IrisScreen{
+			{Name: "inicio", Path: "/", Width: 1440, Height: 1000, Files: []string{"web/index.html", "web/app.js"}},
+		},
+		NoScreen: []bfcore.IrisNoScreen{{Files: []string{"docs/*.html"}, Reason: "documentación estática"}},
+	}
+	on := bfcore.ProjectConfig{ShortLane: true, Iris: iris}
+	off := bfcore.ProjectConfig{ShortLane: true}
+	base := []string{"web/index.html", "web/app.js", "src/a.go", "docs/guia.html"}
+	tests := []string{"go test ./..."}
+	item := func(paths ...string) intake.WorkItem {
+		return intake.WorkItem{Lane: intake.LaneFTD, ScopeSize: "bounded", DecisionsInterdependent: "false", AffectedPaths: paths}
+	}
+
+	// Aceptadas con iris: sin interfaz o eximidas por no_screen.
+	for _, p := range []string{"src/a.go", "docs/guia.html", "src/"} {
+		if why := shortLanePre(on, item(p), nil, "main", tests, base); why != "" {
+			t.Errorf("pre %s: debería aplicar: %s", p, why)
+		}
+	}
+
+	// Rechazadas con motivo.
+	for name, c := range map[string]struct {
+		path string
+		want []string
+	}{
+		"cubierta por una pantalla":  {"web/app.js", []string{"IRIS: la ruta web/app.js exige la pantalla inicio"}},
+		"directorio que la contiene": {"web/", []string{"IRIS: la ruta web/ exige la pantalla inicio"}},
+		"patrón que la contiene":     {"web/*.js", []string{"exige la pantalla inicio"}},
+		".html sin pantalla":         {"src/nueva.html", []string{"IRIS: interfaz sin pantalla declarada: src/nueva.html"}},
+		"patrón sin coincidencias":   {"src/*.css", []string{"IRIS: el patrón src/*.css no coincide con ningún archivo del commit base"}},
+	} {
+		why := shortLanePre(on, item(c.path), nil, "main", tests, base)
+		if why == "" {
+			t.Errorf("pre %s (%s): debería rechazarse", name, c.path)
+			continue
+		}
+		for _, w := range c.want {
+			if !strings.Contains(why, w) {
+				t.Errorf("pre %s: motivo %q sin %q", name, why, w)
+			}
+		}
+		// Sin el bloque iris, la misma ruta no se rechaza por IRIS.
+		if why := shortLanePre(off, item(c.path), nil, "main", tests, base); strings.Contains(why, "IRIS") {
+			t.Errorf("pre %s sin iris: %q", name, why)
+		}
+	}
+
+	// Post: se repite la comprobación con los archivos cambiados.
+	diff := "diff --git a/src/a.go b/src/a.go\n--- a/src/a.go\n+++ b/src/a.go\n@@ -1 +1,2 @@\n package a\n+var X = 1\n"
+	if why := shortLanePost(diff, []string{"src/a.go"}, []string{"src/"}, nil, nil, nil, on); len(why) != 0 {
+		t.Errorf("post sin interfaz: debería pasar: %v", why)
+	}
+	for name, c := range map[string]struct {
+		files, affected []string
+		want            string
+	}{
+		"archivo cambiado cubierto":   {[]string{"web/app.js"}, []string{"web/"}, "IRIS: el cambio exige la pantalla inicio"},
+		".html cambiado sin pantalla": {[]string{"src/nueva.html"}, []string{"src/"}, "IRIS: interfaz sin pantalla declarada: src/nueva.html"},
+	} {
+		why := shortLanePost(diff, c.files, c.affected, nil, nil, nil, on)
+		if !strings.Contains(strings.Join(why, "; "), c.want) {
+			t.Errorf("post %s: motivos %v sin %q", name, why, c.want)
+		}
+		if why := shortLanePost(diff, c.files, c.affected, nil, nil, nil, off); strings.Contains(strings.Join(why, "; "), "IRIS") {
+			t.Errorf("post %s sin iris: %v", name, why)
 		}
 	}
 }
