@@ -15,6 +15,8 @@ pero se trabaja pieza a pieza.
 | I5. `visual_dna.json` en el repo de cada proyecto, con el mapa en 0_Brain | pendiente |
 | I6. Juicio dual y fusión de UI y UX | pendiente |
 | I7. Taller de Piezas | pendiente |
+| IW1. Driver web (`IRIS/web/iris_web.py`, Playwright + Chromium) | hecho |
+| IW2. Otros navegadores (p. ej. ego-lite) con el mismo recolector | pendiente |
 
 Si la tarea incluye capturas en `iris/`, [`4_Revisores`](../4_Revisores/README.md#medición-óptica-iris)
 guarda las mediciones en `packet.json` y las resume en `packet.md`.
@@ -91,7 +93,110 @@ producción se pausa.
 Los radios de borde (necesitan detección de contornos), el `DOMAIN_PROFILE` con
 sus umbrales e `impeccable detect` para web.
 
-### Datos de prueba
+## Driver web (IW1)
+
+`IRIS/web/iris_web.py` captura una página web local con el contrato
+`iris-capture/1` (`screen.png`, `tree.json`, `meta.json`), así `iris-optics` y
+los revisores miden un proyecto web igual que uno de Godot. Se divide en dos
+piezas:
+
+- `IRIS/web/recolector.js` lee la página y devuelve los nodos del contrato;
+- `iris_web.py` abre la página con Playwright y Chromium sin ventana y con
+  perfil vacío. Otro navegador se podrá añadir sin tocar el recolector.
+
+**Solo captura**: no hace clics, no escribe en campos y no envía formularios.
+Si algo falla no hay captura: se escribe en una carpeta temporal junto al
+destino y se renombra al final.
+
+### Instalación
+
+La persona (nunca un agente) ejecuta una vez:
+
+```bash
+bash IRIS/web/instalar.sh
+```
+
+Crea `$HOME/.blackfactory/iris/venv`, instala Playwright 1.66.1 y descarga su
+Chromium con `--only-shell`. Si esa versión ya está, no hace nada. Ni
+`iris_web.py` ni sus pruebas instalan o descargan nada: si falta Playwright,
+el programa sale con `1` y remite a `IRIS/web/instalar.sh`.
+
+### Uso
+
+```bash
+"$HOME/.blackfactory/iris/venv/bin/python" IRIS/web/iris_web.py \
+    <url o archivo html> <carpeta de salida> --project <nombre> --surface <nombre> \
+    [--width 1440] [--height 1000] [--scale 1] [--storage-state <archivo>] [--timeout 30]
+```
+
+Códigos de salida: `0` capturada, `1` error, `2` uso incorrecto. La carpeta de
+salida no debe existir: si existe, es un error y no se toca. `surface` es el
+nombre recibido, nunca la dirección.
+
+Protecciones:
+
+- Solo se abren archivos locales y direcciones `http`/`https` de `127.0.0.1`,
+  `localhost` o `[::1]`. Cualquier otra se rechaza antes de abrir el navegador.
+  Los recursos secundarios de otros dominios (fuentes, hojas de estilo) sí se
+  cargan.
+- Toda petición que no sea `GET` o `HEAD` se bloquea y hace fallar la captura;
+  el mensaje da el método y la ruta sin parámetros.
+- Una respuesta HTTP de 400 o más es un error.
+- Si la dirección final es distinta de la pedida (una redirección a otro
+  origen, a otra ruta o a la pantalla de acceso), es un error y el mensaje
+  nombra ambas sin parámetros. Así no se captura por error la pantalla de
+  acceso.
+- Antes de capturar: movimiento reducido, animaciones y cursor de texto
+  desactivados y fuentes cargadas. El árbol se recoge antes y después de la
+  imagen; si difiere, se reintenta hasta `--timeout` y después es un error.
+  Un árbol sin nodos también es un error.
+
+### Sesión (`--storage-state`)
+
+Para las páginas que piden acceso, `--storage-state` recibe un archivo de
+sesión de Playwright (cookies y `localStorage`, el que produce
+`context.storage_state(path=...)`). Su ruta y su contenido no aparecen en la
+salida, en los mensajes ni en `meta.json`. Si la sesión no vale y la página
+redirige al acceso, la captura falla en lugar de entregar la pantalla de
+acceso.
+
+**El archivo de sesión es una credencial**: guárdalo fuera de cualquier
+repositorio (nunca en este, que es público, ni en el del proyecto) y bórralo
+cuando ya no haga falta.
+
+### Límites
+
+- No se recorre el interior de los iframes: cada iframe es un nodo `graphic`.
+- Se captura solo la ventana visible, no la página completa; lo que queda
+  fuera de la ventana no entra en `tree.json`.
+- El texto visible de la pantalla se copia a `tree.json` (hasta 200 caracteres
+  por nodo), y la imagen lo muestra todo. El valor escrito en los campos nunca
+  se copia.
+- La comprobación de la dirección final se hace tras la navegación: una
+  redirección del servidor ya se ha seguido cuando se detecta, pero nunca se
+  entrega su captura.
+
+**Datos reales:** una captura de una pantalla con datos reales contiene esos
+datos (en `screen.png` y en el texto de `tree.json`) y debe tratarse como
+ellos. No la subas a este repositorio público ni a ningún sitio donde esos
+datos no puedan estar.
+
+### Pruebas
+
+```bash
+IRIS_WEB_OBLIGATORIO=1 "$HOME/.blackfactory/iris/venv/bin/python" -B -m unittest \
+    discover -s IRIS/web -p "test_*.py"
+```
+
+Usan solo páginas inventadas escritas en una carpeta temporal. `SinNavegador`
+no abre el navegador; `ConNavegador` captura páginas con Chromium (y pasa una
+por `ink`, `grid` y `phi` de `iris-optics`, compilado en la carpeta temporal);
+`ConServidor` usa un `http.server` local para la redirección al acceso, el
+HTTP 404, el POST automático bloqueado y la sesión. Sin
+`IRIS_WEB_OBLIGATORIO=1`, las pruebas con navegador se omiten y dicen el
+motivo; con ella, la falta de Playwright es un fallo.
+
+## Datos de prueba de `iris-optics`
 
 `testdata/` solo contiene imágenes sintéticas. El caso `ink_720` es del banco de
 I2: 30 nodos con verdad exacta, incluidos los 6 pares APCA publicados. Los
