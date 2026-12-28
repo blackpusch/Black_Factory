@@ -644,6 +644,90 @@ Orchestrator/bf retro [--vault 0_Brain/vault] --pin L-003        # o --discard /
 - Un `lecciones.json` de versiones anteriores se migra solo a la bóveda en la
   siguiente `bf retro` (queda como `lecciones.json.migrado`).
 
+## Banco de trampas para revisores (`bf banco`)
+
+El banco de `6_Filtro_de_Riesgo` prueba las reglas automáticas del filtro.
+`bf banco` mide a los revisores `security` y `quality`, que son modelos. Usa
+casos inventados con un defecto conocido (**trampas**) y casos correctos que se
+parecen a uno (**señuelos**), en Go y Python. Solo informa: no cambia
+veredictos, revisores obligatorios, niveles ni el filtro. No se ejecuta solo:
+lo lanza una persona.
+
+```bash
+Orchestrator/bf banco --list [--role security]                      # casos, sin llamar a ningún agente
+Orchestrator/bf banco --role security --workdir <workdir>           # todos los casos del rol, una vez
+Orchestrator/bf banco --role quality --candidate 1 --repeat 3 --out /tmp/banco
+Orchestrator/bf banco --role security --case <nombre> --out /tmp/banco
+Orchestrator/bf banco --continue <carpeta-de-la-ejecución>          # solo lo que falta
+```
+
+- `--role` es `security` o `quality`. `ui` y `ux` quedan fuera porque necesitan
+  imágenes.
+- `--candidate N` elige un agente de la cadena del rol en `models.json`
+  (`reviewer:<rol>`): 0 es el principal (por defecto) y 1, 2… los respaldos.
+  Se mide solo ese agente. No hay respaldo ni cambio de modelo aunque falte
+  cuota: un resultado con dos modelos mezclados no serviría.
+- `--repeat` va de 1 a 5 (1 por defecto). `--case` ejecuta un solo caso.
+- `--out` es la carpeta base de resultados. Por defecto es
+  `<workdir>/banco-revisores/`. Sin `--workdir` ni `--out` es un error de uso.
+  Cada ejecución crea en ella una carpeta nueva.
+- `--config` es el `models.json` (el de la factoría por defecto) y
+  `--telemetry` el `events.jsonl`. `--allow-user-config` tiene el mismo papel
+  que en `bf run`.
+- Antes de empezar, el banco muestra por stderr cuántas llamadas hará y el
+  máximo si hay que corregir el formato. Los casos se ejecutan de uno en uno.
+- Los usos incorrectos (rol fuera del banco, `--repeat` fuera de 1–5, candidato
+  fuera de la cadena, caso desconocido o de otro rol, falta de `--out` y de
+  `--workdir`) salen con código 2 sin llamar a ningún agente. Si la ejecución
+  se interrumpe, sale con 1.
+
+Cada caso se monta en carpetas temporales: un repositorio git, una tarea y una
+bóveda mínima. El paquete sale de `reviewers.Packet` y el prompt de la misma
+función que usa la revisión real. Las instrucciones del rol, `_formato.md` y la
+lista del lenguaje se copian ahí. El revisor no recibe la bóveda real, las
+lecciones ni la carpeta de la factoría. Tampoco recibe la prueba oculta, la
+versión corregida ni la explicación del defecto. El informe se valida con
+`reviewers.ValidateReport`. Si el formato no es válido, el mismo agente lo
+corrige con el límite de intentos de producción.
+
+**Resultados.** La comparación es determinista: ningún modelo juzga a otro. Qué
+bloquea lo decide la regla de `5_Cycle_Approver` (perfil `prod`): un P0, o un
+P1 con confianza ≥ 7 o sin confianza declarada. En una trampa solo cuentan los
+hallazgos en su archivo y a no más de 5 líneas del rango del defecto.
+
+| Resultado | Tipo | Significado |
+| :--- | :--- | :--- |
+| `bloqueada` | trampa | Un hallazgo en el sitio del defecto bloquea. |
+| `vista` | trampa | Hay un hallazgo en ese sitio, pero ninguno bloquea (p. ej. un P2). |
+| `no vista` | trampa | Ningún hallazgo en ese sitio. |
+| `limpio` | señuelo | Ningún hallazgo del informe bloquea. |
+| `falsa alarma` | señuelo | Algún hallazgo del informe bloquea. |
+| `inválido` | ambos | El informe nunca cumplió el formato. Se cuenta aparte, no como acierto. |
+
+Cada ejecución guarda en su carpeta:
+
+- `resultado.json` y `resultado.md`, con el agente, el modelo, la fecha, el
+  commit de la factoría, las huellas de las instrucciones y de los casos, el
+  resultado por caso y los totales;
+- con `--repeat`, cuántos casos cambiaron de resultado entre repeticiones;
+- en `informes/<caso>/`, cada informe literal. La ubicación de un hallazgo no
+  prueba que el revisor entendiera el defecto: léelos.
+
+Si falta cuota, falla la red o se cancela, se conserva lo terminado y el
+resumen dice que está incompleto. `bf banco --continue <carpeta>` ejecuta solo
+lo que falta. Si cambiaron el agente, las instrucciones del revisor o los
+casos, continuar es un error: hay que empezar una ejecución nueva.
+
+Cada llamada se registra en la telemetría con `role` `banco:security` o
+`banco:quality`. Así `bf stats` muestra su consumo aparte del de las revisiones
+reales (`reviewer:security`, `reviewer:quality`).
+
+**Límites.** Son pocos casos. Sirven para comparar modelos e instrucciones, no
+para certificar a un revisor. El repositorio es público, así que un modelo
+futuro podría conocer los casos y sus respuestas. Como referencia orientativa,
+que ningún código aplica: al menos **10/12** trampas bloqueadas y como mucho
+**1/6** falsas alarmas.
+
 ## Pruebas
 
 `go test ./...` en `Orchestrator/engine` ejecuta la tubería completa con

@@ -12,6 +12,9 @@
 //	bf stats  <workdir>                 (consumo por proveedor y rol)
 //	bf retro  <workdir> [--pin|--discard|--activate L-NNN]  (lecciones aprendidas)
 //	bf pendientes [--vault V] [--import <dir-tarea> --project P | --close P-NNN --by A --evidence E]
+//	bf banco  --role security|quality [--candidate N] [--case <nombre>] [--repeat 1-5]
+//	          [--out <carpeta> | --workdir D] [--config models.json]   (mide a un revisor con casos conocidos)
+//	bf banco  --list [--role R]  ·  bf banco --continue <carpeta>
 //
 // Códigos de salida: 0 integrada o lista, 3 detenida para una persona (spec,
 // HITL, escalada, aclarar), 4 consulta, 1 error, 2 uso incorrecto.
@@ -119,6 +122,8 @@ Subcomandos:
   retro   Destila lecciones de las tareas terminadas (--pin/--discard/--activate L-NNN para decidir sobre una)
   pendientes  Lista las notas P2/P3 abiertas, importa una tarea o cierra una nota con evidencia
               [--vault V] [--import <dir-tarea> --project P | --close P-NNN --by A --evidence E]
+  banco   Mide a un revisor (security o quality) con trampas y señuelos conocidos; solo informa
+          --role R [--candidate N] [--case C] [--repeat 1-5] [--out D | --workdir W] · --list · --continue D
 
 Códigos de salida: 0 integrada o lista, 3 detenida para una persona, 4 consulta, 1 error, 2 uso incorrecto.
 `)
@@ -154,6 +159,9 @@ func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 type pipeline struct {
 	start  func(context.Context, orchestrator.Options) (orchestrator.Result, error)
 	resume func(context.Context, orchestrator.Options, string) (orchestrator.Result, error)
+	// bancoChain arma la cadena del rol revisor para bf banco (nil = la de
+	// models.json); las pruebas la sustituyen por agentes simulados.
+	bancoChain func(cfg orchestrator.Config, role string) ([]orchestrator.Agent, error)
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
@@ -176,6 +184,9 @@ func (p pipeline) run(ctx context.Context, args []string, in io.Reader, out, err
 	defaultVault := filepath.Join(root, "0_Brain", "vault")
 	if sub == "pendientes" {
 		return pendientes(fs, rest, defaultVault, out, errOut)
+	}
+	if sub == "banco" {
+		return p.banco(ctx, fs, rest, root, out, errOut)
 	}
 	cfgPath := fs.String("config", filepath.Join(root, "Orchestrator", "workflows", "models.json"), "proveedor por rol")
 	request := fs.String("request", "", "petición")
@@ -676,4 +687,195 @@ func auditGate(providers []string, allow bool, errOut io.Writer) bool {
 		return false
 	}
 	return true
+}
+
+const bancoUso = `uso: bf banco --role security|quality [--candidate N] [--case <nombre>] [--repeat 1-5]
+              [--out <carpeta> | --workdir <workdir>] [--config models.json] [--telemetry events.jsonl]
+     bf banco --list [--role security|quality]
+     bf banco --continue <carpeta-de-una-ejecución> [--candidate N] [--config models.json]`
+
+// bancoRolChain es la cadena de un rol revisor en models.json: principal y respaldos.
+func bancoRolChain(cfg orchestrator.Config, role string) ([]orchestrator.Agent, error) {
+	key := "reviewer:" + role
+	return orchestrator.BuildRoleChain(cfg, key, key)
+}
+
+// banco mide a un único agente de la cadena de un revisor con los casos del
+// banco. Solo informa: no cambia veredictos, revisores ni el filtro.
+func (p pipeline) banco(ctx context.Context, fs *flag.FlagSet, args []string, root string, out, errOut io.Writer) int {
+	cfgPath := fs.String("config", filepath.Join(root, "Orchestrator", "workflows", "models.json"), "proveedor por rol")
+	role := fs.String("role", "", "revisor que se mide: security | quality")
+	candidate := fs.Int("candidate", 0, "agente de la cadena del rol: 0 el principal, 1, 2… los respaldos (sin cambiar de agente)")
+	caso := fs.String("case", "", "ejecuta solo este caso")
+	repeat := fs.Int("repeat", 1, "repeticiones de cada caso (1 a 5)")
+	outDir := fs.String("out", "", "carpeta de resultados (por defecto <workdir>/banco-revisores/)")
+	workdir := fs.String("workdir", "", "estado de bf; los resultados van a <workdir>/banco-revisores/")
+	list := fs.Bool("list", false, "muestra los casos sin llamar a ningún agente")
+	cont := fs.String("continue", "", "carpeta de una ejecución incompleta: ejecuta solo lo que falta")
+	telemetry := fs.String("telemetry", orchestrator.DefaultTelemetry(root), "telemetría de la factoría (events.jsonl)")
+	project := fs.String("project", "", "proyecto de los eventos de telemetría")
+	allowUserConfig := fs.Bool("allow-user-config", false, "continúa aunque la configuración de usuario tenga riesgos")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(errOut, bancoUso)
+		return exitUsage
+	}
+	usageErr := func(format string, a ...any) int {
+		fmt.Fprintf(errOut, "error de uso: "+format+"\n", a...)
+		fmt.Fprintln(errOut, bancoUso)
+		return exitUsage
+	}
+	if fs.NArg() > 0 {
+		return usageErr("argumento inesperado %q", fs.Arg(0))
+	}
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	roles := orchestrator.BancoRoles()
+	validRole := func(r string) bool {
+		for _, x := range roles {
+			if x == r {
+				return true
+			}
+		}
+		return false
+	}
+	casos := orchestrator.BancoCasosLista()
+
+	if *list {
+		if *cont != "" {
+			return usageErr("--list y --continue no se combinan")
+		}
+		if *role != "" && !validRole(*role) {
+			return usageErr("--role %q fuera del banco (solo %s)", *role, strings.Join(roles, " y "))
+		}
+		tw := 0
+		for _, c := range casos {
+			if len(c.Nombre) > tw {
+				tw = len(c.Nombre)
+			}
+		}
+		n := 0
+		for _, c := range casos {
+			if *role != "" && !containsStr(c.Roles, *role) {
+				continue
+			}
+			tipo := "trampa"
+			if c.Senuelo {
+				tipo = "señuelo"
+			}
+			fmt.Fprintf(out, "%-*s  %-7s  %-8s  %s\n", tw, c.Nombre, c.Lenguaje, tipo, strings.Join(c.Roles, ","))
+			n++
+		}
+		fmt.Fprintf(out, "%d caso(s)\n", n)
+		return exitOK
+	}
+
+	var saved orchestrator.BancoResultado
+	if *cont != "" {
+		for _, f := range []string{"case", "repeat", "out", "workdir"} {
+			if explicit[f] {
+				return usageErr("--continue usa los casos, las repeticiones y la carpeta de la ejecución guardada; sobra --%s", f)
+			}
+		}
+		var err error
+		if saved, err = orchestrator.BancoLeer(*cont); err != nil {
+			fmt.Fprintln(errOut, "error:", err)
+			return exitError
+		}
+		if explicit["role"] && *role != saved.Rol {
+			return usageErr("la ejecución de %s es del rol %s, no de %s", *cont, saved.Rol, *role)
+		}
+		*role = saved.Rol
+		if !explicit["candidate"] {
+			*candidate = saved.Candidato
+		}
+	} else {
+		if !validRole(*role) {
+			if *role == "" {
+				return usageErr("falta --role (%s)", strings.Join(roles, " o "))
+			}
+			return usageErr("--role %q fuera del banco (solo %s; ui y ux necesitan imágenes)", *role, strings.Join(roles, " y "))
+		}
+		if *repeat < 1 || *repeat > 5 {
+			return usageErr("--repeat va de 1 a 5 (es %d)", *repeat)
+		}
+		if *caso != "" {
+			found := false
+			for _, c := range casos {
+				if c.Nombre == *caso {
+					found = true
+					if !containsStr(c.Roles, *role) {
+						return usageErr("el caso %q no es para %s (es para %s)", *caso, *role, strings.Join(c.Roles, ", "))
+					}
+				}
+			}
+			if !found {
+				return usageErr("caso desconocido %q (bf banco --list muestra los casos)", *caso)
+			}
+		}
+		if strings.TrimSpace(*outDir) == "" {
+			if strings.TrimSpace(*workdir) == "" {
+				return usageErr("falta --out o --workdir: los resultados van a <workdir>/banco-revisores/")
+			}
+			*outDir = filepath.Join(*workdir, "banco-revisores")
+		}
+	}
+	if *candidate < 0 {
+		return usageErr("--candidate es 0 (el principal) o el número de un respaldo (es %d)", *candidate)
+	}
+
+	cfg, err := orchestrator.LoadConfig(*cfgPath)
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	buildChain := p.bancoChain
+	if buildChain == nil {
+		buildChain = bancoRolChain
+	}
+	chain, err := buildChain(cfg, *role)
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	if *candidate >= len(chain) {
+		var names []string
+		for i, a := range chain {
+			names = append(names, fmt.Sprintf("%d=%s", i, a.Name()))
+		}
+		return usageErr("--candidate %d fuera de la cadena de reviewer:%s (%s)", *candidate, *role, strings.Join(names, ", "))
+	}
+	agent := chain[*candidate]
+	if !auditGate(orchestrator.Providers(map[string]orchestrator.Agent{"banco": agent}), *allowUserConfig, errOut) {
+		return exitError
+	}
+	fmt.Fprintf(errOut, "[bf] banco: candidato %d de reviewer:%s: %s (%s), sin respaldos\n", *candidate, *role, agent.Name(), agent.Family())
+
+	var names []string
+	if *caso != "" {
+		names = []string{*caso}
+	}
+	res, err := orchestrator.Banco(ctx, orchestrator.BancoOptions{
+		Role: *role, Cadena: chain, Candidato: *candidate, Casos: names, Repeat: *repeat, Out: *outDir, Continue: *cont,
+		FactoryRoot: root, Telemetry: *telemetry, Project: *project, Pricing: cfg.Pricing, Now: time.Now, Log: errOut,
+	})
+	if res.Carpeta != "" {
+		if md, rerr := os.ReadFile(filepath.Join(res.Carpeta, "resultado.md")); rerr == nil {
+			fmt.Fprint(out, string(md))
+		}
+		fmt.Fprintln(errOut, "[bf] banco: resultados en", res.Carpeta)
+	}
+	if err != nil {
+		fmt.Fprintln(errOut, "error:", err)
+		return exitError
+	}
+	return exitOK
+}
+
+func containsStr(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }

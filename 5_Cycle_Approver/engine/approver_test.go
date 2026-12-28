@@ -480,6 +480,87 @@ func setManifestMaturity(t *testing.T, taskDir, maturity string) {
 	}
 }
 
+// TestFindingBlocks fija la regla exportada de qué hallazgo bloquea: la misma
+// que aplicaban BlockingFor + applyConfidenceGate antes de extraerla.
+func TestFindingBlocks(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		sev      string
+		conf     int
+		maturity string
+		want     bool
+	}{
+		{"P0", 0, "prod", true},
+		{"P0", 1, "prod", true},
+		{"P1", 7, "prod", true},
+		{"P1", 10, "prod", true},
+		{"P1", 6, "prod", false},
+		{"P1", 1, "prod", false},
+		{"P1", 0, "prod", true},
+		{"P2", 0, "prod", false},
+		{"P2", 10, "prod", false},
+		{"P3", 0, "prod", false},
+		{"P0", 0, "beta", true},
+		{"P0", 1, "beta", true},
+		{"P1", 0, "beta", false},
+		{"P1", 7, "beta", false},
+		{"P1", 10, "beta", false},
+		{"P2", 10, "beta", false},
+		// Madurez vacía se trata como prod, igual que BlockingFor.
+		{"P1", 7, "", true},
+		{"P1", 6, "", false},
+	}
+	for _, c := range cases {
+		if got := FindingBlocks(c.sev, c.conf, c.maturity); got != c.want {
+			t.Errorf("FindingBlocks(%q, %d, %q) = %v; want %v", c.sev, c.conf, c.maturity, got, c.want)
+		}
+	}
+	if MinBlockingConfidence != 7 {
+		t.Fatalf("MinBlockingConfidence = %d; want 7", MinBlockingConfidence)
+	}
+}
+
+// TestConfidenceGateUsesFindingBlocks comprueba que la compuerta de confianza
+// deja en bloqueantes exactamente lo que FindingBlocks da por bloqueante.
+func TestConfidenceGateUsesFindingBlocks(t *testing.T) {
+	t.Parallel()
+	for _, mat := range []string{"prod", "beta"} {
+		var in []Item
+		for i, sev := range []string{"P0", "P1"} {
+			for j, conf := range []int{0, 1, 6, 7, 10} {
+				if !BlockingFor(sev, mat) {
+					continue
+				}
+				in = append(in, Item{Severity: sev, Confidence: conf, File: "a.go", Line: i*10 + j + 1, Summary: "s"})
+			}
+		}
+		d := Decision{Maturity: mat, Blocking: append([]Item(nil), in...)}
+		applyConfidenceGate(&d)
+		wantBlocking := 0
+		for _, it := range in {
+			if FindingBlocks(it.Severity, it.Confidence, mat) {
+				wantBlocking++
+			}
+		}
+		if len(d.Blocking) != wantBlocking || len(d.Blocking)+len(d.Notes) != len(in) {
+			t.Fatalf("%s: bloqueantes=%d notas=%d; want bloqueantes=%d de %d", mat, len(d.Blocking), len(d.Notes), wantBlocking, len(in))
+		}
+		for _, it := range d.Blocking {
+			if !FindingBlocks(it.Severity, it.Confidence, mat) {
+				t.Errorf("%s: %s conf %d quedó bloqueante", mat, it.Severity, it.Confidence)
+			}
+		}
+		for _, it := range d.Notes {
+			if FindingBlocks(it.Severity, it.Confidence, mat) {
+				t.Errorf("%s: %s conf %d pasó a nota", mat, it.Severity, it.Confidence)
+			}
+			if !strings.Contains(it.Summary, fmt.Sprintf("[confianza-%d]", it.Confidence)) {
+				t.Errorf("%s: nota sin etiqueta de confianza: %q", mat, it.Summary)
+			}
+		}
+	}
+}
+
 func TestMaturityBetaAndImmutability(t *testing.T) {
 	t.Parallel()
 	if BlockingFor("P1", "beta") || !BlockingFor("P0", "beta") || !BlockingFor("P1", "prod") || !BlockingFor("P0", "prod") {

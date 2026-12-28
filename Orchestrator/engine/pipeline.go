@@ -129,6 +129,10 @@ func (r *run) freeProvidersAllowed() bool {
 	return *r.freeAllowed
 }
 
+// DefaultMaxRetries son los reintentos de agente por defecto ante una compuerta
+// fallida (también el límite de correcciones de formato del banco de revisores).
+const DefaultMaxRetries = 2
+
 func (o *Options) defaults() error {
 	if o.Now == nil {
 		o.Now = time.Now
@@ -137,7 +141,7 @@ func (o *Options) defaults() error {
 		o.Log = io.Discard
 	}
 	if o.MaxRetries <= 0 {
-		o.MaxRetries = 2
+		o.MaxRetries = DefaultMaxRetries
 	}
 	for _, p := range []*string{&o.FactoryRoot, &o.Repo, &o.Vault, &o.WorkDir} {
 		if strings.TrimSpace(*p) == "" {
@@ -1058,20 +1062,15 @@ func (r *run) reviewer(ctx context.Context, p reviewers.PacketInfo, role string)
 	if err != nil {
 		return err
 	}
-	prompt := fmt.Sprintf(`Lee y sigue exactamente estas instrucciones de revisor:
-1. Tu rol: %s
-2. Formato obligatorio de tu respuesta: %s
-3. Paquete de revisión (ID %s): %s
-4. Bóveda de 0_Brain: %s
-Puedes leer los archivos que cita el paquete (documento aprobado y worktree). No modifiques nada.
-Tu respuesta final debe ser ÚNICAMENTE el informe, en el formato de _formato.md, sin texto antes ni después.`,
-		r.skill("4_Revisores/reviewers/"+role+".md"), r.skill("4_Revisores/reviewers/_formato.md"), p.ID,
-		filepath.Join(r.res.TaskDir, "review", "packet.md"), r.o.Vault)
-	if role == "quality" || role == "security" {
-		for i, pack := range langPacks(r.o.FactoryRoot, p.ChangedFiles) {
-			prompt += fmt.Sprintf("\n%d. Checklist del lenguaje del diff (aplica la sección de tu rol): %s", 5+i, pack)
-		}
-	}
+	prompt := reviewerPrompt(reviewerPromptInput{
+		Role:       role,
+		RoleFile:   r.skill("4_Revisores/reviewers/" + role + ".md"),
+		FormatFile: r.skill("4_Revisores/reviewers/_formato.md"),
+		PacketID:   p.ID,
+		PacketFile: filepath.Join(r.res.TaskDir, "review", "packet.md"),
+		Vault:      r.o.Vault,
+		LangPacks:  langPacks(r.o.FactoryRoot, p.ChangedFiles),
+	})
 	if len(p.Chunks) > 0 {
 		return r.chunkedReviewer(ctx, p, role, man.Worktree, prompt)
 	}
@@ -1103,8 +1102,7 @@ Tu respuesta final debe ser ÚNICAMENTE el informe, en el formato de _formato.md
 func (r *run) chunkedReviewer(ctx context.Context, p reviewers.PacketInfo, role, worktree, prompt string) error {
 	var parts []string
 	for i, chunk := range p.Chunks {
-		chunkPrompt := prompt + fmt.Sprintf("\n\nEl diff es grande y se revisa por trozos. En esta pasada revisa SOLO el trozo %d de %d: %s (el resto lo revisan otras pasadas; si este trozo no tiene hallazgos, responde LGTM).",
-			i+1, len(p.Chunks), filepath.Join(r.res.TaskDir, "review", chunk))
+		chunkPrompt := prompt + reviewerChunkPrompt(i+1, len(p.Chunks), filepath.Join(r.res.TaskDir, "review", chunk))
 		feedback := ""
 		for attempt := 0; ; attempt++ {
 			out, err := r.readOnly(ctx, "reviewer:"+role, []string{worktree, r.res.TaskDir, r.o.Vault, r.o.FactoryRoot, filepath.Dir(r.res.Doc)}, chunkPrompt+r.lessons("reviewer")+feedback)
@@ -1135,6 +1133,46 @@ func (r *run) chunkedReviewer(ctx context.Context, p reviewers.PacketInfo, role,
 		return fmt.Errorf("review submit (%s, informe fundido): %w", role, err)
 	}
 	return nil
+}
+
+// reviewerPromptInput reúne las rutas con las que se arma el prompt de un
+// revisor: en producción salen de la factoría y de la tarea; el banco de
+// revisores (bf banco) las apunta a sus copias temporales.
+type reviewerPromptInput struct {
+	Role       string   // security, quality, ui, ux…
+	RoleFile   string   // instrucciones del rol (<rol>.md)
+	FormatFile string   // _formato.md
+	PacketID   string   // ID del paquete de revisión
+	PacketFile string   // review/packet.md
+	Vault      string   // bóveda de 0_Brain
+	LangPacks  []string // checklists de lenguaje (solo se citan a quality y security)
+}
+
+// reviewerPrompt arma el texto que recibe un revisor (antes de las lecciones y
+// de la nota de datos). Lo usan (*run).reviewer y, por trozos,
+// (*run).chunkedReviewer; su salida no debe cambiar ni un byte.
+func reviewerPrompt(in reviewerPromptInput) string {
+	prompt := fmt.Sprintf(`Lee y sigue exactamente estas instrucciones de revisor:
+1. Tu rol: %s
+2. Formato obligatorio de tu respuesta: %s
+3. Paquete de revisión (ID %s): %s
+4. Bóveda de 0_Brain: %s
+Puedes leer los archivos que cita el paquete (documento aprobado y worktree). No modifiques nada.
+Tu respuesta final debe ser ÚNICAMENTE el informe, en el formato de _formato.md, sin texto antes ni después.`,
+		in.RoleFile, in.FormatFile, in.PacketID, in.PacketFile, in.Vault)
+	if in.Role == "quality" || in.Role == "security" {
+		for i, pack := range in.LangPacks {
+			prompt += fmt.Sprintf("\n%d. Checklist del lenguaje del diff (aplica la sección de tu rol): %s", 5+i, pack)
+		}
+	}
+	return prompt
+}
+
+// reviewerChunkPrompt es lo que se añade al prompt del revisor en la pasada
+// del trozo n de total (chunkFile: review/packet-NN.md).
+func reviewerChunkPrompt(n, total int, chunkFile string) string {
+	return fmt.Sprintf("\n\nEl diff es grande y se revisa por trozos. En esta pasada revisa SOLO el trozo %d de %d: %s (el resto lo revisan otras pasadas; si este trozo no tiene hallazgos, responde LGTM).",
+		n, total, chunkFile)
 }
 
 // langExt asocia extensiones con su checklist en 4_Revisores/reviewers/lang/.

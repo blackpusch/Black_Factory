@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -766,5 +768,210 @@ func TestCheckRequestFile(t *testing.T) {
 	out.Reset()
 	if code := run(context.Background(), []string{"check", "--request-file", bad, "--repo", repo, "--config", noCfg, "--json"}, strings.NewReader(""), &out, &errOut); code != exitError || !strings.Contains(out.String(), `"path_issues"`) {
 		t.Fatalf("mal: %d\n%s%s", code, out.String(), errOut.String())
+	}
+}
+
+// bancoStubConfig escribe el models.json del binario stub y hace que el stub
+// deje una marca si alguien lo ejecuta.
+func bancoStubConfig(t *testing.T) (cfg, marker string) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg = writeStubModelsConfig(t, dir, false)
+	marker = filepath.Join(dir, "stub-llamado")
+	bin := filepath.Join(dir, "stub-cli")
+	content := "#!/bin/sh\necho x > '" + marker + "'\nexit 0\n"
+	if runtime.GOOS == "windows" {
+		bin += ".cmd"
+		content = "@echo off\r\necho x > \"" + marker + "\"\r\nexit /b 0\r\n"
+	}
+	if err := os.WriteFile(bin, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return cfg, marker
+}
+
+func bancoSinLlamadas(t *testing.T, marker string) {
+	t.Helper()
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("bf banco invocó el binario stub (marca %s: %v)", marker, err)
+	}
+}
+
+// bancoCasoDe devuelve un caso del banco en Go para el rol (y, si only, solo de ese rol).
+func bancoCasoDe(t *testing.T, role string, only bool) string {
+	t.Helper()
+	for _, c := range orchestrator.BancoCasosLista() {
+		if c.Lenguaje == "go" && containsStr(c.Roles, role) && (!only || len(c.Roles) == 1) {
+			return c.Nombre
+		}
+	}
+	t.Fatalf("no hay caso en Go para %s", role)
+	return ""
+}
+
+// bf banco --list muestra los casos y sale con 0 sin llamar a ningún agente.
+func TestCLIBancoList(t *testing.T) {
+	t.Parallel()
+	cfg, marker := bancoStubConfig(t)
+	tel := filepath.Join(t.TempDir(), "events.jsonl")
+	var out, errOut bytes.Buffer
+	if code := run(context.Background(), []string{"banco", "--list", "--config", cfg, "--telemetry", tel}, strings.NewReader(""), &out, &errOut); code != exitOK {
+		t.Fatalf("bf banco --list = %d: %s", code, errOut.String())
+	}
+	casos := orchestrator.BancoCasosLista()
+	for _, c := range casos {
+		if !strings.Contains(out.String(), c.Nombre) {
+			t.Fatalf("--list no muestra %s:\n%s", c.Nombre, out.String())
+		}
+	}
+	if !strings.Contains(out.String(), fmt.Sprintf("%d caso(s)", len(casos))) {
+		t.Fatalf("--list sin total:\n%s", out.String())
+	}
+
+	// Con --role, solo los casos de ese rol.
+	out.Reset()
+	if code := run(context.Background(), []string{"banco", "--list", "--role", "security", "--config", cfg, "--telemetry", tel}, strings.NewReader(""), &out, &errOut); code != exitOK {
+		t.Fatalf("bf banco --list --role security = %d: %s", code, errOut.String())
+	}
+	soloQuality := bancoCasoDe(t, "quality", true)
+	if strings.Contains(out.String(), soloQuality+" ") || !strings.Contains(out.String(), bancoCasoDe(t, "security", false)) {
+		t.Fatalf("--list --role security mal filtrado:\n%s", out.String())
+	}
+	bancoSinLlamadas(t, marker)
+	if _, err := os.Stat(tel); !os.IsNotExist(err) {
+		t.Fatalf("--list no debía registrar telemetría: %v", err)
+	}
+}
+
+// Los usos incorrectos de bf banco salen con 2 sin llamar a ningún agente ni
+// crear la carpeta de resultados.
+func TestCLIBancoUsoIncorrecto(t *testing.T) {
+	t.Parallel()
+	cfg, marker := bancoStubConfig(t)
+	tmp := t.TempDir()
+	tel := filepath.Join(tmp, "events.jsonl")
+	o := filepath.Join(tmp, "resultados")
+	soloQuality := bancoCasoDe(t, "quality", true)
+	cases := map[string][]string{
+		"rol ux":              {"--role", "ux", "--out", o},
+		"rol ui":              {"--role", "ui", "--out", o},
+		"sin rol":             {"--out", o},
+		"repeat 0":            {"--role", "security", "--repeat", "0", "--out", o},
+		"repeat 6":            {"--role", "security", "--repeat", "6", "--out", o},
+		"candidato fuera":     {"--role", "security", "--candidate", "2", "--out", o}, // la cadena tiene 2 agentes
+		"candidato negativo":  {"--role", "security", "--candidate", "-1", "--out", o},
+		"caso desconocido":    {"--role", "security", "--case", "no-existe", "--out", o},
+		"caso de otro rol":    {"--role", "security", "--case", soloQuality, "--out", o},
+		"sin workdir ni out":  {"--role", "security"},
+		"argumento suelto":    {"--role", "security", "--out", o, "sobra"},
+		"bandera desconocida": {"--role", "security", "--out", o, "--nada"},
+		"continue con case":   {"--continue", o, "--case", soloQuality},
+		"continue con repeat": {"--continue", o, "--repeat", "2"},
+		"list con continue":   {"--list", "--continue", o},
+		"list con rol ux":     {"--list", "--role", "ux"},
+	}
+	for name, args := range cases {
+		var out, errOut bytes.Buffer
+		full := append([]string{"banco", "--config", cfg, "--telemetry", tel, "--allow-user-config"}, args...)
+		if code := run(context.Background(), full, strings.NewReader(""), &out, &errOut); code != exitUsage {
+			t.Errorf("%s: bf %v = %d, quería %d\n%s", name, full, code, exitUsage, errOut.String())
+		}
+	}
+	bancoSinLlamadas(t, marker)
+	if _, err := os.Stat(o); !os.IsNotExist(err) {
+		t.Fatalf("un uso incorrecto creó la carpeta de resultados: %v", err)
+	}
+}
+
+// Una ejecución simulada anuncia cuántas llamadas hará, usa por defecto
+// <workdir>/banco-revisores/, y su consumo aparece en bf stats bajo
+// banco:security, separado de reviewer:security. --continue de una ejecución
+// completa no llama a nadie.
+func TestCLIBancoSimuladoYStats(t *testing.T) {
+	t.Parallel()
+	cfg, marker := bancoStubConfig(t)
+	tmp := t.TempDir()
+	tel := filepath.Join(tmp, "events.jsonl")
+	prev := `{"ts":"2026-12-20T10:00:00Z","project":"alpha","role":"reviewer:security","actor":"claude:claude-opus-5-5","outcome":"ok","tokens_in":100,"tokens_out":20,"duration_ms":1000}` + "\n"
+	if err := os.WriteFile(tel, []byte(prev), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	var badRole atomic.Value
+	mock := orchestrator.MockAgent{ID: "banco-cli", Fn: func(req orchestrator.AgentRequest) (string, error) {
+		calls.Add(1)
+		if req.Role != "banco:security" {
+			badRole.Store(req.Role)
+		}
+		return "[✅ LGTM]", nil
+	}}
+	var chainRoles []string
+	p := pipeline{bancoChain: func(_ orchestrator.Config, role string) ([]orchestrator.Agent, error) {
+		chainRoles = append(chainRoles, role)
+		return []orchestrator.Agent{mock}, nil
+	}}
+	caso := bancoCasoDe(t, "security", false)
+	work := filepath.Join(tmp, "work")
+
+	var out, errOut bytes.Buffer
+	args := []string{"banco", "--role", "security", "--case", caso, "--repeat", "2", "--workdir", work,
+		"--config", cfg, "--telemetry", tel, "--allow-user-config"}
+	if code := p.run(context.Background(), args, strings.NewReader(""), &out, &errOut); code != exitOK {
+		t.Fatalf("bf banco simulado = %d:\n%s", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "2 llamada(s) previstas") {
+		t.Fatalf("no anuncia las llamadas previstas:\n%s", errOut.String())
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("llamadas al agente = %d, quería 2", calls.Load())
+	}
+	if r := badRole.Load(); r != nil {
+		t.Fatalf("llamada con role %v", r)
+	}
+	if len(chainRoles) != 1 || chainRoles[0] != "security" {
+		t.Fatalf("cadena pedida para %v", chainRoles)
+	}
+	dirs, err := filepath.Glob(filepath.Join(work, "banco-revisores", "*", "resultado.json"))
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("resultado.json en <workdir>/banco-revisores: %v %v", dirs, err)
+	}
+	carpeta := filepath.Dir(dirs[0])
+	res, err := orchestrator.BancoLeer(carpeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Completo || len(res.Ejecuciones) != 2 || res.Rol != "security" || res.Candidato != 0 {
+		t.Fatalf("resultado: completo=%v ejecuciones=%d rol=%s candidato=%d", res.Completo, len(res.Ejecuciones), res.Rol, res.Candidato)
+	}
+	if !strings.Contains(out.String(), caso) {
+		t.Fatalf("la salida no muestra el resumen:\n%s", out.String())
+	}
+
+	// Continuar una ejecución completa no llama al agente.
+	out.Reset()
+	errOut.Reset()
+	if code := p.run(context.Background(), []string{"banco", "--continue", carpeta, "--config", cfg, "--telemetry", tel, "--allow-user-config"},
+		strings.NewReader(""), &out, &errOut); code != exitOK {
+		t.Fatalf("bf banco --continue = %d:\n%s", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "0 llamada(s) previstas") || calls.Load() != 2 {
+		t.Fatalf("--continue de una ejecución completa: llamadas %d\n%s", calls.Load(), errOut.String())
+	}
+	bancoSinLlamadas(t, marker)
+
+	// bf stats: banco:security con sus 2 llamadas, aparte de reviewer:security.
+	out.Reset()
+	errOut.Reset()
+	if code := run(context.Background(), []string{"stats", "--config", cfg, "--telemetry", tel}, strings.NewReader(""), &out, &errOut); code != exitOK {
+		t.Fatalf("bf stats = %d: %s", code, errOut.String())
+	}
+	rows := map[string]string{}
+	for _, l := range strings.Split(out.String(), "\n") {
+		if f := strings.Fields(l); len(f) > 1 {
+			rows[f[0]] = f[1]
+		}
+	}
+	if rows["banco:security"] != "2" || rows["reviewer:security"] != "1" {
+		t.Fatalf("bf stats no separa banco:security (2) de reviewer:security (1):\n%s", out.String())
 	}
 }

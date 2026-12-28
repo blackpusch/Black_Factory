@@ -773,6 +773,17 @@ const MinBlockingConfidence = 7
 
 // BCSX-R23: Confianza mínima para bloquear
 
+// FindingBlocks es la regla de qué hallazgo bloquea la aprobación según su
+// severidad, su confianza declarada (0 = sin declarar) y la madurez: la
+// severidad debe bloquear según BlockingFor y, salvo P0, la confianza debe
+// faltar o ser al menos MinBlockingConfidence.
+func FindingBlocks(severity string, confidence int, maturity string) bool {
+	if !BlockingFor(severity, maturity) {
+		return false
+	}
+	return severity == "P0" || confidence == 0 || confidence >= MinBlockingConfidence
+}
+
 // applyConfidenceGate degrada a nota un bloqueante (salvo P0) cuya confianza
 // declarada más alta es menor que MinBlockingConfidence: un defecto que ningún
 // revisor da por probable no frena la aprobación (idea adaptada de pr-agent,
@@ -781,7 +792,9 @@ func applyConfidenceGate(d *Decision) {
 	var kept []Item
 	moved := false
 	for _, it := range d.Blocking {
-		if it.Severity == "P0" || it.Confidence == 0 || it.Confidence >= MinBlockingConfidence {
+		// d.Blocking solo contiene severidades que ya bloquean según la madurez
+		// (ConsolidateFor), así que aquí la regla solo decide por la confianza.
+		if FindingBlocks(it.Severity, it.Confidence, d.Maturity) {
 			kept = append(kept, it)
 			continue
 		}
