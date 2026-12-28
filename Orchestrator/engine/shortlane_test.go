@@ -142,6 +142,168 @@ func TestShortLaneIris(t *testing.T) {
 	}
 }
 
+// Rutas concretas sin archivos en el commit base: solo pasa un archivo nuevo
+// con extensión; una carpeta vacía o inexistente, con o sin barra, se rechaza.
+func TestShortLaneIrisPathsWithoutFiles(t *testing.T) {
+	t.Parallel()
+	on := bfcore.ProjectConfig{ShortLane: true, Iris: &bfcore.IrisConfig{
+		Server:  []string{"python3", "-m", "http.server"},
+		Ready:   "/",
+		Screens: []bfcore.IrisScreen{{Name: "inicio", Path: "/", Width: 1440, Height: 1000, Files: []string{"web/"}}},
+	}}
+	off := bfcore.ProjectConfig{ShortLane: true}
+	base := []string{"web/index.html", "src/a.go"}
+	tests := []string{"go test ./..."}
+	item := func(paths ...string) intake.WorkItem {
+		return intake.WorkItem{Lane: intake.LaneFTD, ScopeSize: "bounded", DecisionsInterdependent: "false", AffectedPaths: paths}
+	}
+	for _, p := range []string{"ui", "ui/", `ui\`, "src/nueva", "src/nuevo."} {
+		why := shortLanePre(on, item(p), nil, "main", tests, base)
+		if want := "IRIS: la ruta " + p + " no coincide con ningún archivo del commit base y no es un archivo nuevo con extensión"; !strings.Contains(why, want) {
+			t.Errorf("%q: motivo %q sin %q", p, why, want)
+		}
+		if why := shortLanePre(off, item(p), nil, "main", tests, base); strings.Contains(why, "IRIS") {
+			t.Errorf("%q sin iris: %q", p, why)
+		}
+	}
+	for _, p := range []string{"src/nuevo.go", "lib/nueva/util.go", "src/a.go"} {
+		if why := shortLanePre(on, item(p), nil, "main", tests, base); why != "" {
+			t.Errorf("%q: debería aplicar: %s", p, why)
+		}
+	}
+	// Un archivo nuevo de interfaz sigue necesitando pantalla.
+	if why := shortLanePre(on, item("src/nueva.html"), nil, "main", tests, base); !strings.Contains(why, "interfaz sin pantalla declarada: src/nueva.html") {
+		t.Errorf("src/nueva.html: %q", why)
+	}
+}
+
+// shortLaneRun prepara un repositorio con main (HEAD) y dest, cada uno con su
+// .blackfactory.json, y una tarea FTD acotada sobre web/index.html. Devuelve
+// la ejecución, su registro y las ramas para las que se abrió un PR.
+func shortLaneRun(t *testing.T, headCfg, destCfg, target string) (*run, *bytes.Buffer, *[]string) {
+	t.Helper()
+	repo, vault, work := setup(t)
+	write := func(dir, name, content string) {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(repo, "web/index.html", "<h1>uno</h1>\n")
+	write(repo, ".blackfactory.json", headCfg)
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "base de main")
+	git(t, repo, "checkout", "-q", "-b", "dest")
+	write(repo, ".blackfactory.json", destCfg)
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-q", "--allow-empty", "-m", "base de dest")
+	git(t, repo, "checkout", "-q", "main")
+
+	wi, err := intake.New(intake.NewOptions{Dir: filepath.Join(t.TempDir(), "wi"), Title: "Titulo dos",
+		Request: "Añade la línea dos a web/index.html", Source: "cli", Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(wi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := strings.NewReplacer(
+		`authorizes_change: ""`, `authorizes_change: "yes"`,
+		`scope_size: ""`, `scope_size: "bounded"`,
+		`decisions_interdependent: ""`, `decisions_interdependent: "false"`,
+		`affected_paths: []`, `affected_paths: ["web/index.html"]`,
+		`lane: ""`, `lane: "FTD"`,
+	).Replace(string(raw))
+	if err := os.WriteFile(wi, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := intake.Load(wi); err != nil || w.Lane != intake.LaneFTD || len(w.AffectedPaths) != 1 {
+		t.Fatalf("tarea de prueba: %+v %v", w, err)
+	}
+
+	agents, _ := mockFactory(t, "FTD", false)
+	agents["chef"] = MockAgent{ID: "chef", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		write(req.WorkDir, "web/index.html", "<h1>uno</h1>\n<p>dos</p>\n")
+		return "hecho", nil
+	}}
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Target = target
+	o.Tests = []string{"grep -q dos web/index.html"}
+	var prs []string
+	o.OpenPR = func(dir, branch, b, title, body string) (string, error) {
+		prs = append(prs, branch)
+		return "https://example.invalid/pr/1", nil
+	}
+	return &run{o: o, res: Result{WorkItem: wi}}, &log, &prs
+}
+
+// El carril corto decide con la configuración y los archivos del mismo commit
+// de --target del que construye, no con los de HEAD.
+func TestShortLaneUsesTargetConfig(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	const plain = `{"short_lane": true}` + "\n"
+	const withIris = `{"short_lane": true, "iris": {"server": ["python3", "-m", "http.server"], "ready": "/", ` +
+		`"screens": [{"name": "inicio", "path": "/", "files": ["web/"]}]}}` + "\n"
+	const invalid = `{"short_lane": true, "iris": {"server": [], "ready": "/", "screens": []}}` + "\n"
+
+	t.Run("HEAD sin iris y destino con iris", func(t *testing.T) {
+		t.Parallel()
+		r, log, prs := shortLaneRun(t, plain, withIris, "dest")
+		done, err := r.shortLane(context.Background())
+		if err != nil || done || len(*prs) != 0 {
+			t.Fatalf("debe seguir el carril normal: done=%v err=%v prs=%v\n%s", done, err, *prs, log.String())
+		}
+		if !strings.Contains(log.String(), "IRIS: la ruta web/index.html exige la pantalla inicio") {
+			t.Fatalf("falta el motivo de IRIS:\n%s", log.String())
+		}
+	})
+
+	t.Run("HEAD con iris y destino sin iris", func(t *testing.T) {
+		t.Parallel()
+		r, log, prs := shortLaneRun(t, withIris, plain, "dest")
+		done, err := r.shortLane(context.Background())
+		if err != nil || !done || len(*prs) != 1 || r.res.Stage != StageShortPR {
+			t.Fatalf("debe terminar en el carril corto: done=%v err=%v prs=%v\n%s", done, err, *prs, log.String())
+		}
+		// La rama sale del commit de dest: lleva su configuración, no la de HEAD.
+		if out := gitT(t, r.o.Repo, "show", (*prs)[0]+":.blackfactory.json"); out != strings.TrimSpace(plain) {
+			t.Fatalf("la rama no sale de dest: %q", out)
+		}
+	})
+
+	t.Run("destino inexistente", func(t *testing.T) {
+		t.Parallel()
+		r, log, prs := shortLaneRun(t, plain, withIris, "no-existe")
+		done, err := r.shortLane(context.Background())
+		if err != nil || done || len(*prs) != 0 {
+			t.Fatalf("no debe aplicar ni fallar: done=%v err=%v\n%s", done, err, log.String())
+		}
+		if !strings.Contains(log.String(), `carril corto: no aplica (no se pudo resolver la rama destino "no-existe"`) {
+			t.Fatalf("falta el aviso:\n%s", log.String())
+		}
+	})
+
+	t.Run("configuración no válida en el destino", func(t *testing.T) {
+		t.Parallel()
+		r, log, prs := shortLaneRun(t, plain, invalid, "dest")
+		done, err := r.shortLane(context.Background())
+		if err != nil || done || len(*prs) != 0 {
+			t.Fatalf("no debe aplicar ni fallar: done=%v err=%v\n%s", done, err, log.String())
+		}
+		if !strings.Contains(log.String(), `carril corto: no aplica (configuración no válida en la rama destino "dest"`) {
+			t.Fatalf("falta el aviso:\n%s", log.String())
+		}
+	})
+}
+
 // shortRepo activa short_lane en la base del repositorio de prueba.
 func shortRepo(t *testing.T) (repo, vault, work string) {
 	repo, vault, work = setup(t)

@@ -114,7 +114,15 @@ intake con Claude primero y los gratuitos al final):
 
 Para cambios pequeños, sin spec, builder ni revisores (BCSX-R20). Lo decide
 **una regla determinista, no un agente**, y solo en repositorios cuyo
-`.blackfactory.json` (de `HEAD`) declara `"short_lane": true`.
+`.blackfactory.json` declara `"short_lane": true` en el commit de `--target`.
+
+BF resuelve ese commit **una sola vez** y de él salen la configuración
+(`.blackfactory.json`), la lista de archivos del commit base y el worktree del
+intento; `HEAD` no interviene. Sin `--target`, el carril corto no aplica. Si
+`--target` no se puede resolver o su configuración no es válida, tampoco
+aplica: BF lo avisa (`[bf] carril corto: no aplica (no se pudo resolver la
+rama destino …)` o `(configuración no válida en la rama destino …)`) y la
+tarea sigue por el carril normal, sin error.
 
 1. **Antes,** tras el triaje, la tarea entra al carril corto si se cumple todo
    esto:
@@ -145,7 +153,12 @@ Con el bloque `iris` activo (ver «Capturas de IRIS en cada tarea»), el carril
 corto tampoco aplica si una ruta afectada (expandida con los archivos del
 commit base, o la ruta concreta por sí misma) o un archivo cambiado exige una
 pantalla o es interfaz sin pantalla, ni si un patrón no coincide con ningún
-archivo del commit base. Esas tareas van por el carril normal, que sí captura.
+archivo del commit base. Una ruta concreta (sin comodines) que no coincide con
+ningún archivo del commit base solo se acepta si es un archivo nuevo con
+extensión (`src/nuevo.go`); una carpeta vacía o inexistente, escrita con o sin
+barra final (`ui`, `ui/`), rechaza el carril corto con el motivo `IRIS: la ruta
+<ruta> no coincide con ningún archivo del commit base y no es un archivo nuevo
+con extensión`. Esas tareas van por el carril normal, que sí captura.
 
 ## Capturas de IRIS en cada tarea (`iris`)
 
@@ -181,7 +194,7 @@ Ejemplo genérico (nombres, rutas y comando inventados):
 - `ready` y cada `path`: rutas locales que empiezan por una sola `/`, sin `//`,
   sin esquema ni dominio. `ready` debe responder `200` antes de
   `start_timeout_seconds` (1–300, por defecto 60).
-- `screens`: al menos una. `name` cumple `^[a-z0-9-]{1,60}$` y no se repite;
+- `screens`: al menos una. `name` cumple `^[a-z0-9][a-z0-9-]{0,59}$` (empieza por letra o número) y no se repite;
   `files` (no vacío) son los patrones de `covers_paths` que exigen esa
   pantalla; `width` y `height` van de 200 a 4000 (por defecto 1440×1000).
 - `no_screen`: exime archivos de interfaz, cada grupo con un `reason` no vacío
@@ -245,10 +258,16 @@ pantallas y el resultado (`ok`, `fallo` o `reutilizada`).
     la de su commit base, así que **declarar la pantalla exige una corrida
     nueva**: declárala en la rama base y lanza otra `bf run`.
 - `IRIS: no se pudo capturar la pantalla <name>: <motivo>` — el servidor
-  terminó antes de responder, `ready` no dio `200` a tiempo, el programa de
-  captura salió con error o el worktree cambió de estado o de commit. La
-  tarea queda en `incomplete`, sin revisores, con el final de la salida
-  redactado. Corrige la causa (el servidor de muestra, la instalación de
+  terminó antes de responder, `ready` no dio `200` a tiempo, no hubo un puerto
+  libre en 5 intentos (antes de arrancar se comprueba que nadie responda en
+  él), el programa de captura salió con error, el worktree cambió de estado o
+  de commit, o `el servidor de muestra terminó` (el proceso principal debe
+  seguir vivo tras el primer `200`, tras una espera breve y antes y después de
+  cada pantalla; si no, no se promueve nada). La tarea queda en `incomplete`,
+  sin revisores, con dos partes con título, cada una con su propio límite y
+  redactada con `RedactAllG4`: el final de la salida del programa de captura
+  y el final de la salida del servidor de muestra (una parte vacía se omite
+  con su título). Corrige la causa (el servidor de muestra, la instalación de
   `IRIS/web` o el archivo que el servidor modificó, que sigue modificado) y
   ejecuta `bf resume <registro>`.
 

@@ -49,11 +49,18 @@ sin esas capturas (BCSX-R27). Sin el bloque, nada cambia. Ejemplo genérico
 ```
 
 `width` y `height` (200–4000, por defecto 1440×1000) se pasan a `--width` y
-`--height`; `name` es el `--surface`. Detalles de cada campo en
+`--height`; `name` es el `--surface` y cumple `^[a-z0-9][a-z0-9-]{0,59}$`:
+empieza por letra o número, porque un nombre como `-inicio` lo tomaría el
+programa de captura por una opción. Detalles de cada campo en
 [Orchestrator](../Orchestrator/README.md#capturas-de-iris-en-cada-tarea-iris).
 Las capturas quedan en `<tarea>/iris/<name>/`, atadas al commit por
 `<tarea>/iris.json` (SHA-256 de los tres archivos), y las anteriores en
-`<tarea>/iris-anteriores/<commit corto>/`.
+`<tarea>/iris-anteriores/<commit corto>/`. Con pantallas exigidas, el paquete
+de revisión comprueba las huellas de todas las pantallas de `iris.json`, no
+solo de las exigidas, y se detiene si `<tarea>/iris/` tiene una captura que
+`iris.json` no nombra (detalles en
+[4_Revisores](../4_Revisores/README.md)). Sin pantallas exigidas, las
+capturas puestas a mano siguen funcionando como antes.
 
 ### Servidor de muestra
 

@@ -295,7 +295,7 @@ func normalizeAndValidateProjectConfig(cfg ProjectConfig) (ProjectConfig, error)
 // valores por defecto aplicados (1440x1000, 60 s) y comprueba los límites:
 // lados de 200 a 4000 y espera de 1 a 300 segundos. También exige que ready y
 // cada path sean rutas locales (validateIrisPath), que cada name cumpla
-// ^[a-z0-9-]{1,60}$ sin repetirse, que cada pantalla tenga files no vacío y
+// ^[a-z0-9][a-z0-9-]{0,59}$ sin repetirse, que cada pantalla tenga files no vacío y
 // que haya al menos una pantalla. server se valida con validateExecArgv (sin
 // shell, sin ruta, sin espacios) y cada no_screen exige un motivo, al menos un
 // patrón y que ninguno esté vacío, deje de designar una ruta («.», «/») o
@@ -399,8 +399,10 @@ func normalizeAndValidateIris(in IrisConfig) (IrisConfig, error) {
 }
 
 // irisNameRe es la forma de IrisScreen.Name: también se usa como nombre de
-// carpeta, así que no admite mayúsculas, puntos ni separadores.
-var irisNameRe = regexp.MustCompile(`^[a-z0-9-]{1,60}$`)
+// carpeta y como argumento del programa de captura, así que no admite
+// mayúsculas, puntos ni separadores, y empieza por letra o número (un nombre
+// como "-inicio" se tomaría por una opción).
+var irisNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,59}$`)
 
 // validateIrisPath exige una ruta local del servidor de muestra: empieza por
 // una sola '/', no contiene '//' ni '\', ni espacios o caracteres de control,

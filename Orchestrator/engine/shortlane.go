@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -62,8 +63,10 @@ func shortLanePre(cfg bfcore.ProjectConfig, w intake.WorkItem, zones []string, t
 // shortLaneIrisPre aplica IrisRequired a cada ruta afectada: la ruta se
 // expande con MatchCoverPath sobre los archivos del commit base y, si es
 // concreta (sin comodines), se evalúa también por sí misma. Rechaza la ruta que
-// exige pantalla, la que queda sin pantalla y el patrón que no coincide con
-// nada. Sin bloque iris no rechaza nada.
+// exige pantalla, la que queda sin pantalla, el patrón que no coincide con
+// nada y la ruta concreta sin archivos que no es un archivo nuevo con
+// extensión (una carpeta vacía o inexistente, con o sin barra final). Sin
+// bloque iris no rechaza nada.
 func shortLaneIrisPre(cfg bfcore.ProjectConfig, affected, baseFiles []string) []string {
 	if cfg.Iris == nil {
 		return nil
@@ -82,11 +85,32 @@ func shortLaneIrisPre(cfg bfcore.ProjectConfig, affected, baseFiles []string) []
 				continue
 			}
 		} else {
+			if len(set) == 0 && !shortLaneNewFile(p) {
+				why = append(why, "IRIS: la ruta "+p+" no coincide con ningún archivo del commit base y no es un archivo nuevo con extensión")
+				continue
+			}
 			set = append(set, p)
 		}
 		why = append(why, shortLaneIrisWhy(cfg, set, "la ruta "+p)...)
 	}
 	return why
+}
+
+// shortLaneNewFile indica si una ruta concreta que no coincide con ningún
+// archivo del commit base puede ser un archivo nuevo: sin barra final y con
+// extensión (un nombre, un punto y al menos un carácter detrás).
+func shortLaneNewFile(p string) bool {
+	raw := strings.TrimSpace(p)
+	if strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, `\`) {
+		return false
+	}
+	n := bfcore.NormalizeCoverPath(raw)
+	if n == "" {
+		return false
+	}
+	name := path.Base(n)
+	ext := path.Ext(name)
+	return len(ext) > 1 && len(name) > len(ext)
 }
 
 // shortLaneIrisWhy da los motivos de IRIS para un conjunto de archivos: cada
@@ -161,15 +185,30 @@ func shortLanePost(diff string, files, affected, zones []string, levels map[stri
 var unsafeBranch = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
 // shortLane intenta el carril corto. done indica que la tarea terminó en él;
-// si no, se limpia el intento y la tarea sigue por el carril normal.
+// si no, se limpia el intento y la tarea sigue por el carril normal. La
+// configuración, la lista de archivos y el worktree salen del mismo commit,
+// el de --target, resuelto una sola vez.
 func (r *run) shortLane(ctx context.Context) (done bool, err error) {
 	w, err := intake.Load(r.res.WorkItem)
 	if err != nil {
 		return false, err
 	}
-	cfg, err := bfcore.LoadProjectConfigFromGit(r.o.Repo, "HEAD")
+	// Sin --target no hay PR: el carril corto no aplica.
+	if strings.TrimSpace(r.o.Target) == "" {
+		return false, nil
+	}
+	// El commit de --target se resuelve una sola vez: de él salen la
+	// configuración, la lista de archivos y el worktree. Ante la duda, el
+	// carril corto no se usa.
+	base, err := gitOutput(r.o.Repo, "rev-parse", "--verify", r.o.Target+"^{commit}")
 	if err != nil {
-		return false, nil // el carril normal informará del error de configuración
+		r.logf("carril corto: no aplica (no se pudo resolver la rama destino %q: %v); sigue el carril normal", r.o.Target, err)
+		return false, nil
+	}
+	cfg, err := bfcore.LoadProjectConfigFromGit(r.o.Repo, base)
+	if err != nil {
+		r.logf("carril corto: no aplica (configuración no válida en la rama destino %q: %v); sigue el carril normal", r.o.Target, err)
+		return false, nil
 	}
 	rz, err := intake.LoadRiskZones(r.o.Vault)
 	if err != nil {
@@ -178,7 +217,7 @@ func (r *run) shortLane(ctx context.Context) (done bool, err error) {
 	zones := intake.MatchRiskZones(rz, r.o.Project, w.AffectedPaths)
 	var baseFiles []string
 	if cfg.ShortLane && cfg.Iris != nil {
-		out, err := gitOutput(r.o.Repo, "ls-tree", "-r", "-z", "--name-only", "HEAD")
+		out, err := gitOutput(r.o.Repo, "ls-tree", "-r", "-z", "--name-only", base)
 		if err != nil {
 			r.logf("carril corto: no aplica (IRIS: no se pudieron listar los archivos del commit base: %v); sigue el carril normal", err)
 			return false, nil
@@ -194,10 +233,6 @@ func (r *run) shortLane(ctx context.Context) (done bool, err error) {
 			r.logf("carril corto: no aplica (%s); sigue el carril normal", why)
 		}
 		return false, nil
-	}
-	base, err := gitOutput(r.o.Repo, "rev-parse", "--verify", r.o.Target+"^{commit}")
-	if err != nil {
-		return false, fmt.Errorf("carril corto: rama destino %q: %w", r.o.Target, err)
 	}
 	id := unsafeBranch.ReplaceAllString(w.ID, "-")
 	branch := "bf-corto/" + id

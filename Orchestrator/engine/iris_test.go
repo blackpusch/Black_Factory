@@ -165,8 +165,8 @@ exec "$0" -test.run='^TestIrisHelperServer$' -- ` + irisHelperArg
 		if !strings.Contains(ce.Reason, "terminó antes") {
 			t.Fatalf("motivo inesperado: %q", ce.Reason)
 		}
-		if !strings.Contains(ce.Output, "boom-servidor") {
-			t.Fatalf("la salida no se conservó: %q", ce.Output)
+		if !strings.Contains(ce.ServerOutput, "boom-servidor") {
+			t.Fatalf("la salida no se conservó: %q", ce.ServerOutput)
 		}
 		if d := time.Since(start); d > 10*time.Second {
 			t.Fatalf("tardó %s: no detectó que el proceso terminó", d)
@@ -188,8 +188,8 @@ exec "$0" -test.run='^TestIrisHelperServer$' -- ` + irisHelperArg
 		if !strings.Contains(ce.Reason, "no respondió 200") {
 			t.Fatalf("motivo inesperado: %q", ce.Reason)
 		}
-		if !strings.Contains(ce.Output, "esperando") {
-			t.Fatalf("la salida no se conservó: %q", ce.Output)
+		if !strings.Contains(ce.ServerOutput, "esperando") {
+			t.Fatalf("la salida no se conservó: %q", ce.ServerOutput)
 		}
 	})
 
@@ -691,8 +691,8 @@ echo $! > child.pid.tmp && mv child.pid.tmp child.pid
 		if !strings.Contains(ce.Reason, "terminó antes") {
 			t.Fatalf("motivo inesperado: %q", ce.Reason)
 		}
-		if !strings.Contains(ce.Output, "boom-servidor") {
-			t.Fatalf("la salida no se conservó: %q", ce.Output)
+		if !strings.Contains(ce.ServerOutput, "boom-servidor") {
+			t.Fatalf("la salida no se conservó: %q", ce.ServerOutput)
 		}
 		// El hijo conserva la salida abierta: aun así se detecta enseguida
 		// que el principal terminó.
@@ -1770,7 +1770,7 @@ printf '{"contract":"iris-capture/1","surface":"%s","scale":1,"units":"screen_px
 		{name: "servidor-termina-antes", sc: scenario{screenFiles: []string{"src/**"}, screenName: "inicio", mode: "termina"},
 			screen: "inicio", reason: "terminó antes", wantRuns: 0,
 			checkFunc: func(t *testing.T, o outcome) {
-				if !strings.Contains(o.res.Message, "final de la salida (redactado):") || !strings.Contains(o.res.Message, "arranque fallido") {
+				if !strings.Contains(o.res.Message, irisServerTailTitle) || !strings.Contains(o.res.Message, "arranque fallido") {
 					t.Fatalf("el mensaje no lleva el final de la salida: %q", o.res.Message)
 				}
 				if strings.Contains(o.res.Message, irisFakeSecret()) || !strings.Contains(o.res.Message, "[REDACTED:G4:") {
@@ -2074,4 +2074,415 @@ func irisSortedKeys(m map[string]string) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// irisDiagHelperArg activa TestIrisDiagHelperServer; el argumento siguiente es
+// el modo.
+const irisDiagHelperArg = "iris-diag-helper"
+
+// TestIrisDiagHelperServer no es una prueba: es el servidor de muestra de las
+// pruebas de diagnóstico y de puerto. Modos: «error-ruta» (responde 200 en
+// /listo y, en cualquier otra ruta, escribe un error con un secreto y responde
+// 500), «ajeno» (otro proceso que responde 200 en /listo) y «propio» (intenta
+// ocupar el puerto y, si no puede, lo escribe y sale con 9).
+func TestIrisDiagHelperServer(t *testing.T) {
+	i := slices.Index(os.Args, irisDiagHelperArg)
+	if i < 0 {
+		t.Skip("solo se usa como servidor simulado de IRIS")
+	}
+	mode := ""
+	if i+1 < len(os.Args) {
+		mode = os.Args[i+1]
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/listo", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if mode == "error-ruta" {
+			fmt.Println("servidor: error al renderizar " + r.URL.Path + ": " + irisFakeSecret())
+			http.Error(w, "error", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("<h1>inicio</h1>"))
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:"+os.Getenv("IRIS_PORT"))
+	if err != nil {
+		fmt.Println(mode + ": no se pudo ocupar el puerto: " + err.Error())
+		os.Exit(9)
+	}
+	fmt.Println(mode + " escuchando")
+	if mode == "ajeno" {
+		// Por si nadie lo detiene: no queda suelto más de un minuto.
+		time.AfterFunc(time.Minute, func() { os.Exit(0) })
+	}
+	_ = http.Serve(ln, mux)
+	os.Exit(0)
+}
+
+// TestIrisFetchHelper no es una prueba: es el programa de captura simulado de
+// TestIrisCaptureFailureTails (lo lanza irisPython con los argumentos de
+// irisCaptureScreen). Pide la url al servidor y sale con 1 escribiendo un
+// error con un secreto; con --surface larga escribe antes mucha salida.
+func TestIrisFetchHelper(t *testing.T) {
+	if !slices.Contains(os.Args, "--surface") {
+		t.Skip("solo se usa como programa de captura simulado de IRIS")
+	}
+	url, surface := "", ""
+	for i, a := range os.Args {
+		if url == "" && strings.HasPrefix(a, "http://") {
+			url = a
+		}
+		if a == "--surface" && i+1 < len(os.Args) {
+			surface = os.Args[i+1]
+		}
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	code := 0
+	resp, err := client.Get(url)
+	if err == nil {
+		code = resp.StatusCode
+		resp.Body.Close()
+	}
+	if surface == "larga" {
+		fmt.Print(strings.Repeat("ruido del programa de captura\n", 10000))
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "programa: no se pudo pedir %s: %v %s\n", url, err, irisFakeSecret())
+	} else {
+		fmt.Fprintf(os.Stderr, "programa: el servidor respondió HTTP %d %s\n", code, irisFakeSecret())
+	}
+	os.Exit(1)
+}
+
+// irisNewCleanRepo crea un repositorio limpio con un commit y devuelve su HEAD.
+func irisNewCleanRepo(t *testing.T) (repo, head string) {
+	t.Helper()
+	repo = t.TempDir()
+	git(t, repo, "init", "-q", "-b", "main")
+	git(t, repo, "config", "user.email", "t@t")
+	git(t, repo, "config", "user.name", "t")
+	git(t, repo, "config", "commit.gpgsign", "false")
+	if err := os.MkdirAll(filepath.Join(repo, "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "web", "index.html"), []byte("<h1>inicio</h1>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "inicial")
+	return repo, git(t, repo, "rev-parse", "HEAD")
+}
+
+// irisMessageSections parte un mensaje de irisFailureMessage en la parte del
+// programa de captura y la del servidor de muestra ("" si falta el título).
+func irisMessageSections(msg string) (program, server string) {
+	pi := strings.Index(msg, irisProgramTailTitle)
+	si := strings.Index(msg, irisServerTailTitle)
+	if si >= 0 {
+		server = msg[si+len(irisServerTailTitle):]
+	}
+	if pi >= 0 {
+		end := len(msg)
+		if si > pi {
+			end = si
+		}
+		program = msg[pi+len(irisProgramTailTitle) : end]
+	}
+	return program, server
+}
+
+// Las dos partes del mensaje: cada una con su título, su propio límite y
+// redactada; el título se omite si la parte está vacía.
+func TestIrisFailureMessageSections(t *testing.T) {
+	secret := irisFakeSecret()
+	t.Run("dos-partes", func(t *testing.T) {
+		ce := &irisCaptureError{Screen: "inicio", Reason: "el programa de captura salió con código 1",
+			Output:       strings.Repeat("linea del programa\n", 6000) + "FIN-PROGRAMA " + secret,
+			ServerOutput: "FIN-SERVIDOR " + secret}
+		msg := irisFailureMessage(ce)
+		if strings.Contains(msg, secret) {
+			t.Fatalf("el mensaje no pasó por RedactAllG4: %q", msg)
+		}
+		if strings.Contains(ce.Error(), "FIN-") {
+			t.Fatalf("Error() no debe llevar la salida: %q", ce.Error())
+		}
+		program, server := irisMessageSections(msg)
+		if !strings.Contains(program, "FIN-PROGRAMA") || !strings.Contains(program, "[REDACTED:G4:") {
+			t.Fatalf("parte del programa: %q", program)
+		}
+		if !strings.Contains(server, "FIN-SERVIDOR") || !strings.Contains(server, "[REDACTED:G4:") {
+			t.Fatalf("parte del servidor: %q", server)
+		}
+		if len(program) > irisMessageTailLimit+16 {
+			t.Fatalf("la parte del programa tiene %d bytes, por encima de su límite", len(program))
+		}
+	})
+	t.Run("sin-titulo-si-vacia", func(t *testing.T) {
+		msg := irisFailureMessage(&irisCaptureError{Screen: "inicio", Reason: "x", ServerOutput: "solo servidor"})
+		if strings.Contains(msg, irisProgramTailTitle) || !strings.Contains(msg, irisServerTailTitle) {
+			t.Fatalf("mensaje: %q", msg)
+		}
+		msg = irisFailureMessage(&irisCaptureError{Screen: "inicio", Reason: "x", Output: "solo programa", ServerOutput: " \n"})
+		if !strings.Contains(msg, irisProgramTailTitle) || strings.Contains(msg, irisServerTailTitle) {
+			t.Fatalf("mensaje: %q", msg)
+		}
+		msg = irisFailureMessage(&irisCaptureError{Screen: "inicio", Reason: "x"})
+		if msg != "IRIS: no se pudo capturar la pantalla inicio: x" {
+			t.Fatalf("mensaje: %q", msg)
+		}
+	})
+}
+
+// (a) y (b): el servidor escribe un error al recibir la ruta y el programa de
+// captura sale con 1; el mensaje lleva los dos finales con título y
+// redactados, y una salida muy larga del programa no oculta la del servidor.
+func TestIrisCaptureFailureTails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("el worktree de prueba usa git y procesos POSIX")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPoll, oldPy, oldScript, oldSettle := irisReadyPollInterval, irisPython, irisScript, irisSettleDelay
+	t.Cleanup(func() {
+		irisReadyPollInterval, irisPython, irisScript, irisSettleDelay = oldPoll, oldPy, oldScript, oldSettle
+	})
+	irisReadyPollInterval = 50 * time.Millisecond
+	irisSettleDelay = 100 * time.Millisecond
+	irisPython = func() string { return exe }
+	irisScript = func(string) string { return "-test.run=^TestIrisFetchHelper$" }
+	cfg := bfcore.IrisConfig{
+		Server:              []string{exe, "-test.run=^TestIrisDiagHelperServer$", "--", irisDiagHelperArg, "error-ruta"},
+		Ready:               "/listo",
+		StartTimeoutSeconds: 20,
+	}
+	secret := irisFakeSecret()
+
+	for _, surface := range []string{"rota", "larga"} {
+		t.Run(surface, func(t *testing.T) {
+			repo, head := irisNewCleanRepo(t)
+			taskDir := t.TempDir()
+			screens := []bfcore.IrisScreen{{Name: surface, Path: "/pagina", Files: []string{"web/**"}}}
+			_, _, _, err := irisCaptureWithServer(context.Background(), t.TempDir(), "demo", repo, taskDir, head, cfg, screens)
+			var ce *irisCaptureError
+			if !errors.As(err, &ce) {
+				t.Fatalf("error de tipo %T, se esperaba *irisCaptureError: %v", err, err)
+			}
+			if !strings.Contains(ce.Reason, "código 1") {
+				t.Fatalf("motivo inesperado: %q", ce.Reason)
+			}
+			msg := irisFailureMessage(err)
+			if !strings.HasPrefix(msg, "IRIS: no se pudo capturar la pantalla "+surface+": ") {
+				t.Fatalf("mensaje sin el prefijo literal: %q", msg)
+			}
+			if strings.Contains(msg, secret) {
+				t.Fatalf("el mensaje no pasó por RedactAllG4: %q", msg)
+			}
+			program, server := irisMessageSections(msg)
+			if !strings.Contains(program, "programa: el servidor respondió HTTP 500") || !strings.Contains(program, "[REDACTED:G4:") {
+				t.Fatalf("falta el final del programa con su título, redactado: %q", msg)
+			}
+			if !strings.Contains(server, "servidor: error al renderizar /pagina") || !strings.Contains(server, "[REDACTED:G4:") {
+				t.Fatalf("falta el final del servidor con su título, redactado: %q", msg)
+			}
+			if strings.Index(msg, irisProgramTailTitle) > strings.Index(msg, irisServerTailTitle) {
+				t.Fatalf("orden de las partes inesperado: %q", msg)
+			}
+			if surface == "larga" {
+				if len(ce.Output) < irisOutputLimit || !strings.Contains(program, "…") {
+					t.Fatalf("la salida del programa debía ser muy larga y recortarse (%d bytes)", len(ce.Output))
+				}
+				if strings.Contains(ce.ServerOutput, "ruido del programa") {
+					t.Fatal("la salida del programa se mezcló con la del servidor")
+				}
+			}
+			if m, _ := filepath.Glob(filepath.Join(taskDir, irisTmpPattern)); len(m) != 0 {
+				t.Fatalf("quedaron carpetas temporales: %v", m)
+			}
+		})
+	}
+}
+
+// (c): el puerto se comprueba antes de arrancar y el 200 solo vale si el
+// servidor propio sigue vivo tras una espera breve.
+func TestIrisServerPortChecks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("el servidor simulado usa sh")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPoll, oldPick, oldSettle := irisReadyPollInterval, irisPickPort, irisSettleDelay
+	t.Cleanup(func() { irisReadyPollInterval, irisPickPort, irisSettleDelay = oldPoll, oldPick, oldSettle })
+	irisReadyPollInterval = 50 * time.Millisecond
+
+	// Otro proceso (aquí, la propia prueba) responde 200 en un puerto.
+	foreign, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { foreign.Close() })
+	go func() {
+		_ = http.Serve(foreign, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) }))
+	}()
+	busy := foreign.Addr().(*net.TCPAddr).Port
+	helper := `exec "$0" -test.run='^TestIrisHelperServer$' -- ` + irisHelperArg
+	cfgFor := func(server ...string) bfcore.IrisConfig {
+		return bfcore.IrisConfig{Server: server, Ready: "/listo", StartTimeoutSeconds: 20}
+	}
+
+	t.Run("ocupado-en-los-cinco", func(t *testing.T) {
+		irisSettleDelay = oldSettle
+		calls := 0
+		irisPickPort = func() (int, error) { calls++; return busy, nil }
+		marker := filepath.Join(t.TempDir(), "arrancado")
+		srv, err := irisStartServer(context.Background(), t.TempDir(), cfgFor("sh", "-c", `touch "$1"; `+helper, exe, marker), "inicio")
+		if err == nil {
+			srv.stop()
+			t.Fatal("con el puerto ocupado la captura debía fallar")
+		}
+		var ce *irisCaptureError
+		if !errors.As(err, &ce) || !strings.Contains(ce.Reason, "puerto libre") || !strings.Contains(ce.Reason, strconv.Itoa(busy)) {
+			t.Fatalf("error inesperado: %v", err)
+		}
+		if calls != irisPortAttempts {
+			t.Fatalf("se probaron %d puertos, se esperaban %d", calls, irisPortAttempts)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("el servidor no debía arrancar: %v", err)
+		}
+	})
+
+	t.Run("ocupado-y-despues-libre", func(t *testing.T) {
+		irisSettleDelay = oldSettle
+		free, err := irisFreePort()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ports := []int{busy, busy, free}
+		calls := 0
+		irisPickPort = func() (int, error) { p := ports[calls]; calls++; return p, nil }
+		srv, err := irisStartServer(context.Background(), t.TempDir(), cfgFor("sh", "-c", helper, exe), "inicio")
+		if err != nil {
+			t.Fatalf("arranque: %v", err)
+		}
+		defer srv.stop()
+		if srv.port != free || calls != 3 {
+			t.Fatalf("puerto %d tras %d intentos, se esperaba %d tras 3", srv.port, calls, free)
+		}
+	})
+
+	t.Run("ajeno-responde-y-propio-termina", func(t *testing.T) {
+		irisPickPort = oldPick
+		irisSettleDelay = 5 * time.Second
+		// Otro proceso ocupa el puerto después de la comprobación previa y
+		// responde 200; el principal no puede ocuparlo y termina.
+		script := `"$0" -test.run='^TestIrisDiagHelperServer$' -- ` + irisDiagHelperArg + ` ajeno &
+sleep 2
+exec "$0" -test.run='^TestIrisDiagHelperServer$' -- ` + irisDiagHelperArg + ` propio`
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		srv, err := irisStartServer(ctx, t.TempDir(), cfgFor("sh", "-c", script, exe), "inicio")
+		if err == nil {
+			srv.stop()
+			t.Fatal("un 200 de otro proceso no debe darse por bueno")
+		}
+		var ce *irisCaptureError
+		if !errors.As(err, &ce) || !strings.Contains(ce.Reason, "terminó") {
+			t.Fatalf("error inesperado: %v", err)
+		}
+		if strings.Contains(ce.Reason, irisServerExitedReason) && !strings.Contains(ce.ServerOutput, "no se pudo ocupar el puerto") {
+			t.Fatalf("la salida del servidor no se conservó: %q", ce.ServerOutput)
+		}
+	})
+}
+
+// (d): el servidor termina entre dos pantallas: la captura falla con «el
+// servidor de muestra terminó» y nada se promueve a <tarea>/iris.
+func TestIrisServerExitsBetweenScreens(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("el servidor y el programa de captura simulados usan sh")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPoll, oldPy, oldScript, oldSettle := irisReadyPollInterval, irisPython, irisScript, irisSettleDelay
+	t.Cleanup(func() {
+		irisReadyPollInterval, irisPython, irisScript, irisSettleDelay = oldPoll, oldPy, oldScript, oldSettle
+	})
+	irisReadyPollInterval = 50 * time.Millisecond
+	irisSettleDelay = 100 * time.Millisecond
+
+	scripts := t.TempDir()
+	pidFile := filepath.Join(scripts, "servidor.pid")
+	logPath := filepath.Join(scripts, "capturas.log")
+	// La primera captura termina bien y mata al principal del servidor; espera
+	// a que el proceso desaparezca antes de salir.
+	capture := `out="$2"; surface=""; prev=""
+for a in "$@"; do
+  if [ "$prev" = "--surface" ]; then surface="$a"; fi
+  prev="$a"
+done
+echo "$surface" >> 'LOG'
+mkdir "$out" || exit 1
+printf '\211PNG\r\n\032\n%s' "$surface" > "$out/screen.png"
+printf '{"nodes":[]}' > "$out/tree.json"
+printf '{"surface":"%s"}' "$surface" > "$out/meta.json"
+if [ "$surface" = "primera" ]; then
+  pid=$(cat 'PIDFILE')
+  kill "$pid"
+  i=0
+  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+fi
+exit 0
+`
+	capture = strings.NewReplacer("LOG", logPath, "PIDFILE", pidFile).Replace(capture)
+	scriptPath := filepath.Join(scripts, "captura.sh")
+	if err := os.WriteFile(scriptPath, []byte(capture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	irisPython = func() string { return "sh" }
+	irisScript = func(string) string { return scriptPath }
+
+	repo, head := irisNewCleanRepo(t)
+	taskDir := t.TempDir()
+	cfg := bfcore.IrisConfig{
+		Server:              []string{"sh", "-c", `echo $$ > "$1"; exec "$0" -test.run='^TestIrisHelperServer$' -- ` + irisHelperArg, exe, pidFile},
+		Ready:               "/listo",
+		StartTimeoutSeconds: 20,
+	}
+	screens := []bfcore.IrisScreen{
+		{Name: "primera", Path: "/", Files: []string{"web/**"}},
+		{Name: "segunda", Path: "/", Files: []string{"web/**"}},
+	}
+	tmp, _, hashes, err := irisCaptureWithServer(context.Background(), scripts, "demo", repo, taskDir, head, cfg, screens)
+	if err == nil {
+		t.Fatalf("la captura debía fallar: el servidor terminó entre dos pantallas (tmp=%s)", tmp)
+	}
+	var ce *irisCaptureError
+	if !errors.As(err, &ce) || !strings.Contains(ce.Reason, irisServerExitedReason) {
+		t.Fatalf("error inesperado: %v", err)
+	}
+	if ce.Screen != "primera" && ce.Screen != "segunda" {
+		t.Fatalf("pantalla %q", ce.Screen)
+	}
+	if !strings.Contains(irisFailureMessage(err), irisServerExitedReason) {
+		t.Fatalf("mensaje sin el motivo: %q", irisFailureMessage(err))
+	}
+	if tmp != "" || len(hashes) != 0 {
+		t.Fatalf("no debe devolverse nada que promover: tmp=%q huellas=%+v", tmp, hashes)
+	}
+	if m, _ := filepath.Glob(filepath.Join(taskDir, irisTmpPattern)); len(m) != 0 {
+		t.Fatalf("quedaron carpetas temporales: %v", m)
+	}
+	for _, name := range []string{irisDirName, reviewers.IrisManifestFile} {
+		if _, err := os.Lstat(filepath.Join(taskDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("no debía promoverse nada (%s): %v", name, err)
+		}
+	}
+	if runs := strings.Fields(string(irisMustRead(t, logPath))); len(runs) == 0 || runs[0] != "primera" {
+		t.Fatalf("capturas ejecutadas: %v", runs)
+	}
 }

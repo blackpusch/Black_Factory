@@ -64,12 +64,15 @@ const irisTmpPattern = ".iris-tmp-*"
 var irisPNGSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 
 // irisCaptureError es el error de una captura de IRIS. Output guarda el final
-// de la salida del servidor de muestra sin redactar: quien lo muestre debe
-// pasarlo antes por RedactAllG4.
+// de la salida del programa de captura y ServerOutput el final de la salida del
+// servidor de muestra, cada uno en su propio búfer y sin redactar: quien los
+// muestre debe pasarlos antes por RedactAllG4 (irisFailureMessage lo hace).
+// Error() nunca incluye ninguna de las dos salidas.
 type irisCaptureError struct {
-	Screen string
-	Reason string
-	Output string
+	Screen       string
+	Reason       string
+	Output       string
+	ServerOutput string
 }
 
 func (e *irisCaptureError) Error() string {
@@ -148,6 +151,22 @@ func (s *irisServer) exited() bool {
 	}
 }
 
+// irisServerExitedReason es el motivo con el que falla una captura cuando el
+// proceso principal del servidor de muestra terminó.
+const irisServerExitedReason = "el servidor de muestra terminó"
+
+// exitedReason devuelve irisServerExitedReason con el resultado del proceso
+// si el principal ya terminó, o "" si sigue vivo.
+func (s *irisServer) exitedReason() string {
+	if !s.exited() {
+		return ""
+	}
+	if s.waitErr != nil {
+		return fmt.Sprintf("%s (%v)", irisServerExitedReason, s.waitErr)
+	}
+	return irisServerExitedReason + " (salió con código 0)"
+}
+
 // killGroup termina el grupo de procesos entero del servidor llamando
 // directamente a cmd.Cancel, la función que fija commandContext para cada
 // sistema (proc_unix.go / proc_windows.go). exec.Cmd solo llama a Cancel si el
@@ -210,6 +229,52 @@ func irisFreePort() (int, error) {
 	return addr.Port, nil
 }
 
+// irisPortAttempts es el máximo de puertos que se prueban antes de arrancar el
+// servidor de muestra.
+const irisPortAttempts = 5
+
+// Variables del paquete que las pruebas pueden ajustar.
+var (
+	// irisPickPort elige un puerto candidato de 127.0.0.1.
+	irisPickPort = irisFreePort
+	// irisPortProbeTimeout es la espera máxima al comprobar si alguien
+	// responde en un puerto.
+	irisPortProbeTimeout = 500 * time.Millisecond
+	// irisSettleDelay es la espera breve, tras el primer 200, antes de volver a
+	// comprobar que el proceso principal sigue vivo (detecta un servidor que no
+	// pudo ocupar el puerto porque otro proceso lo tomó antes).
+	irisSettleDelay = 500 * time.Millisecond
+)
+
+// irisPortInUse indica si alguien acepta conexiones en 127.0.0.1:port.
+func irisPortInUse(port int) bool {
+	d := net.Dialer{Timeout: irisPortProbeTimeout}
+	conn, err := d.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// irisChoosePort elige un puerto de 127.0.0.1 en el que nadie responda; prueba
+// hasta irisPortAttempts candidatos y después falla.
+func irisChoosePort() (int, error) {
+	var busy []string
+	for i := 0; i < irisPortAttempts; i++ {
+		port, err := irisPickPort()
+		if err != nil {
+			return 0, fmt.Errorf("no se pudo elegir un puerto libre de 127.0.0.1: %v", err)
+		}
+		if !irisPortInUse(port) {
+			return port, nil
+		}
+		busy = append(busy, strconv.Itoa(port))
+	}
+	return 0, fmt.Errorf("no se encontró un puerto libre de 127.0.0.1 en %d intentos: otro proceso responde en %s",
+		irisPortAttempts, strings.Join(busy, ", "))
+}
+
 // irisServerEnv es SanitizedEnv(os.Environ()) más IRIS_PORT (sustituye
 // cualquier IRIS_PORT heredado).
 func irisServerEnv(port int) []string {
@@ -225,23 +290,29 @@ func irisServerEnv(port int) []string {
 }
 
 // irisStartServer arranca cfg.Server en worktree con un puerto libre de
-// 127.0.0.1 (en IRIS_PORT) y espera a que http://127.0.0.1:PORT+cfg.Ready
-// responda 200 antes de cfg.StartTimeoutSeconds. Falla con *irisCaptureError
-// (a nombre de screen) si el servidor no arranca, termina antes o no responde
-// a tiempo; en ese caso el servidor y su grupo ya están detenidos. Si tiene
+// 127.0.0.1 (en IRIS_PORT; antes se comprueba que nadie responda en él, con
+// hasta irisPortAttempts candidatos) y espera a que
+// http://127.0.0.1:PORT+cfg.Ready responda 200 antes de
+// cfg.StartTimeoutSeconds. Tras el primer 200 comprueba que el principal siga
+// vivo, espera irisSettleDelay y lo vuelve a comprobar. Falla con
+// *irisCaptureError (a nombre de screen, con la salida del servidor en
+// ServerOutput) si no hay puerto libre, el servidor no arranca, termina o no
+// responde a tiempo; en ese caso el servidor y su grupo ya están detenidos. Si tiene
 // éxito, el llamador debe hacer `defer s.stop()` en cuanto lo recibe. Si se
 // cancela ctx, el grupo entero se mata aunque el principal ya haya terminado.
 func irisStartServer(ctx context.Context, worktree string, cfg bfcore.IrisConfig, screen string) (*irisServer, error) {
 	out := newIrisTailBuffer(irisOutputLimit)
 	fail := func(reason string) error {
-		return &irisCaptureError{Screen: screen, Reason: reason, Output: out.String()}
+		return &irisCaptureError{Screen: screen, Reason: reason, ServerOutput: out.String()}
 	}
 	if len(cfg.Server) == 0 || strings.TrimSpace(cfg.Server[0]) == "" {
 		return nil, fail("iris.server está vacío")
 	}
-	port, err := irisFreePort()
+	// Antes de arrancar, nadie debe responder en el puerto elegido: si no, el
+	// primer 200 podría venir de otro proceso.
+	port, err := irisChoosePort()
 	if err != nil {
-		return nil, fail("no se pudo elegir un puerto libre de 127.0.0.1: " + err.Error())
+		return nil, fail(err.Error())
 	}
 
 	// La salida va a un pipe propio (un *os.File), no a un io.Writer: así
@@ -305,6 +376,28 @@ func irisStartServer(ctx context.Context, worktree string, cfg bfcore.IrisConfig
 	if err := s.waitReady(ctx, cfg.Ready, timeout); err != nil {
 		s.stop() // antes de leer la salida, para conservarla entera
 		return nil, fail(err.Error())
+	}
+	// El 200 solo vale si el principal sigue vivo, ahora y tras una espera
+	// breve: un servidor que no pudo ocupar el puerto (porque otro proceso lo
+	// tomó antes) termina poco después de que ese otro proceso responda.
+	if reason := s.exitedReason(); reason != "" {
+		s.stop()
+		return nil, fail(reason + " tras el primer 200 de " + cfg.Ready)
+	}
+	settle := time.NewTimer(irisSettleDelay)
+	select {
+	case <-s.done:
+	case <-ctx.Done():
+	case <-settle.C:
+	}
+	settle.Stop()
+	if ctx.Err() != nil {
+		s.stop()
+		return nil, fail(fmt.Sprintf("espera de %s cancelada: %v", cfg.Ready, ctx.Err()))
+	}
+	if reason := s.exitedReason(); reason != "" {
+		s.stop()
+		return nil, fail(reason + " poco después del primer 200 de " + cfg.Ready + " (¿otro proceso ocupó el puerto?)")
 	}
 	ok = true
 	return s, nil
@@ -381,8 +474,23 @@ func (s *irisServer) waitReady(ctx context.Context, ready string, timeout time.D
 // Si alguna falla, borra la carpeta temporal (nunca una captura terminada en
 // <tarea>/iris) y devuelve el *irisCaptureError de esa pantalla.
 func irisCaptureScreens(ctx context.Context, factoryRoot, project, taskDir, baseURL string, screens []bfcore.IrisScreen) (string, []reviewers.IrisManifestScreen, error) {
+	return irisCaptureScreensWhile(ctx, factoryRoot, project, taskDir, baseURL, screens, nil)
+}
+
+// irisCaptureScreensWhile es irisCaptureScreens comprobando, antes y después
+// de cada pantalla, que el servidor siga vivo: serverGone (si no es nil)
+// devuelve un motivo no vacío cuando el proceso principal ya terminó. En ese
+// caso la captura falla con ese motivo, se borra la carpeta temporal y no se
+// devuelve nada que promover.
+func irisCaptureScreensWhile(ctx context.Context, factoryRoot, project, taskDir, baseURL string, screens []bfcore.IrisScreen, serverGone func() string) (string, []reviewers.IrisManifestScreen, error) {
 	if len(screens) == 0 {
 		return "", nil, errors.New("IRIS: no hay pantallas que capturar")
+	}
+	gone := func() string {
+		if serverGone == nil {
+			return ""
+		}
+		return serverGone()
 	}
 	tmp, err := os.MkdirTemp(taskDir, irisTmpPattern)
 	if err != nil {
@@ -390,10 +498,22 @@ func irisCaptureScreens(ctx context.Context, factoryRoot, project, taskDir, base
 	}
 	hashes := make([]reviewers.IrisManifestScreen, 0, len(screens))
 	for _, sc := range screens {
+		if reason := gone(); reason != "" {
+			_ = os.RemoveAll(tmp)
+			return "", nil, &irisCaptureError{Screen: sc.Name, Reason: reason + " antes de capturar esta pantalla"}
+		}
 		h, err := irisCaptureScreen(ctx, factoryRoot, project, baseURL, tmp, sc)
 		if err != nil {
 			_ = os.RemoveAll(tmp)
+			var ce *irisCaptureError
+			if reason := gone(); reason != "" && errors.As(err, &ce) {
+				ce.Reason += "; además, " + reason
+			}
 			return "", nil, err
+		}
+		if reason := gone(); reason != "" {
+			_ = os.RemoveAll(tmp)
+			return "", nil, &irisCaptureError{Screen: sc.Name, Reason: reason + " durante la captura de esta pantalla"}
 		}
 		hashes = append(hashes, h)
 	}
@@ -589,7 +709,7 @@ func irisCaptureWithServer(ctx context.Context, factoryRoot, project, worktree, 
 	}
 	tmp, hashes, capErr := func() (string, []reviewers.IrisManifestScreen, error) {
 		defer srv.stop()
-		return irisCaptureScreens(ctx, factoryRoot, project, taskDir, srv.baseURL(), screens)
+		return irisCaptureScreensWhile(ctx, factoryRoot, project, taskDir, srv.baseURL(), screens, srv.exitedReason)
 	}()
 	srv.stop() // ya detenido; garantiza la salida completa antes de leerla
 
@@ -599,14 +719,17 @@ func irisCaptureWithServer(ctx context.Context, factoryRoot, project, worktree, 
 	_, after := irisCheckWorktree(cctx, worktree, head, "después de detener el servidor")
 	if capErr != nil {
 		var ce *irisCaptureError
-		if after != "" && errors.As(capErr, &ce) {
-			ce.Reason += "; además, " + after
+		if errors.As(capErr, &ce) {
+			if after != "" {
+				ce.Reason += "; además, " + after
+			}
+			ce.ServerOutput = srv.out.String()
 		}
 		return "", "", nil, capErr
 	}
 	if after != "" {
 		_ = os.RemoveAll(tmp) // solo la carpeta temporal de esta captura
-		return "", "", nil, &irisCaptureError{Screen: first, Reason: after, Output: srv.out.String()}
+		return "", "", nil, &irisCaptureError{Screen: first, Reason: after, ServerOutput: srv.out.String()}
 	}
 	return tmp, head, hashes, nil
 }
@@ -837,8 +960,9 @@ func irisChangedFiles(ctx context.Context, worktree, base string) ([]string, err
 //   - en otro caso captura con el servidor de muestra y promueve las capturas.
 //
 // Cada intento emite r.event("IRIS", "captura", ok|fallo|reutilizada, duración,
-// {pantallas: n}). Un fallo de captura es un *irisCaptureError (su Output sin
-// redactar: quien lo muestre debe pasarlo por RedactAllG4).
+// {pantallas: n}). Un fallo de captura es un *irisCaptureError (su Output y su
+// ServerOutput sin redactar: quien los muestre debe pasarlos por RedactAllG4,
+// como hace irisFailureMessage).
 func (r *run) irisCapture(ctx context.Context, taskDir string) (retErr error) {
 	start := irisClock()
 	screensN := 0
@@ -916,14 +1040,33 @@ func (r *run) irisCapture(ctx context.Context, taskDir string) (retErr error) {
 	return nil
 }
 
-// irisMessageTailLimit es el máximo de bytes del final de la salida que se
-// agrega al mensaje de un fallo de captura.
+// irisMessageTailLimit es el máximo de bytes del final de cada salida (la del
+// programa de captura y la del servidor de muestra, cada una con su propio
+// límite) que se agrega al mensaje de un fallo de captura.
 const irisMessageTailLimit = 4000
+
+// Títulos de las dos partes del mensaje de un fallo de captura.
+const (
+	irisProgramTailTitle = "final de la salida del programa de captura (redactado):"
+	irisServerTailTitle  = "final de la salida del servidor de muestra (redactado):"
+)
+
+// irisTailSection devuelve «\ntítulo\nfinal» con el final de out redactado y
+// limitado a irisMessageTailLimit, o "" (sin título) si out está vacío.
+func irisTailSection(title, out string) string {
+	tail := irisRedactedTail(out, irisMessageTailLimit)
+	if tail == "" {
+		return ""
+	}
+	return "\n" + title + "\n" + tail
+}
 
 // irisFailureMessage es el mensaje con el que una tarea queda incompleta por
 // IRIS: «IRIS: interfaz sin pantalla declarada: …» o «IRIS: no se pudo
-// capturar la pantalla X: motivo» seguido del final de la salida. Todo pasa
-// por RedactAllG4 (la salida del servidor puede contener secretos).
+// capturar la pantalla X: motivo» seguido de dos partes con título, el final
+// de la salida del programa de captura y el del servidor de muestra; cada una
+// tiene su propio límite y se omite (con su título) si está vacía. Todo pasa
+// por RedactAllG4 (las salidas pueden contener secretos).
 func irisFailureMessage(err error) string {
 	var ue *irisUnscreenedError
 	if errors.As(err, &ue) {
@@ -931,11 +1074,9 @@ func irisFailureMessage(err error) string {
 	}
 	var ce *irisCaptureError
 	if errors.As(err, &ce) {
-		msg := bfcore.RedactAllG4(ce.Error())
-		if tail := irisRedactedTail(ce.Output, irisMessageTailLimit); tail != "" {
-			msg += "\nfinal de la salida (redactado):\n" + tail
-		}
-		return msg
+		return bfcore.RedactAllG4(ce.Error()) +
+			irisTailSection(irisProgramTailTitle, ce.Output) +
+			irisTailSection(irisServerTailTitle, ce.ServerOutput)
 	}
 	msg := err.Error()
 	if !strings.HasPrefix(msg, "IRIS:") {

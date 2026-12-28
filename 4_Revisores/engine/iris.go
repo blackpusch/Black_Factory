@@ -117,6 +117,9 @@ var (
 	ErrIrisManifestScreen  = errors.New("IRIS: falta una pantalla en iris.json")
 	ErrIrisManifestHash    = errors.New("IRIS: la huella de una captura no coincide con iris.json")
 	ErrIrisManifestInvalid = errors.New("IRIS: iris.json inválido")
+	// ErrIrisManifestUnnamed: con pantallas exigidas, <tarea>/iris contiene una
+	// captura (carpeta o captura directa) que iris.json no nombra.
+	ErrIrisManifestUnnamed = errors.New("IRIS: hay una captura que iris.json no nombra")
 )
 
 var (
@@ -257,8 +260,13 @@ func ReadIrisManifest(taskDir string) (IrisManifest, error) {
 }
 
 // VerifyIrisManifest comprueba que <tarea>/iris.json exista, sea del commit
-// head, incluya cada pantalla de screens y que las huellas de sus archivos en
-// <tarea>/iris/<name>/ coincidan. Cada caso da un error distinto.
+// head e incluya cada pantalla de screens. Si screens no está vacío, además
+// comprueba las huellas de todas las pantallas de iris.json (no solo de las
+// exigidas) en <tarea>/iris/<name>/, y que <tarea>/iris no contenga ninguna
+// captura que iris.json no nombre: así todo lo que mide y muestra el paquete
+// está verificado. Cada caso da un error distinto (ErrIrisManifestMissing,
+// ErrIrisManifestCommit, ErrIrisManifestScreen, ErrIrisManifestHash,
+// ErrIrisManifestUnnamed). Sin pantallas exigidas no comprueba capturas.
 func VerifyIrisManifest(taskDir, head string, screens []bfcore.IrisScreen) (IrisManifest, error) {
 	m, err := ReadIrisManifest(taskDir)
 	if err != nil {
@@ -267,16 +275,21 @@ func VerifyIrisManifest(taskDir, head string, screens []bfcore.IrisScreen) (Iris
 	if m.Commit != head {
 		return IrisManifest{}, fmt.Errorf("%w: capturas de %s, HEAD %s", ErrIrisManifestCommit, short(m.Commit), short(head))
 	}
-	byName := make(map[string]IrisManifestScreen, len(m.Screens))
+	if len(screens) == 0 {
+		return m, nil
+	}
+	named := make(map[string]bool, len(m.Screens))
 	for _, s := range m.Screens {
-		byName[s.Name] = s
+		named[s.Name] = true
 	}
 	for _, s := range screens {
-		want, ok := byName[s.Name]
-		if !ok {
+		if !named[s.Name] {
 			return IrisManifest{}, fmt.Errorf("%w: %q", ErrIrisManifestScreen, s.Name)
 		}
-		got, err := IrisFileHashes(s.Name, filepath.Join(taskDir, "iris", s.Name))
+	}
+	root := filepath.Join(taskDir, "iris")
+	for _, want := range m.Screens {
+		got, err := IrisFileHashes(want.Name, filepath.Join(root, want.Name))
 		if err != nil {
 			return IrisManifest{}, fmt.Errorf("%w: %v", ErrIrisManifestHash, err)
 		}
@@ -286,8 +299,20 @@ func VerifyIrisManifest(taskDir, head string, screens []bfcore.IrisScreen) (Iris
 			{"meta.json", want.MetaJSON, got.MetaJSON},
 		} {
 			if f.want != f.got {
-				return IrisManifest{}, fmt.Errorf("%w: pantalla %q, %s", ErrIrisManifestHash, s.Name, f.file)
+				return IrisManifest{}, fmt.Errorf("%w: pantalla %q, %s", ErrIrisManifestHash, want.Name, f.file)
 			}
+		}
+	}
+	names, err := irisCaptureNames(root)
+	if err != nil {
+		return IrisManifest{}, fmt.Errorf("IRIS: %w", err)
+	}
+	for _, name := range names {
+		if !named[name] {
+			if name == "." {
+				return IrisManifest{}, fmt.Errorf("%w: captura directa en iris/", ErrIrisManifestUnnamed)
+			}
+			return IrisManifest{}, fmt.Errorf("%w: %q", ErrIrisManifestUnnamed, name)
 		}
 	}
 	return m, nil

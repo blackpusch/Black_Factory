@@ -587,6 +587,36 @@ func TestNormalizeIrisRejectsInvalidPathsAndNames(t *testing.T) {
 	}
 }
 
+// El nombre de pantalla empieza por letra o número: el programa de captura
+// tomaría "-inicio" por una opción.
+func TestIrisScreenNameStartsWithLetterOrDigit(t *testing.T) {
+	cfg := func(name string) IrisConfig {
+		return IrisConfig{
+			Server:  []string{"node", "demo/server.js"},
+			Ready:   "/salud",
+			Screens: []IrisScreen{{Name: name, Path: "/", Files: []string{"web/index.html"}}},
+		}
+	}
+	for _, name := range []string{"inicio-2", "2-inicio", "a", "0", "inicio-", strings.Repeat("a", 60)} {
+		if _, err := normalizeAndValidateIris(cfg(name)); err != nil {
+			t.Errorf("name %q debe aceptarse: %v", name, err)
+		}
+	}
+	for _, name := range []string{"-inicio", "-", "--", "-" + strings.Repeat("a", 59), "a" + strings.Repeat("b", 60)} {
+		c := cfg(name)
+		if _, err := normalizeAndValidateIris(c); err == nil {
+			t.Errorf("name %q debe rechazarse", name)
+		}
+		raw, err := json.Marshal(ProjectConfig{Iris: &c})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ParseProjectConfig(raw); err == nil {
+			t.Errorf("ParseProjectConfig debe rechazar name %q", name)
+		}
+	}
+}
+
 func TestNormalizeIrisServerAndNoScreen(t *testing.T) {
 	base := func() IrisConfig {
 		return IrisConfig{

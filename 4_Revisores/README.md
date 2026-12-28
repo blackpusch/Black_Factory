@@ -152,9 +152,16 @@ carril corto. Al generar el paquete, `compute`:
   genere a mano. Declara la pantalla o la exención en la rama base: la tarea
   usa la configuración de su commit base, así que hace falta una corrida nueva;
 - con pantallas exigidas, exige `<tarea>/iris.json` del HEAD revisado con cada
-  pantalla y las huellas SHA-256 de `screen.png`, `tree.json` y `meta.json`.
-  Falta el archivo, otro commit, una pantalla que falta o una huella distinta
-  dan error. Las capturas las hace el Orquestador; si falló, el mensaje fue
+  pantalla exigida, y comprueba las huellas SHA-256 de `screen.png`,
+  `tree.json` y `meta.json` de **todas** las pantallas de `iris.json` (también
+  las no exigidas). Además, `<tarea>/iris/` no puede tener ninguna captura
+  (carpeta o captura directa) que `iris.json` no nombre: todo lo que el
+  paquete mide y muestra queda verificado. Cada caso da su error, distinguible
+  con `errors.Is`: falta el archivo (`ErrIrisManifestMissing`), otro commit
+  (`ErrIrisManifestCommit`), una pantalla exigida que falta
+  (`ErrIrisManifestScreen`), una huella distinta o un archivo que falta
+  (`ErrIrisManifestHash`) y una captura no nombrada
+  (`ErrIrisManifestUnnamed`). Las capturas las hace el Orquestador; si falló, el mensaje fue
   `IRIS: no se pudo capturar la pantalla <name>: <motivo>`: corrige la causa y
   reanuda con `bf resume`;
 - guarda en `packet.json` `iris_commit` e `iris_exempt`, y en la sección IRIS
@@ -164,7 +171,8 @@ carril corto. Al generar el paquete, `compute`:
 Cada medición incluye `screen_sha256`: cambiar solo la imagen cambia el
 identificador del paquete y caducan los informes. Como `6_Filtro_de_Riesgo`
 recalcula con `Compute`, tampoco deja pasar esos casos. Sin pantallas exigidas,
-`<tarea>/iris/` se trata como arriba.
+`<tarea>/iris/` se trata como arriba: las capturas puestas a mano se miden sin
+`iris.json` y sin comprobar huellas ni nombres.
 
 El servidor de muestra que arranca el Orquestador escucha solo en `127.0.0.1`,
 en el puerto de `IRIS_PORT`, con datos inventados, sin base de datos real, sin

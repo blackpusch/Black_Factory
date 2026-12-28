@@ -87,7 +87,7 @@ func TestVerifyIrisManifest(t *testing.T) {
 	const head = "0123456789abcdef0123456789abcdef01234567"
 	const other = "fedcba9876543210fedcba9876543210fedcba98"
 	screens := []bfcore.IrisScreen{{Name: "inicio", Path: "/"}, {Name: "panel", Path: "/panel"}}
-	sentinels := []error{ErrIrisManifestMissing, ErrIrisManifestCommit, ErrIrisManifestScreen, ErrIrisManifestHash}
+	sentinels := []error{ErrIrisManifestMissing, ErrIrisManifestCommit, ErrIrisManifestScreen, ErrIrisManifestHash, ErrIrisManifestUnnamed}
 
 	setup := func(t *testing.T, names ...string) string {
 		t.Helper()
@@ -134,11 +134,12 @@ func TestVerifyIrisManifest(t *testing.T) {
 	}
 
 	cases := []struct {
-		name  string
-		task  func(t *testing.T) string
-		head  string
-		want  error
-		quote string
+		name     string
+		task     func(t *testing.T) string
+		head     string
+		required []bfcore.IrisScreen // pantallas exigidas; nil = screens
+		want     error
+		quote    string
 	}{
 		{name: "falta el archivo", head: head, want: ErrIrisManifestMissing, task: func(t *testing.T) string {
 			task := setup(t, "inicio", "panel")
@@ -166,10 +167,52 @@ func TestVerifyIrisManifest(t *testing.T) {
 			}
 			return task
 		}},
+		// Solo se exige inicio, pero panel está en iris.json: su huella también
+		// se comprueba, porque el paquete la mide y la muestra.
+		{name: "pantalla no exigida alterada", head: head, required: screens[:1], want: ErrIrisManifestHash, quote: `"panel", tree.json`, task: func(t *testing.T) string {
+			task := setup(t, "inicio", "panel")
+			path := filepath.Join(task, "iris", "panel", "tree.json")
+			if err := os.WriteFile(path, []byte(`{"contract":"iris-capture/1","nodes":[]}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return task
+		}},
+		{name: "pantalla no exigida sin archivos", head: head, required: screens[:1], want: ErrIrisManifestHash, quote: "panel", task: func(t *testing.T) string {
+			task := setup(t, "inicio", "panel")
+			if err := os.Remove(filepath.Join(task, "iris", "panel", "meta.json")); err != nil {
+				t.Fatal(err)
+			}
+			return task
+		}},
+		// Solo se exige inicio, iris.json solo la nombra y iris/panel existe.
+		{name: "carpeta no nombrada", head: head, required: screens[:1], want: ErrIrisManifestUnnamed, quote: `"panel"`, task: func(t *testing.T) string {
+			return setup(t, "inicio")
+		}},
+		{name: "carpeta extra no nombrada", head: head, want: ErrIrisManifestUnnamed, quote: `"extra"`, task: func(t *testing.T) string {
+			task := setup(t, "inicio", "panel")
+			writeIrisCapture(t, filepath.Join(task, "iris", "extra"))
+			return task
+		}},
+		{name: "carpeta vacía no nombrada", head: head, want: ErrIrisManifestUnnamed, quote: `"vacia"`, task: func(t *testing.T) string {
+			task := setup(t, "inicio", "panel")
+			if err := os.Mkdir(filepath.Join(task, "iris", "vacia"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return task
+		}},
+		{name: "captura directa no nombrada", head: head, want: ErrIrisManifestUnnamed, quote: "captura directa", task: func(t *testing.T) string {
+			task := setup(t, "inicio", "panel")
+			writeIrisCapture(t, filepath.Join(task, "iris"))
+			return task
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := VerifyIrisManifest(tc.task(t), tc.head, screens)
+			required := screens
+			if tc.required != nil {
+				required = tc.required
+			}
+			_, err := VerifyIrisManifest(tc.task(t), tc.head, required)
 			if err == nil {
 				t.Fatal("VerifyIrisManifest aceptó el manifiesto")
 			}
@@ -182,6 +225,22 @@ func TestVerifyIrisManifest(t *testing.T) {
 				t.Fatalf("error %q sin %q", err, tc.quote)
 			}
 		})
+	}
+
+	// Sin pantallas exigidas no se comprueban capturas, como antes: ni una
+	// alterada ni una carpeta que iris.json no nombra detienen nada.
+	loose := setup(t, "inicio")
+	writeIrisCapture(t, filepath.Join(loose, "iris", "extra"))
+	if err := os.WriteFile(filepath.Join(loose, "iris", "inicio", "tree.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, none := range [][]bfcore.IrisScreen{nil, {}} {
+		if m, err := VerifyIrisManifest(loose, head, none); err != nil || m.Commit != head {
+			t.Fatalf("sin pantallas exigidas: %+v, %v", m, err)
+		}
+	}
+	if _, err := VerifyIrisManifest(loose, other, nil); !errors.Is(err, ErrIrisManifestCommit) {
+		t.Fatalf("sin pantallas exigidas el commit se sigue comprobando: %v", err)
 	}
 
 	// Un manifiesto mal formado no se escribe.
@@ -547,6 +606,62 @@ func TestComputeIrisRequiresManifest(t *testing.T) {
 			}
 		})
 	}
+
+	// Huellas completas: con pantallas exigidas, una pantalla de iris.json no
+	// exigida y alterada, o una carpeta que iris.json no nombra, detienen el
+	// paquete aunque las exigidas estén bien.
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, task, head string)
+		want  error
+		quote string
+	}{
+		{name: "pantalla no exigida alterada", want: ErrIrisManifestHash, quote: `"panel", screen.png`,
+			setup: func(t *testing.T, task, head string) {
+				writeIrisTask(t, task, head, "inicio", "panel")
+				path := filepath.Join(task, "iris", "panel", "screen.png")
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data[len(data)-1] ^= 0x01
+				if err := os.WriteFile(path, data, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "carpeta no nombrada", want: ErrIrisManifestUnnamed, quote: `"panel"`,
+			setup: func(t *testing.T, task, head string) { writeIrisTask(t, task, head, "inicio") }},
+	} {
+		t.Run("solo inicio exigida: "+tc.name, func(t *testing.T) {
+			task, wt := fixtureWithBase(t, map[string]string{".blackfactory.json": irisBaseConfig},
+				map[string]string{"web/index.html": "<h1>inicio</h1>\n", "main.go": "package main\n"})
+			tc.setup(t, task, revParse(t, wt, "HEAD"))
+			vault := emptyVault(t)
+			_, err := Compute(task, vault, now)
+			if !errors.Is(err, tc.want) || !strings.HasPrefix(err.Error(), "IRIS: ") || !strings.Contains(err.Error(), tc.quote) {
+				t.Fatalf("Compute: %v; quiero %v con %q", err, tc.want, tc.quote)
+			}
+			if _, err := Packet(task, vault, now); !errors.Is(err, tc.want) {
+				t.Fatalf("Packet: %v; quiero %v", err, tc.want)
+			}
+			if _, err := os.Stat(filepath.Join(task, "review", "packet.json")); !os.IsNotExist(err) {
+				t.Fatalf("no debe escribirse un paquete: %v", err)
+			}
+		})
+	}
+
+	// Sin pantallas exigidas (con bloque iris), las capturas puestas a mano se
+	// siguen midiendo como hoy: sin iris.json y con carpetas que nada nombra.
+	t.Run("sin pantallas exigidas con capturas a mano", func(t *testing.T) {
+		task, _ := fixtureWithBase(t, map[string]string{".blackfactory.json": irisBaseConfig}, map[string]string{"main.go": "package main\n"})
+		for _, name := range []string{"a-mano", "otra"} {
+			writeIrisCapture(t, filepath.Join(task, "iris", name))
+		}
+		p, err := Packet(task, emptyVault(t), now)
+		if err != nil || p.IrisCommit != "" || len(p.Iris) != 2 || p.Iris[0].Name != "a-mano" || p.Iris[1].Name != "otra" {
+			t.Fatalf("capturas a mano sin pantallas exigidas: %+v, %v", p.Iris, err)
+		}
+	})
 
 	// Un cambio sin archivos de pantalla ni interfaz no exige iris.json.
 	t.Run("sin pantallas exigidas", func(t *testing.T) {
