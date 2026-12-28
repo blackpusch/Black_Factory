@@ -518,10 +518,18 @@ class Guardia:
         except Exception:  # noqa: BLE001 - la página pudo cerrarse entretanto
             pass
 
-    def comprobar(self) -> None:
+    def comprobar(self, al_abrir: bool = False) -> None:
+        """Error por una petición bloqueada o por la dirección final.
+
+        Con `al_abrir` (tras un fallo de page.goto), una página que sigue en
+        about:blank no llegó a navegar: no es una redirección y el error de la
+        apertura explica mejor lo ocurrido.
+        """
         if self.bloqueos:
             raise ErrorCaptura(self.bloqueos[0])
         if self.page is not None:
+            if al_abrir and self.page.url == "about:blank":
+                return
             comprobar_destino_final(self.opciones.url, self.page.url)
 
 
@@ -529,11 +537,44 @@ def _ms(limite: float) -> float:
     return max(1.0, (limite - time.monotonic()) * 1000.0)
 
 
+# El estilo se aplica con una hoja construida (CSSStyleSheet) que se añade a
+# las que ya tenga la página en document.adoptedStyleSheets, sin sustituirlas.
+# Así no hace falta desactivar la CSP de la página: una etiqueta <style> la
+# bloquearía una política como default-src 'none'. Devuelve "" si la hoja
+# quedó aplicada y, si no, el motivo.
+_APLICAR_ESTILO = """(css) => {
+  if (typeof CSSStyleSheet !== 'function' || !('adoptedStyleSheets' in document)) {
+    return 'el navegador no admite hojas construidas';
+  }
+  try {
+    const hoja = new CSSStyleSheet();
+    hoja.replaceSync(css);
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, hoja];
+    if (!Array.prototype.includes.call(document.adoptedStyleSheets, hoja)) {
+      return 'la hoja no quedó en document.adoptedStyleSheets';
+    }
+  } catch (e) {
+    return String((e && e.message) || e || 'error desconocido');
+  }
+  return '';
+}"""
+
+
 def preparar_pagina(page) -> None:
     """Transiciones quietas, cursor de texto oculto y fuentes cargadas. El
     movimiento reducido va en el contexto y las animaciones se detienen antes
-    de cada recogida."""
-    page.add_style_tag(content=_ESTILO_QUIETO)
+    de cada recogida.
+
+    Si el estilo no se puede aplicar, la captura falla: nunca se desactiva la
+    CSP de la página para conseguirlo.
+    """
+    fallo = page.evaluate(_APLICAR_ESTILO, _ESTILO_QUIETO)
+    if fallo != "":
+        motivo = (str(fallo).strip().splitlines() or ["sin motivo"])[0]
+        raise ErrorCaptura(
+            "no se pudo aplicar el estilo de captura con una hoja construida "
+            f"(CSSStyleSheet en document.adoptedStyleSheets): {motivo}; "
+            "la CSP de la página no se desactiva")
     page.evaluate(_FUENTES)
 
 
@@ -616,7 +657,6 @@ def capturar_con_navegador(opciones: Opciones) -> Resultado:
                 reduced_motion="reduce",
                 accept_downloads=False,
                 service_workers="block",
-                bypass_csp=True,
             )
             if opciones.storage_state:
                 ctx_opciones["storage_state"] = opciones.storage_state
@@ -632,7 +672,7 @@ def capturar_con_navegador(opciones: Opciones) -> Resultado:
             try:
                 respuesta = page.goto(opciones.url, wait_until="load", timeout=_ms(limite))
             except ErrorPW as e:
-                guardia.comprobar()
+                guardia.comprobar(al_abrir=True)
                 raise ErrorCaptura(f"no se pudo abrir {sin_parametros(opciones.url)}: "
                                    f"{_linea(e, opciones)}") from None
             guardia.comprobar()

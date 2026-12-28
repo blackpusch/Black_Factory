@@ -18,7 +18,8 @@
  *  - las cajas se recortan a la parte visible; el texto lleva la caja del
  *    texto y no la del bloque;
  *  - no se entra en botones, campos, svg ni iframes;
- *  - el valor de un campo nunca se copia; text se limita a maxTexto;
+ *  - el valor de un campo nunca se copia, tampoco a la etiqueta de un botón
+ *    que lo contiene; text se limita a maxTexto;
  *  - id es una ruta estable y única; parent es el ancestro emitido más
  *    cercano; order sigue el orden de pintado con z-index y contextos de
  *    apilamiento.
@@ -40,6 +41,9 @@
   const TIPOS_TEXTO = new Set(["", "text", "email", "password", "search", "tel", "url",
     "number", "date", "datetime-local", "month", "time", "week"]);
   const TIPOS_BOTON = new Set(["button", "submit", "reset", "image", "file", "color"]);
+  // Roles ARIA de campo: lo que se escribe o elige en ellos es un valor.
+  const ROLES_CAMPO = new Set(["textbox", "combobox", "listbox", "searchbox", "spinbutton"]);
+  const rolAria = (el) => (el.getAttribute("role") || "").trim().toLowerCase();
   const REEMPLAZADOS = new Set(["img", "video", "canvas", "iframe", "embed", "object",
     "input", "button", "textarea", "select", "progress", "meter", "svg"]);
 
@@ -204,11 +208,13 @@
   // -- roles --------------------------------------------------------------
 
   // Devuelve {role, hoja} si el elemento tiene un rol propio, o null.
+  // Los campos (input que no es botón nativo, textarea, select y editables)
+  // se clasifican antes de mirar role="button": manda lo que permite
+  // escribir o elegir, no la etiqueta ARIA.
   const rolPropio = (el, cs) => {
     const n = nombre(el);
     const aria = (el.getAttribute("role") || "").toLowerCase();
     if (esSVG(el)) return { role: "graphic", hoja: true };
-    if (n === "button" || aria === "button") return { role: "button", hoja: true };
     if (n === "input") {
       const t = tipoInput(el);
       if (TIPOS_BOTON.has(t)) return { role: "button", hoja: true };
@@ -221,9 +227,8 @@
     if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) {
       return { role: "textbox", hoja: true };
     }
-    if (aria === "textbox" || aria === "combobox" || aria === "listbox" || aria === "searchbox") {
-      return { role: "textbox", hoja: true };
-    }
+    if (n === "button" || aria === "button") return { role: "button", hoja: true };
+    if (ROLES_CAMPO.has(aria)) return { role: "textbox", hoja: true };
     if (n === "img" || n === "video" || aria === "img") return { role: "image", hoja: true };
     if (["canvas", "iframe", "embed", "object"].includes(n)) return { role: "graphic", hoja: true };
     if (n === "progress" || n === "meter" || aria === "progressbar" || aria === "meter") {
@@ -252,13 +257,70 @@
     return false;
   };
 
+  // ¿Es un campo (algo que permite escribir o elegir)? Ante la duda, sí:
+  // también cuenta un contenteditable aunque el navegador no lo haga editable,
+  // y un elemento con un rol ARIA de campo (textbox, combobox, listbox,
+  // searchbox, spinbutton) en cualquiera de los valores de su atributo role.
+  const conRolDeCampo = (e) => rolAria(e).split(/\s+/).some((r) => ROLES_CAMPO.has(r));
+  const esCampo = (e) => {
+    const n = nombre(e);
+    if (n === "input") return !TIPOS_BOTON.has(tipoInput(e));
+    if (n === "textarea" || n === "select" || e.isContentEditable) return true;
+    if (conRolDeCampo(e)) return true;
+    const ce = e.getAttribute("contenteditable");
+    return ce !== null && ce.toLowerCase() !== "false";
+  };
+
+  const tieneCampo = (el) => {
+    for (const e of el.querySelectorAll("*")) {
+      if (esCampo(e)) return true;
+    }
+    return false;
+  };
+
+  // Texto visible del botón que está fuera de los campos descendientes, a
+  // cualquier profundidad. No se entra en ningún campo.
+  const textoFueraDeCampos = (el) => {
+    const partes = [];
+    const rango = document.createRange();
+    const recorrer = (nodo) => {
+      for (const h of nodo.childNodes) {
+        if (h.nodeType === 3) {
+          if (!/\S/.test(h.nodeValue)) continue;
+          const p = h.parentElement;
+          if (!p || estilo(p).visibility !== "visible") continue;
+          rango.selectNodeContents(h);
+          let conCaja = false;
+          for (const r of rango.getClientRects()) {
+            if (r.width > 0 && r.height > 0) { conCaja = true; break; }
+          }
+          if (conCaja) partes.push(h.nodeValue);
+        } else if (h.nodeType === 1) {
+          if (esCampo(h) || IGNORADAS.has(nombre(h))) continue;
+          recorrer(h);
+        }
+      }
+    };
+    recorrer(el);
+    return colapsar(partes.join(" "));
+  };
+
+  // Ante la duda, no se copia texto: un campo nunca aporta su valor.
   const textoDeBoton = (el) => {
-    if (nombre(el) === "input") {
+    const n = nombre(el);
+    if (n === "input") {
       const t = tipoInput(el);
       if (t === "image") return el.getAttribute("alt") || "";
       if (t === "file" || t === "color") return el.getAttribute("aria-label") || "";
-      return el.value || "";  // etiqueta del botón, no un valor escrito
+      if (t === "button" || t === "submit" || t === "reset") {
+        return el.value || "";  // etiqueta del botón, no un valor escrito
+      }
+      return "";
     }
+    if (n === "textarea" || n === "select" || el.isContentEditable || conRolDeCampo(el)) return "";
+    // Con un campo dentro, solo el texto de fuera o, si no hay, el aria-label.
+    if (tieneCampo(el)) return textoFueraDeCampos(el) || el.getAttribute("aria-label") || "";
+    // Sin campos dentro, el mismo texto de siempre.
     return el.innerText || el.textContent || el.getAttribute("aria-label") || "";
   };
 

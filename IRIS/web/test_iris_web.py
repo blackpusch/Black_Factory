@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 import zlib
 from unittest import mock
@@ -227,6 +228,29 @@ class SinNavegador(unittest.TestCase):
         self.assertTrue(iris_web.Guardia.interceptar("HTTP://127.0.0.1/"))
         self.assertFalse(iris_web.Guardia.interceptar("file:///tmp/a.html"))
         self.assertFalse(iris_web.Guardia.interceptar("data:text/plain,x"))
+
+    def test_apertura_fallida_sin_navegar_no_es_redireccion(self):
+        """Si page.goto falla antes de navegar, la página sigue en about:blank:
+        tras la apertura no se informa como redirección; después, sí."""
+        class Pagina:
+            url = "about:blank"
+
+        opciones = iris_web.Opciones(url="file:///tmp/pagina.html", width=1, height=1,
+                                     scale=1, timeout=1)
+        g = iris_web.Guardia(opciones)
+        g.page = Pagina()
+        g.comprobar(al_abrir=True)  # sin error: el fallo de la apertura explica mejor
+        with self.assertRaises(iris_web.ErrorCaptura) as ctx:
+            g.comprobar()
+        self.assertIn("redirigió", str(ctx.exception))
+        g.page.url = "https://example.com/acceso"
+        with self.assertRaises(iris_web.ErrorCaptura):
+            g.comprobar(al_abrir=True)
+        g.bloqueos.append("petición bloqueada")
+        g.page.url = "about:blank"
+        with self.assertRaises(iris_web.ErrorCaptura) as ctx:
+            g.comprobar(al_abrir=True)
+        self.assertIn("petición bloqueada", str(ctx.exception))
 
     # -- estabilidad del árbol (página y reloj falsos) ---------------------
 
@@ -539,6 +563,95 @@ class SinNavegador(unittest.TestCase):
         self.assertIn("IRIS/web/instalar.sh", err)
         self.assertEqual(os.listdir(self.salidas), [])
 
+    # -- CSP de la página ---------------------------------------------------
+
+    def test_contexto_sin_bypass_csp(self):
+        """Con un Playwright falso: new_context nunca recibe bypass_csp."""
+
+        class ErrorPW(Exception):
+            pass
+
+        class Parada(Exception):
+            pass
+
+        recibidas = []
+
+        class Navegador:
+            version = "falso 0"
+
+            def new_context(self, **opciones):
+                recibidas.append(opciones)
+                raise Parada()
+
+            def close(self):
+                pass
+
+        class Chromium:
+            def launch(self, **opciones):
+                return Navegador()
+
+        class PW:
+            chromium = Chromium()
+
+        @contextlib.contextmanager
+        def sync_playwright():
+            yield PW()
+
+        raiz = types.ModuleType("playwright")
+        api = types.ModuleType("playwright.sync_api")
+        api.Error = ErrorPW
+        api.sync_playwright = sync_playwright
+        raiz.sync_api = api
+        for sesion in (None, os.path.join(self.dir, "sesion-falsa.json")):
+            with self.subTest(sesion=sesion):
+                recibidas.clear()
+                opciones = iris_web.Opciones(url="http://127.0.0.1:9/", width=40, height=30,
+                                             scale=1.0, timeout=5.0, storage_state=sesion)
+                with mock.patch.dict(sys.modules, {"playwright": raiz,
+                                                   "playwright.sync_api": api}):
+                    with self.assertRaises(Parada):
+                        iris_web.capturar_con_navegador(opciones)
+                self.assertEqual(len(recibidas), 1)
+                self.assertNotIn("bypass_csp", recibidas[0])
+                self.assertEqual(recibidas[0]["reduced_motion"], "reduce")
+                self.assertEqual(recibidas[0]["service_workers"], "block")
+
+    def test_estilo_con_hoja_construida(self):
+        """preparar_pagina aplica el estilo con CSSStyleSheet en
+        document.adoptedStyleSheets, sin add_style_tag."""
+
+        class Pagina:
+            def __init__(self, fallo):
+                self.fallo = fallo
+                self.llamadas = []
+
+            def evaluate(self, guion, *arg):
+                self.llamadas.append((guion, arg))
+                return self.fallo if guion == iris_web._APLICAR_ESTILO else "loaded"
+
+            def add_style_tag(self, **_):
+                raise AssertionError("no se usa add_style_tag")
+
+        pagina = Pagina("")
+        iris_web.preparar_pagina(pagina)
+        guion, arg = pagina.llamadas[0]
+        self.assertIn("CSSStyleSheet", guion)
+        self.assertIn("document.adoptedStyleSheets = [...document.adoptedStyleSheets, hoja]",
+                      guion)
+        self.assertEqual(arg, (iris_web._ESTILO_QUIETO,))
+        self.assertEqual(len(pagina.llamadas), 2)  # y después las fuentes
+
+        for fallo in ["el navegador no admite hojas construidas", None]:
+            with self.subTest(fallo=fallo):
+                pagina = Pagina(fallo)
+                with self.assertRaises(iris_web.ErrorCaptura) as ctx:
+                    iris_web.preparar_pagina(pagina)
+                mensaje = str(ctx.exception)
+                self.assertIn("no se pudo aplicar el estilo de captura", mensaje)
+                self.assertIn("adoptedStyleSheets", mensaje)
+                self.assertIn("la CSP de la página no se desactiva", mensaje)
+                self.assertEqual(len(pagina.llamadas), 1)
+
     # -- códigos de salida -------------------------------------------------
 
     def test_codigos_de_salida(self):
@@ -707,6 +820,96 @@ document.getElementById("largo").textContent = "palabra ".repeat(60);
 </body></html>
 """
 
+# Campos con role="button" y role="spinbutton": un campo es campo aunque lleve
+# otro role. Cada caso va con un valor literal y otro puesto por JavaScript.
+PAGINA_CAMPOS_BOTON = """<!doctype html><html><head><meta charset="utf-8"><style>
+body { margin: 0; font: 16px/20px sans-serif; }
+main { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; padding: 8px; }
+main > * { width: 150px; height: 30px; }
+</style></head><body><main>
+<input role="button" value="VALOR-INVENTADO-TEXTO">
+<input role="button" id="t-js">
+<input type="password" role="button" value="VALOR-INVENTADO-CLAVE">
+<input type="password" role="button" id="p-js">
+<textarea role="button">VALOR-INVENTADO-AREA</textarea>
+<textarea role="button" id="a-js"></textarea>
+<select role="button"><option>VALOR-INVENTADO-OPCION</option></select>
+<select role="button" id="s-js"></select>
+<div contenteditable="true" role="button">VALOR-INVENTADO-EDITABLE</div>
+<div contenteditable="true" role="button" id="e-js"></div>
+<span role="spinbutton" aria-valuenow="7" style="display:inline-block">VALOR-INVENTADO-GIRO</span>
+<span role="spinbutton" id="g-js" style="display:inline-block"></span>
+<input type="checkbox" role="button" value="VALOR-INVENTADO-CASILLA">
+<input type="checkbox" role="button" id="c-js">
+<input type="range" role="button" min="0" max="100" value="37">
+<input type="range" role="button" id="r-js" min="0" max="100">
+<input type="submit" value="Enviar formulario">
+<button>Botón normal</button>
+</main>
+<script>
+document.getElementById("t-js").value = "VALOR-JS-TEXTO";
+document.getElementById("p-js").value = "VALOR-JS-CLAVE";
+document.getElementById("a-js").value = "VALOR-JS-AREA";
+const s = document.getElementById("s-js");
+s.add(new Option("VALOR-JS-OPCION"));
+s.value = "VALOR-JS-OPCION";
+document.getElementById("e-js").textContent = "VALOR-JS-EDITABLE";
+const g = document.getElementById("g-js");
+g.textContent = "VALOR-JS-GIRO";
+g.setAttribute("aria-valuetext", "VALOR-JS-GIRO");
+document.getElementById("c-js").value = "VALOR-JS-CASILLA";
+document.getElementById("r-js").value = "63";
+</script>
+</body></html>
+"""
+
+# Botones y enlaces con fondo que contienen campos: la etiqueta sale solo del
+# texto visible de fuera del campo o, si no hay, del aria-label.
+PAGINA_BOTON_CON_CAMPO = """<!doctype html><html><head><meta charset="utf-8"><style>
+body { margin: 0; font: 16px/20px sans-serif; }
+main { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; padding: 8px; }
+main > * { min-width: 150px; min-height: 30px; }
+a { background: #39c; color: #000; }
+</style></head><body><main>
+<button>Etiqueta-uno <span contenteditable="true">VALOR-INVENTADO-EDITABLE</span></button>
+<button>Etiqueta-dos <span contenteditable="true" id="e-js"></span></button>
+<button>Etiqueta-tres <select><option>VALOR-INVENTADO-OPCION</option></select></button>
+<button>Etiqueta-cuatro <select id="s-js"></select></button>
+<button><textarea>VALOR-INVENTADO-AREA</textarea></button>
+<button aria-label="Etiqueta-cinco"><textarea id="a-js"></textarea></button>
+<button aria-label="Etiqueta-seis"><span contenteditable="true">VALOR-INVENTADO-SOLO</span></button>
+<button>Etiqueta-siete <span><span contenteditable="true">VALOR-INVENTADO-HONDO</span></span></button>
+<button aria-label="Ignorada">Etiqueta-ocho <span><b contenteditable="true" id="h-js"></b></span></button>
+<button aria-label="Etiqueta-nueve"><span hidden>Escondida</span><span><select><option>VALOR-INVENTADO-HONDA</option></select></span></button>
+<button>Botón sin campos</button>
+<button>Etiqueta-doce <span role="textbox">VALOR-INVENTADO-ROL-TEXTO</span></button>
+<button>Etiqueta-trece <span><span role="combobox">VALOR-INVENTADO-ROL-COMBO</span></span></button>
+<button aria-label="Etiqueta-catorce"><span role="listbox"><span>VALOR-INVENTADO-ROL-LISTA</span></span></button>
+<button>Etiqueta-quince <span role="searchbox" id="rs-js"></span></button>
+<button aria-label="Etiqueta-dieciseis"><span><span role="spinbutton" id="rg-js"></span></span></button>
+<button role="combobox">VALOR-INVENTADO-ROL-BOTON</button>
+<a href="#x">Etiqueta-diez <span><span contenteditable="true">VALOR-INVENTADO-ENLACE</span></span></a>
+<a href="#y" aria-label="Etiqueta-once"><span><textarea id="ea-js"></textarea></span></a>
+<a href="#z">Etiqueta-diecisiete <span><span role="spinbutton" aria-valuenow="4">VALOR-INVENTADO-ROL-GIRO</span></span></a>
+<a href="#w" aria-label="Etiqueta-dieciocho"><span role="searchbox" id="ra-js"></span></a>
+</main>
+<script>
+document.getElementById("e-js").textContent = "VALOR-JS-EDITABLE";
+const s = document.getElementById("s-js");
+s.add(new Option("VALOR-JS-OPCION"));
+s.value = "VALOR-JS-OPCION";
+document.getElementById("a-js").value = "VALOR-JS-AREA";
+document.getElementById("h-js").textContent = "VALOR-JS-HONDO";
+document.getElementById("ea-js").value = "VALOR-JS-ENLACE";
+document.getElementById("rs-js").textContent = "VALOR-JS-ROL-BUSCA";
+const rg = document.getElementById("rg-js");
+rg.textContent = "VALOR-JS-ROL-GIRO";
+rg.setAttribute("aria-valuetext", "VALOR-JS-ROL-GIRO");
+document.getElementById("ra-js").textContent = "VALOR-JS-ROL-ENLACE";
+</script>
+</body></html>
+"""
+
 
 class ConNavegador(unittest.TestCase):
     """Capturas reales con Chromium sin ventana sobre páginas inventadas."""
@@ -732,6 +935,7 @@ class ConNavegador(unittest.TestCase):
         argv = [ruta, destino, "--project", "ejemplo", "--surface", f"pagina{self.n}",
                 "--width", "800", "--height", "600", "--timeout", "30", *extra]
         c, out, err = ejecutar(argv)
+        self.salida = (out or "") + (err or "")
         self.assertEqual(c, codigo, err)
         if codigo != 0:
             self.assertFalse(os.path.exists(destino))
@@ -897,6 +1101,86 @@ class ConNavegador(unittest.TestCase):
         self.assertEqual(len(largo["text"]), 200)
         self.assertTrue(largo["text"].startswith("palabra palabra"))
 
+    def test_campos_antes_que_role_button(self):
+        destino, arbol, _, texto = self.capturar(PAGINA_CAMPOS_BOTON)
+        with open(os.path.join(destino, "meta.json"), encoding="utf-8") as f:
+            texto += f.read()
+        texto += self.salida
+        for oculto in ["VALOR-INVENTADO", "VALOR-JS"]:
+            self.assertNotIn(oculto, texto)
+        nodos = arbol["nodes"]
+        # Ningún campo sale como botón: los únicos botones son los nativos.
+        botones = self.buscar(nodos, role="button")
+        self.assertEqual(sorted(n["native"] for n in botones), ["button", "input:submit"])
+        self.assertEqual(self.uno(nodos, role="button", native="input:submit")["text"],
+                         "Enviar formulario")
+        self.assertEqual(self.uno(nodos, role="button", native="button")["text"],
+                         "Botón normal")
+        # Campos, spinbutton incluido, como textbox y sin texto.
+        campos = self.buscar(nodos, role="textbox")
+        self.assertEqual(sorted(n["native"] for n in campos),
+                         ["div", "div", "input:password", "input:password",
+                          "input:text", "input:text", "select", "select",
+                          "span", "span", "textarea", "textarea"])
+        for n in campos:
+            self.assertNotIn("text", n)
+        # Casillas y rangos conservan su rol y no copian texto.
+        for role, nat in [("graphic", "input:checkbox"), ("progress", "input:range")]:
+            r = self.buscar(nodos, role=role, native=nat)
+            self.assertEqual(len(r), 2, r)
+            for n in r:
+                self.assertNotIn("text", n)
+        # Ningún nodo de texto sale de dentro de un campo.
+        self.assertEqual(self.buscar(nodos, role="text"), [])
+        for n in nodos:
+            self.assertNotIn(n.get("text", ""), ["37", "63"])
+
+    def test_boton_que_contiene_un_campo(self):
+        destino, arbol, _, texto = self.capturar(PAGINA_BOTON_CON_CAMPO)
+        with open(os.path.join(destino, "meta.json"), encoding="utf-8") as f:
+            texto += f.read()
+        texto += self.salida
+        for oculto in ["VALOR-INVENTADO", "VALOR-JS", "Escondida", "Ignorada"]:
+            self.assertNotIn(oculto, texto)
+        nodos = arbol["nodes"]
+        b = "body/main[0]/button[{}]".format
+        a = "body/main[0]/a[{}]".format
+        esperado = {
+            b(0): "Etiqueta-uno",       # contenteditable con valor literal
+            b(1): "Etiqueta-dos",       # contenteditable con valor por JavaScript
+            b(2): "Etiqueta-tres",      # select con opción literal
+            b(3): "Etiqueta-cuatro",    # select con opción por JavaScript
+            b(4): None,                 # textarea sin texto exterior ni aria-label
+            b(5): "Etiqueta-cinco",     # textarea por JavaScript, con aria-label
+            b(6): "Etiqueta-seis",      # solo el campo: se usa el aria-label
+            b(7): "Etiqueta-siete",     # campo a dos niveles
+            b(8): "Etiqueta-ocho",      # el texto exterior manda sobre el aria-label
+            b(9): "Etiqueta-nueve",     # texto oculto no cuenta; select a dos niveles
+            b(10): "Botón sin campos",  # sin campos: el mismo texto que antes
+            # Campos definidos por su rol ARIA (textbox, combobox, listbox,
+            # searchbox, spinbutton), con valor literal y por JavaScript.
+            b(11): "Etiqueta-doce",     # role=textbox
+            b(12): "Etiqueta-trece",    # role=combobox a dos niveles
+            b(13): "Etiqueta-catorce",  # role=listbox sin texto exterior: aria-label
+            b(14): "Etiqueta-quince",   # role=searchbox por JavaScript
+            b(15): "Etiqueta-dieciseis",  # role=spinbutton a dos niveles: aria-label
+            b(16): None,                # el propio botón con role=combobox: sin texto
+            a(0): "Etiqueta-diez",      # enlace con fondo, campo a dos niveles
+            a(1): "Etiqueta-once",      # enlace con fondo, sin texto: aria-label
+            a(2): "Etiqueta-diecisiete",  # enlace con fondo, role=spinbutton a dos niveles
+            a(3): "Etiqueta-dieciocho",   # enlace con fondo, role=searchbox: aria-label
+        }
+        botones = {n["id"]: n for n in self.buscar(nodos, role="button")}
+        self.assertEqual(sorted(botones), sorted(esperado))
+        for ident, etiqueta in esperado.items():
+            if etiqueta is None:
+                self.assertNotIn("text", botones[ident], ident)
+            else:
+                self.assertEqual(botones[ident].get("text"), etiqueta, ident)
+        # No se entra en el botón: ningún campo ni texto de dentro sale aparte.
+        self.assertEqual(self.buscar(nodos, role="textbox"), [])
+        self.assertEqual(self.buscar(nodos, role="text"), [])
+
     # -- estabilidad y errores ---------------------------------------------
 
     def test_dos_capturas_mismo_arbol(self):
@@ -906,17 +1190,20 @@ class ConNavegador(unittest.TestCase):
 
     def test_arbol_inestable_agota_el_tiempo(self):
         # El texto cambia cada pocos milisegundos: el árbol de antes y el de
-        # después de la imagen nunca coinciden y se agota --timeout.
+        # después de la imagen nunca coinciden y se agota --timeout. El
+        # --timeout cuenta también el arranque de Chromium, que en frío puede
+        # tardar varios segundos: se deja margen para que la página llegue a
+        # abrirse y la inestabilidad se observe.
         html = ("<!doctype html><html><head><meta charset=\"utf-8\"></head><body>"
                 "<p id=\"c\">0</p><script>let i = 0; setInterval(() => {"
                 "document.getElementById('c').textContent = 'cuenta ' + (++i);"
                 "}, 2);</script></body></html>")
         import time
         inicio = time.monotonic()
-        _, _, _, err = self.capturar(html, "--timeout", "6", codigo=1)
-        self.assertIn("no se estabilizó en 6 s", err)
+        _, _, _, err = self.capturar(html, "--timeout", "15", codigo=1)
+        self.assertIn("no se estabilizó en 15 s", err)
         self.assertNotIn("Timeout", err)
-        self.assertLess(time.monotonic() - inicio, 6 + 10)
+        self.assertLess(time.monotonic() - inicio, 15 + 10)
         self.assertEqual(sorted(os.listdir(self.dir)), ["pagina1.html"])
 
     def test_arbol_vacio_es_error(self):
@@ -963,6 +1250,42 @@ PAGINA_POST = pagina("Envío automático", """<script>
 fetch("/enviar?dato=param-secreto", {method: "POST", body: "cuerpo-secreto"}).catch(() => {});
 </script>""")
 
+# CSP estricta: ni estilos ni guiones de la página, y Trusted Types obligatorio.
+CSP_ESTRICTA = "default-src 'none'; require-trusted-types-for 'script'"
+PAGINA_CSP_ESTRICTA = pagina("Política estricta",
+                             '<p>Texto de ejemplo</p><input id="campo" placeholder="Escribe aquí">')
+# CSP que prohíbe imágenes: la imagen no debe pedirse ni verse.
+CSP_SIN_IMAGENES = "img-src 'none'"
+PAGINA_CSP_IMAGENES = pagina(
+    "Sin imágenes",
+    '<img id="prohibida" src="/imagen-prohibida.png" width="40" height="30" alt="">'
+    '<input id="campo" placeholder="Escribe aquí">')
+# Página con su propia hoja construida, que debe seguir aplicada.
+PAGINA_HOJAS_PROPIAS = pagina("Hojas propias", """<p id="marca">Texto marcado</p>
+<input id="campo" placeholder="Escribe aquí"><script>
+const propia = new CSSStyleSheet();
+propia.replaceSync("#marca { color: rgb(1, 2, 3); }");
+document.adoptedStyleSheets = [propia];
+</script>""")
+
+# Lo que se mide en la página justo después de preparar_pagina.
+MEDIR_PAGINA = """() => {
+  const campo = document.querySelector('#campo');
+  const marca = document.querySelector('#marca');
+  const img = document.querySelector('#prohibida');
+  const est = campo ? getComputedStyle(campo) : null;
+  return {
+    transicion: est ? est.transitionProperty : null,
+    duracion: est ? est.transitionDuration : null,
+    cursor: est ? est.caretColor : null,
+    color_marca: marca ? getComputedStyle(marca).color : null,
+    ancho_imagen: img ? img.naturalWidth : null,
+    margen_cuerpo: getComputedStyle(document.body).marginTop,
+    hojas: Array.from(document.adoptedStyleSheets,
+                      h => Array.from(h.cssRules, r => r.cssText).join(' ')),
+  };
+}"""
+
 
 class _Manejador(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):  # sin ruido en stderr
@@ -996,6 +1319,22 @@ class _Manejador(http.server.BaseHTTPRequestHandler):
             self._responder(200, PAGINA_ACCESO)
         elif ruta == "/envio-automatico":
             self._responder(200, PAGINA_POST)
+        elif ruta == "/csp-estricta":
+            self._responder(200, PAGINA_CSP_ESTRICTA,
+                            [("Content-Security-Policy", CSP_ESTRICTA)])
+        elif ruta == "/csp-imagenes":
+            self._responder(200, PAGINA_CSP_IMAGENES,
+                            [("Content-Security-Policy", CSP_SIN_IMAGENES)])
+        elif ruta == "/imagen-prohibida.png":
+            datos = png(40, 30)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(datos)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(datos)
+        elif ruta == "/hojas-propias":
+            self._responder(200, PAGINA_HOJAS_PROPIAS)
         else:
             self._responder(404, PAGINA_NO_ENCONTRADA)
 
@@ -1012,7 +1351,8 @@ class _Manejador(http.server.BaseHTTPRequestHandler):
 
 
 class ConServidor(unittest.TestCase):
-    """Redirección al acceso, HTTP 404, POST automático bloqueado y sesión."""
+    """Redirección al acceso, HTTP 404, POST automático bloqueado, sesión y
+    CSP de la página (estricta, sin imágenes y con hojas construidas propias)."""
 
     @classmethod
     def setUpClass(cls):
@@ -1115,6 +1455,55 @@ class ConServidor(unittest.TestCase):
         self.assertIn("404", err)
         self.assertNotIn("sesion-secreta-xyz", out + err)
         self.assertNotIn(COOKIE_VALOR, out + err)
+
+    # -- CSP de la página ---------------------------------------------------
+
+    def capturar_midiendo(self, ruta):
+        """Captura con la preparación real y mide la página justo después."""
+        medidas = []
+        original = iris_web.preparar_pagina
+
+        def preparar(page):
+            original(page)
+            medidas.append(page.evaluate(MEDIR_PAGINA))
+
+        with mock.patch.object(iris_web, "preparar_pagina", preparar):
+            destino, codigo, out, err = self.capturar(ruta)
+        self.assertEqual(codigo, 0, out + err)
+        self.assertEqual(len(medidas), 1)
+        return destino, medidas[0]
+
+    def comprobar_estilo_quieto(self, m):
+        self.assertEqual(m["transicion"], "none", m)
+        self.assertEqual(m["duracion"], "0s", m)
+        self.assertIn(m["cursor"], ("transparent", "rgba(0, 0, 0, 0)"), m)
+
+    def test_csp_estricta(self):
+        destino, m = self.capturar_midiendo("/csp-estricta")
+        self.comprobar_estilo_quieto(m)
+        with open(os.path.join(destino, "tree.json"), encoding="utf-8") as f:
+            textos = [n.get("text") for n in json.load(f)["nodes"]]
+        self.assertIn("Política estricta", textos)
+        # La CSP sigue activa: la etiqueta <style> de la página (body con
+        # margin 0) queda bloqueada y el cuerpo conserva el margen por defecto.
+        self.assertEqual(m["margen_cuerpo"], "8px", m)
+
+    def test_csp_que_prohibe_imagenes(self):
+        _, m = self.capturar_midiendo("/csp-imagenes")
+        self.comprobar_estilo_quieto(m)
+        rutas = [urlsplit(p).path for _, p, _ in self.servidor.vistas]
+        self.assertIn("/csp-imagenes", rutas)
+        self.assertNotIn("/imagen-prohibida.png", rutas,
+                         "la imagen prohibida por la CSP llegó a pedirse")
+        self.assertEqual(m["ancho_imagen"], 0, "la imagen prohibida por la CSP se cargó")
+
+    def test_hojas_propias_se_conservan(self):
+        _, m = self.capturar_midiendo("/hojas-propias")
+        self.comprobar_estilo_quieto(m)
+        self.assertEqual(m["color_marca"], "rgb(1, 2, 3)", m)
+        self.assertEqual(len(m["hojas"]), 2, m)
+        self.assertIn("#marca", m["hojas"][0])
+        self.assertIn("caret-color", m["hojas"][1])
 
 
 if __name__ == "__main__":

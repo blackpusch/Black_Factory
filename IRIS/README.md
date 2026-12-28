@@ -233,6 +233,31 @@ Protecciones:
   imagen; si difiere, se reintenta hasta `--timeout` y después es un error.
   Un árbol sin nodos también es un error.
 
+### Privacidad y CSP de la página
+
+- **Lo que no se copia.** El valor de un campo nunca llega a `tree.json`,
+  `meta.json`, la salida ni los mensajes. Es campo todo lo que permite
+  escribir o elegir (`input` que no es un botón nativo, `textarea`, `select`,
+  elementos editables), aunque lleve `role="button"` u otro rol, y también lo
+  que tiene un rol ARIA de campo (`textbox`, `combobox`, `listbox`,
+  `searchbox`, `spinbutton`), que sale como `textbox` sin texto. Las casillas, los botones
+  de opción y los controles de rango no copian texto. La etiqueta de un botón
+  (o de un enlace con fondo o borde) nunca incluye el contenido de un campo que
+  tenga dentro: sale del texto visible de fuera del campo o, si no queda
+  ninguno, de su `aria-label`. Ante la duda no se copia texto.
+- **La imagen sí muestra lo visible.** `screen.png` es la pantalla tal como se
+  ve, valores escritos incluidos. Por eso las capturas se hacen solo con datos
+  inventados (ver «Datos reales» más abajo).
+- **CSP.** La política de seguridad de contenidos (CSP) de la página nunca se
+  desactiva: Chromium se abre sin `bypass_csp`. El estilo que quita
+  transiciones y oculta el cursor se aplica con una hoja construida
+  (`CSSStyleSheet`) que se añade a las que ya tenga la página en
+  `document.adoptedStyleSheets`, sin sustituirlas; funciona también con
+  `default-src 'none'` y con `require-trusted-types-for 'script'`. Si no se
+  puede aplicar, la captura falla con un mensaje claro. Un recurso que la CSP
+  de la página bloquea (una imagen, una fuente, una hoja de estilo) tampoco se
+  carga en la captura: se ve como la vería una persona.
+
 ### Sesión (`--storage-state`)
 
 Para las páginas que piden acceso, `--storage-state` recibe un archivo de
@@ -274,7 +299,7 @@ Usan solo páginas inventadas escritas en una carpeta temporal. `SinNavegador`
 no abre el navegador; `ConNavegador` captura páginas con Chromium (y pasa una
 por `ink`, `grid` y `phi` de `iris-optics`, compilado en la carpeta temporal);
 `ConServidor` usa un `http.server` local para la redirección al acceso, el
-HTTP 404, el POST automático bloqueado y la sesión. Sin
+HTTP 404, el POST automático bloqueado, la sesión y la CSP de la página. Sin
 `IRIS_WEB_OBLIGATORIO=1`, las pruebas con navegador se omiten y dicen el
 motivo; con ella, la falta de Playwright es un fallo.
 
