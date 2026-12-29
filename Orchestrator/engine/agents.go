@@ -511,17 +511,21 @@ func tailStr(s string, n int) string {
 // Cuando se acaba el uso gratuito, `opencode run` no termina ni escribe nada
 // en su salida: reintenta en silencio hasta el tiempo límite de BF. El motivo
 // solo aparece en su registro (con --print-logs, por la salida de errores),
-// en una línea de nivel ERROR como:
+// en una línea de pares clave=valor de nivel ERROR como:
+//
+//	timestamp=2026-01-01T00:00:00.000Z level=ERROR run=00000000 message="stream error" providerID=opencode modelID=big-pickle session.id=ses_X small=false agent=build mode=primary error.error="AI_APICallError: Free usage limit reached. Free models work in OpenCode (https://opencode.ai); ..."
+//
+// También se reconoce el formato «NIVEL fecha», por si otra versión lo usa:
 //
 //	ERROR 2026-01-01T00:00:00 +5ms service=llm ... agent=build mode=primary small=false error=... Free usage limit reached
 //
-// Solo cuenta un error del agente principal de la sesión: no el del agente
-// secundario que pone título a la sesión (agent=title, small=true), que
-// puede fallar sin que el principal lo haga. La respuesta del modelo va por
-// la salida estándar y nunca se mira aquí.
+// Solo cuenta un error del agente principal de la sesión, con el aviso en el
+// campo del error: no el del agente secundario que pone título a la sesión
+// (agent=title, small=true), que puede fallar sin que el principal lo haga.
+// La respuesta del modelo va por la salida estándar y nunca se mira aquí.
 const openCodeFreeQuotaMsg = "Free usage limit reached"
 
-// reOpenCodeLogLine reconoce una línea del registro de opencode: nivel y fecha.
+// reOpenCodeLogLine reconoce una línea del registro con el formato «NIVEL fecha».
 var reOpenCodeLogLine = regexp.MustCompile(`^(DEBUG|INFO|WARN|ERROR)\s+\d{4}-\d{2}-\d{2}T`)
 
 // openCodeSecondaryAgents son los agentes internos de opencode que no son el
@@ -575,11 +579,11 @@ func (w *openCodeStderr) Write(p []byte) (int, error) {
 // lineLocked procesa una línea completa.
 func (w *openCodeStderr) lineLocked(l string) {
 	l = strings.TrimRight(l, "\r")
-	if m := reOpenCodeLogLine.FindStringSubmatch(l); m != nil {
-		if m[1] != "ERROR" || !openCodeMainAgentLine(l) {
+	if level, errText, fields, ok := parseOpenCodeLogLine(l); ok {
+		if level != "ERROR" || !openCodeMainAgentLine(fields) {
 			return
 		}
-		if strings.Contains(strings.ToLower(l), strings.ToLower(openCodeFreeQuotaMsg)) {
+		if strings.Contains(strings.ToLower(errText), strings.ToLower(openCodeFreeQuotaMsg)) {
 			if !w.quota {
 				w.quota = true
 				if w.onQuota != nil {
@@ -623,16 +627,84 @@ func (w *openCodeStderr) String() string {
 	return string(w.tail)
 }
 
-// openCodeMainAgentLine indica si una línea del registro no viene de un
-// agente secundario (título, resumen, compactación o subagente).
-func openCodeMainAgentLine(l string) bool {
-	for _, f := range strings.Fields(l) {
-		k, v, ok := strings.Cut(f, "=")
-		if !ok {
-			continue
+// openCodeField es un par clave=valor de una línea del registro. Una palabra
+// suelta tiene la clave vacía.
+type openCodeField struct{ key, value string }
+
+// openCodeFields separa una línea en campos por los espacios que están fuera
+// de comillas dobles: lo que hay entre comillas (con \" como comilla
+// escapada) es siempre parte del valor y nunca otra clave.
+func openCodeFields(l string) []openCodeField {
+	var out []openCodeField
+	add := func(tok string) {
+		if tok == "" {
+			return
 		}
-		v = strings.ToLower(strings.Trim(v, `"'`))
-		switch strings.ToLower(k) {
+		k, v, ok := strings.Cut(tok, "=")
+		if !ok || k == "" || strings.Contains(k, `"`) {
+			out = append(out, openCodeField{value: tok})
+			return
+		}
+		out = append(out, openCodeField{key: strings.ToLower(k), value: strings.Trim(v, `"'`)})
+	}
+	start, quoted := 0, false
+	for i := 0; i < len(l); i++ {
+		switch c := l[i]; {
+		case quoted && c == '\\':
+			i++ // el carácter escapado no cierra las comillas
+		case c == '"':
+			quoted = !quoted
+		case !quoted && (c == ' ' || c == '\t'):
+			add(l[start:i])
+			start = i + 1
+		}
+	}
+	add(l[start:])
+	return out
+}
+
+// parseOpenCodeLogLine lee una línea del registro en cualquiera de sus dos
+// formatos y devuelve su nivel, el texto del campo del error y sus campos. ok
+// es false si la línea no es del registro.
+func parseOpenCodeLogLine(l string) (level, errText string, fields []openCodeField, ok bool) {
+	if m := reOpenCodeLogLine.FindStringSubmatch(l); m != nil {
+		fields = openCodeFields(l)
+		// En este formato el error puede ir sin comillas: las palabras sueltas
+		// que lo siguen son parte de su valor.
+		inErr := false
+		for _, f := range fields {
+			if f.key != "" {
+				inErr = f.key == "error"
+			}
+			if inErr {
+				errText += f.value + " "
+			}
+		}
+		return m[1], errText, fields, true
+	}
+	if !strings.HasPrefix(l, "timestamp=") {
+		return "", "", nil, false
+	}
+	fields = openCodeFields(l)
+	for _, f := range fields {
+		switch f.key {
+		case "level":
+			if !ok {
+				level, ok = strings.ToUpper(f.value), true
+			}
+		case "error.error":
+			errText += f.value + " "
+		}
+	}
+	return level, errText, fields, ok
+}
+
+// openCodeMainAgentLine indica si los campos de una línea del registro no son
+// de un agente secundario (título, resumen, compactación o subagente).
+func openCodeMainAgentLine(fields []openCodeField) bool {
+	for _, f := range fields {
+		v := strings.ToLower(f.value)
+		switch f.key {
 		case "agent":
 			if openCodeSecondaryAgents[v] {
 				return false

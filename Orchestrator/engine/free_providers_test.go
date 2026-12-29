@@ -806,6 +806,14 @@ const (
 	openCodeLogTitleQuota = "ERROR 2026-12-28T10:00:01 +7ms service=llm providerID=opencode modelID=big-pickle sessionID=ses_1 small=true agent=title mode=primary error={\"error\":{\"message\":\"Free usage limit reached\"}} stream error\n"
 )
 
+// Líneas con el formato real del registro (clave=valor), con los
+// identificadores cambiados y sin salto final.
+const (
+	openCodeRealInfo       = `timestamp=2026-01-01T00:00:00.000Z level=INFO run=00000000 message=stream providerID=opencode modelID=big-pickle session.id=ses_X small=false agent=build mode=primary`
+	openCodeRealMainQuota  = `timestamp=2026-01-01T00:00:00.000Z level=ERROR run=00000000 message="stream error" providerID=opencode modelID=big-pickle session.id=ses_X small=false agent=build mode=primary error.error="AI_APICallError: Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going"`
+	openCodeRealTitleQuota = `timestamp=2026-01-01T00:00:06.000Z level=ERROR run=00000000 message="stream error" providerID=opencode modelID=big-pickle session.id=ses_X small=true agent=title mode=primary error.error="AI_RetryError: Failed after 3 attempts. Last error: Free usage limit reached. Free models work in OpenCode (https://opencode.ai)"`
+)
+
 // fakeOpenCodeHangScript es un opencode falso: lee el prompt, deja un hijo en
 // su grupo (sleep), registra su PID y el del hijo, escribe stderr y stdout y,
 // si existe hang, no termina; si no, sale con el código de code.
@@ -994,4 +1002,117 @@ func TestOpenCodeStderrWatcher(t *testing.T) {
 			t.Errorf("no es un error del agente principal: %q", l)
 		}
 	}
+}
+
+// Las líneas reales: la del agente principal es cuota y la del título no,
+// también troceadas y sin salto final. Ninguna queda en el resto.
+func TestOpenCodeStderrRealFormat(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name, line string
+		quota      bool
+	}{
+		{"principal", openCodeRealMainQuota, true},
+		{"título", openCodeRealTitleQuota, false},
+	} {
+		for _, end := range []string{"\n", "\r\n", ""} {
+			for _, size := range []int{1, 7, 100, 1 << 20} {
+				hits := 0
+				w := &openCodeStderr{onQuota: func() { hits++ }}
+				for p := []byte(openCodeRealInfo + "\n" + c.line + end); len(p) > 0; {
+					n := min(size, len(p))
+					w.Write(p[:n])
+					p = p[n:]
+				}
+				if end != "" && (hits == 1) != c.quota {
+					t.Errorf("%s, trozos de %d, final %q: el aviso debe verse al llegar la línea (llamadas %d)", c.name, size, end, hits)
+				}
+				if got := w.quotaHit(); got != c.quota || (hits == 1) != c.quota {
+					t.Errorf("%s, trozos de %d, final %q: cuota %v (llamadas %d), quiero %v", c.name, size, end, got, hits, c.quota)
+				}
+				if got := w.String(); got != "" {
+					t.Errorf("%s, trozos de %d, final %q: queda registro en el resto: %q", c.name, size, end, got)
+				}
+			}
+		}
+	}
+}
+
+// El texto entre comillas no cambia de quién es la línea ni su nivel, y el
+// aviso solo cuenta en el campo del error.
+func TestOpenCodeStderrQuotedValues(t *testing.T) {
+	t.Parallel()
+	const (
+		ts     = `timestamp=2026-01-01T00:00:00.000Z `
+		errMsg = ` error.error="Free usage limit reached"`
+	)
+	for _, c := range []struct {
+		name, line  string
+		quota, kept bool
+	}{
+		{"agente del título entre comillas", ts + `level=ERROR message="x agent=title small=true mode=subagent y" small=false agent=build` + errMsg, true, false},
+		{"comillas escapadas", ts + `level=ERROR agent=build error.error="dijo \" agent=title small=true \" Free usage limit reached"`, true, false},
+		{"valores entre comillas", ts + `level="ERROR" agent="title"` + errMsg, false, false},
+		{"principal entre comillas", ts + `level=ERROR message="x agent=build small=false y" small=true agent=title` + errMsg, false, false},
+		{"ERROR entre comillas", ts + `level=INFO message="x level=ERROR y" agent=build` + errMsg, false, false},
+		{"ERROR entre comillas antes del nivel", ts + `message="x level=ERROR y" level=WARN agent=build` + errMsg, false, false},
+		{"INFO entre comillas", ts + `message="x level=INFO y" level=ERROR agent=build` + errMsg, true, false},
+		{"aviso fuera del campo del error", ts + `level=ERROR message="Free usage limit reached" agent=build error.error="otro fallo"`, false, true},
+		{"error.error entre comillas", ts + `level=ERROR message="x error.error=Free usage limit reached" agent=build`, false, true},
+		{"sin nivel fuera de comillas", ts + `message="x level=ERROR y" agent=build` + errMsg, false, true},
+		{"formato anterior, título entre comillas", `ERROR 2026-01-01T00:00:00 +1ms message="x agent=title small=true y" agent=build error="Free usage limit reached"`, true, false},
+		{"formato anterior, error sin comillas", `ERROR 2026-01-01T00:00:00 +1ms agent=build error=AI_APICallError: Free usage limit reached`, true, false},
+		{"formato anterior, fuera del error", `ERROR 2026-01-01T00:00:00 +1ms error=otro agent=build Free usage limit reached`, false, true},
+	} {
+		w := &openCodeStderr{}
+		w.Write([]byte(c.line + "\n"))
+		if got := w.quotaHit(); got != c.quota {
+			t.Errorf("%s: cuota %v, quiero %v", c.name, got, c.quota)
+		}
+		if got := w.String(); (got != "") != c.kept {
+			t.Errorf("%s: resto %q, quiero conservado=%v", c.name, got, c.kept)
+		}
+	}
+}
+
+// Del registro real solo se conservan, recortados, los errores del principal.
+func TestOpenCodeStderrRealFormatKeepsOnlyMainErrors(t *testing.T) {
+	t.Parallel()
+	w := &openCodeStderr{}
+	w.Write([]byte("aviso suelto\n" + strings.Repeat(openCodeRealInfo+"\n", 100) + openCodeRealTitleQuota + "\n"))
+	w.Write([]byte(`timestamp=2026-01-01T00:00:01.000Z level=ERROR agent=build error.error="fallo propio ` + strings.Repeat("ñ", 1000) + "\"\n"))
+	got := w.String()
+	if w.quotaHit() || !strings.HasPrefix(got, "aviso suelto\n") || !strings.Contains(got, "fallo propio") ||
+		strings.Contains(got, "level=INFO") || strings.Contains(got, "agent=title") ||
+		len(got) > len("aviso suelto\n")+openCodeErrLineKeep+len("…\n") {
+		t.Fatalf("resto conservado (%d bytes): %q", len(got), got)
+	}
+}
+
+// De principio a fin con el formato real: el aviso del principal detiene el
+// proceso y su grupo en pocos segundos.
+func TestOpenCodeFreeQuotaRealFormatStopsAtOnce(t *testing.T) {
+	f := newFakeOpenCodeHang(t, openCodeRealInfo+"\n"+openCodeRealMainQuota+"\n", "", true, 0)
+	_, elapsed, err := f.run(t, "intake", time.Minute)
+	if !errors.Is(err, ErrQuota) || errors.Is(err, ErrTimeout) {
+		t.Fatalf("quiero ErrQuota, obtuve %v (%s)", err, elapsed)
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("ErrQuota tardó %s", elapsed)
+	}
+	if msg := err.Error(); strings.Contains(msg, "timestamp=") || strings.Contains(msg, "session.id") {
+		t.Fatalf("el error muestra el registro: %s", msg)
+	}
+	f.assertGone(t)
+}
+
+// Las líneas reales INFO y del título no aparecen en el mensaje de error ni
+// convierten el fallo en cuota.
+func TestOpenCodeFreeQuotaRealFormatCleanError(t *testing.T) {
+	f := newFakeOpenCodeHang(t, openCodeRealInfo+"\n"+openCodeRealTitleQuota+"\nfallo final\n", "", false, 1)
+	_, _, err := f.run(t, "intake", time.Minute)
+	if err == nil || errors.Is(err, ErrQuota) || !strings.Contains(err.Error(), "fallo final") || strings.Contains(err.Error(), "timestamp=") {
+		t.Fatalf("INFO, título y salida 1: %v", err)
+	}
+	f.assertGone(t)
 }
