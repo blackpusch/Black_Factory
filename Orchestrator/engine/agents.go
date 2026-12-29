@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -338,7 +339,9 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 			return nil, "", fmt.Errorf("%s: %s no admite directorios adicionales", req.Role, a.Provider)
 		}
 		if a.Provider == "opencode" {
-			args = []string{"run", "--pure", "--format", "json"}
+			// --print-logs: el único sitio donde opencode dice que se acabó
+			// el uso gratuito es su registro (ver openCodeStderr).
+			args = []string{"run", "--pure", "--print-logs", "--format", "json"}
 			if req.WorkDir != "" {
 				args = append(args, "--dir", req.WorkDir)
 			}
@@ -443,7 +446,16 @@ func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error
 		return AgentResult{}, err
 	}
 	var out, errOut bytes.Buffer
+	var ocErr *openCodeStderr
 	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if a.Provider == "opencode" {
+		// El registro de opencode se lee mientras llega: si el agente
+		// principal informa de que se acabó el uso gratuito, se cancela cctx
+		// (commandContext mata el proceso con su grupo) sin esperar al tiempo
+		// límite. El registro no se guarda: solo un resto acotado.
+		ocErr = &openCodeStderr{onQuota: cancel}
+		cmd.Stderr = ocErr
+	}
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -455,10 +467,17 @@ func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error
 		usage.Model = a.Model
 	}
 	res.Output, res.Usage = text, usage
+	if ocErr != nil && ctx.Err() == nil && ocErr.quotaHit() {
+		return res, fmt.Errorf("%s (%s): %w: opencode informó «%s» en su registro", a.Name(), req.Role, ErrQuota, openCodeFreeQuotaMsg)
+	}
 	if ctx.Err() == nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
 		return res, fmt.Errorf("%s (%s): %w tras %s", a.Name(), req.Role, ErrTimeout, timeout)
 	}
-	stderr := tailStr(strings.TrimSpace(errOut.String()), 2000)
+	errText := errOut.String()
+	if ocErr != nil {
+		errText = ocErr.String()
+	}
+	stderr := tailStr(strings.TrimSpace(errText), 2000)
 	if provErr != "" {
 		if err := providerErr(a.Name(), req.Role, provErr); err != nil {
 			return res, err
@@ -485,6 +504,150 @@ func tailStr(s string, n int) string {
 		return s[len(s)-n:]
 	}
 	return s
+}
+
+// Cuota agotada de opencode.
+//
+// Cuando se acaba el uso gratuito, `opencode run` no termina ni escribe nada
+// en su salida: reintenta en silencio hasta el tiempo límite de BF. El motivo
+// solo aparece en su registro (con --print-logs, por la salida de errores),
+// en una línea de nivel ERROR como:
+//
+//	ERROR 2026-01-01T00:00:00 +5ms service=llm ... agent=build mode=primary small=false error=... Free usage limit reached
+//
+// Solo cuenta un error del agente principal de la sesión: no el del agente
+// secundario que pone título a la sesión (agent=title, small=true), que
+// puede fallar sin que el principal lo haga. La respuesta del modelo va por
+// la salida estándar y nunca se mira aquí.
+const openCodeFreeQuotaMsg = "Free usage limit reached"
+
+// reOpenCodeLogLine reconoce una línea del registro de opencode: nivel y fecha.
+var reOpenCodeLogLine = regexp.MustCompile(`^(DEBUG|INFO|WARN|ERROR)\s+\d{4}-\d{2}-\d{2}T`)
+
+// openCodeSecondaryAgents son los agentes internos de opencode que no son el
+// principal de la sesión.
+var openCodeSecondaryAgents = map[string]bool{"title": true, "summary": true, "compaction": true}
+
+const (
+	openCodeStderrKeep  = 4000     // bytes que se conservan para el mensaje de error
+	openCodeMaxLine     = 64 << 10 // una línea más larga se lee solo hasta aquí
+	openCodeErrLineKeep = 300      // bytes que se conservan de cada error del principal
+)
+
+// openCodeStderr lee la salida de errores de opencode línea a línea mientras
+// llega. Si el agente principal informa de la cuota gratuita agotada, llama a
+// onQuota una vez. No guarda el registro: conserva solo un resto acotado con
+// lo que no es registro y los errores del agente principal, recortados.
+type openCodeStderr struct {
+	mu      sync.Mutex
+	onQuota func()
+	partial []byte
+	tail    []byte
+	quota   bool
+}
+
+func (w *openCodeStderr) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := len(p)
+	for len(p) > 0 {
+		i := bytes.IndexByte(p, '\n')
+		chunk := p
+		if i >= 0 {
+			chunk = p[:i]
+		}
+		if room := openCodeMaxLine - len(w.partial); room > 0 {
+			if len(chunk) > room {
+				chunk = chunk[:room]
+			}
+			w.partial = append(w.partial, chunk...)
+		}
+		if i < 0 {
+			break
+		}
+		w.lineLocked(string(w.partial))
+		w.partial = w.partial[:0]
+		p = p[i+1:]
+	}
+	return n, nil
+}
+
+// lineLocked procesa una línea completa.
+func (w *openCodeStderr) lineLocked(l string) {
+	l = strings.TrimRight(l, "\r")
+	if m := reOpenCodeLogLine.FindStringSubmatch(l); m != nil {
+		if m[1] != "ERROR" || !openCodeMainAgentLine(l) {
+			return
+		}
+		if strings.Contains(strings.ToLower(l), strings.ToLower(openCodeFreeQuotaMsg)) {
+			if !w.quota {
+				w.quota = true
+				if w.onQuota != nil {
+					w.onQuota()
+				}
+			}
+			return
+		}
+		if len(l) > openCodeErrLineKeep {
+			l = l[:openCodeErrLineKeep] + "…"
+		}
+	}
+	w.tail = append(w.tail, l...)
+	w.tail = append(w.tail, '\n')
+	if len(w.tail) > openCodeStderrKeep {
+		w.tail = append(w.tail[:0], w.tail[len(w.tail)-openCodeStderrKeep:]...)
+	}
+}
+
+// flushLocked procesa la última línea si no terminó en salto de línea.
+func (w *openCodeStderr) flushLocked() {
+	if len(w.partial) > 0 {
+		w.lineLocked(string(w.partial))
+		w.partial = w.partial[:0]
+	}
+}
+
+// quotaHit indica si el agente principal informó de la cuota gratuita agotada.
+func (w *openCodeStderr) quotaHit() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.flushLocked()
+	return w.quota
+}
+
+// String devuelve el resto conservado (sin el registro).
+func (w *openCodeStderr) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.flushLocked()
+	return string(w.tail)
+}
+
+// openCodeMainAgentLine indica si una línea del registro no viene de un
+// agente secundario (título, resumen, compactación o subagente).
+func openCodeMainAgentLine(l string) bool {
+	for _, f := range strings.Fields(l) {
+		k, v, ok := strings.Cut(f, "=")
+		if !ok {
+			continue
+		}
+		v = strings.ToLower(strings.Trim(v, `"'`))
+		switch strings.ToLower(k) {
+		case "agent":
+			if openCodeSecondaryAgents[v] {
+				return false
+			}
+		case "small":
+			if v == "true" {
+				return false
+			}
+		case "mode":
+			if v == "subagent" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // extractJSONObject localiza un objeto JSON en raw (directamente o en la última

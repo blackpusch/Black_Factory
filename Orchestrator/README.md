@@ -81,7 +81,7 @@ ahorrar cuota donde el riesgo es bajo. Tres candados, todos de fallo cerrado:
    valor o con un archivo inválido, se descartan con un aviso `[bf] … descartado:
    proveedor gratuito no permitido aquí`. Los repositorios con código de empresa
    no lo declaran nunca. Ninguna bandera de la CLI concede el permiso.
-3. **Solo lectura:** `opencode run --pure --format json` recibe
+3. **Solo lectura:** `opencode run --pure --print-logs --format json` recibe
    `OPENCODE_CONFIG_CONTENT` con `edit`, `bash`, `webfetch`, `websearch` y
    `external_directory` en `deny`. `grok --output-format json` solo tiene
    `--tools Read,Grep,Glob`, sin memoria, subagentes, plan ni búsqueda web. Los
@@ -109,6 +109,83 @@ intake con Claude primero y los gratuitos al final):
 ```
 
 (`binary` debe ser una ruta absoluta; `~` es solo para el ejemplo.)
+
+#### Intake con un gratuito (`free_providers`): carpeta aislada
+
+Un gratuito no admite carpetas adicionales, y ese rechazo no se relaja. Por
+eso, cuando el candidato de `intake` es `opencode` o `grok`, BF comprueba
+primero `"free_providers": true` en el `.blackfactory.json` de `HEAD` (sin
+`free_providers` no se crea ninguna carpeta ni se copia nada) y después prepara
+una carpeta temporal nueva que es su único directorio de trabajo, sin
+`AddDirs`.
+
+**Qué recibe el gratuito** (todo dentro de esa carpeta):
+
+- `copia/`: los archivos versionados en el commit `HEAD` del repositorio
+  destino, leídos con git (`ls-tree` y `cat-file`), nunca del disco. Conserva
+  las rutas relativas y son archivos normales sin permiso de ejecución.
+- `omitidos.txt`: las rutas de `HEAD` que no se copiaron, con el motivo, para
+  que el modelo sepa que existen.
+- `criterios.md`: copia de `1_Intake/skills/intake-triage/SKILL.md`.
+- Un prompt propio que pide lo mismo y con las mismas claves JSON, nombra
+  `copia/` y `criterios.md` y pide `affected_paths` relativo a `copia/`, sin ese
+  prefijo. Si el motor pide corregir la respuesta, el reintento lleva el mismo
+  aviso que para cualquier proveedor, y las validaciones del intake no cambian.
+  Si lo rechazado son rutas de `affected_paths`, el gratuito recibe ese aviso
+  con cada ruta que escribió, pero sin el detalle que sale del disco (entradas
+  sugeridas, que podrían ser archivos sin versionar o ignorados, ni errores con
+  rutas absolutas del equipo); para corregirlas consulta `copia/` y
+  `omitidos.txt`.
+
+**Qué no recibe:** la bóveda, las lecciones, la carpeta de la factoría ni
+ninguna ruta absoluta del equipo; tampoco archivos sin versionar, ignorados ni
+cambios sin commit, ni `.git`, enlaces simbólicos o submódulos. Se omiten, en
+cualquier carpeta y sin distinguir mayúsculas, los archivos que un agente
+cargaría como configuración o instrucciones propias (`AGENTS.md`, `CLAUDE.md`,
+`GEMINI.md`, `GROK.md`, `opencode.json`, `opencode.jsonc`) y las carpetas
+`.opencode/`, `.claude/`, `.grok/`, `.gemini/`, `.codex/` y `.agents/`. Toda ruta
+que saldría de la carpeta se rechaza. Los demás proveedores reciben exactamente
+el prompt y las carpetas de siempre (repositorio, bóveda y factoría).
+
+La carpeta se borra siempre al terminar: con éxito, con error y con cancelación.
+
+**Qué pasa si falla:**
+
+- Si no se puede preparar la carpeta (sin git, sin `HEAD` o un error al
+  escribir), el gratuito se descarta con un aviso `[bf] intake: … descartado: no
+  se pudo preparar su carpeta aislada` y se prueba el siguiente. No se le llama.
+- Cualquier error de un gratuito del intake que no sea una cancelación de la
+  persona pasa al siguiente de la cadena, con un aviso que nombra al proveedor y
+  el motivo. Si no queda ninguno y antes un candidato no gratuito falló por
+  cuota o tiempo, se devuelve ese error y la corrida queda en `paused-quota`
+  (reanudable); si no lo hubo, se devuelve el error del gratuito. Los no
+  gratuitos y los demás roles tratan los errores como siempre.
+- **Cuota agotada de `opencode`** (en todos los roles que lo usan). Cuando se
+  acaba el uso gratuito, `opencode run` no termina ni escribe nada en su salida:
+  reintenta en silencio hasta el tiempo límite. El motivo solo aparece en su
+  registro, por eso BF lo ejecuta con `--print-logs` y lee la salida de errores
+  mientras llega. Si una línea `ERROR` del agente principal de la sesión dice
+  `Free usage limit reached`, BF mata el proceso con su grupo y devuelve
+  `ErrQuota` de inmediato (la cadena pasa al siguiente o la corrida se pausa).
+  No cuenta el mismo texto en la respuesta del modelo (salida estándar) ni en el
+  agente secundario que pone título a la sesión (`agent=title`, `small=true`),
+  ni en otros agentes internos (`summary`, `compaction`, subagentes). El
+  registro no se guarda ni se muestra: de la salida de errores solo se conserva
+  un resto acotado con lo que no es registro y los errores del agente
+  principal, recortados.
+
+**Dos límites:**
+
+1. **Un modelo gratuito puede conservar lo que recibe.** La copia de `HEAD` sale
+   del equipo hacia un servicio que puede guardarla o usarla para entrenar. Solo
+   debe activarse `free_providers` en repositorios cuyo código pueda ser
+   público.
+2. **BF no puede impedir que `grok` lea fuera de la carpeta.** `grok` se
+   ejecuta en la carpeta aislada con `--tools Read,Grep,Glob`, pero no tiene un
+   permiso equivalente al `external_directory: deny` que sí tiene `opencode`:
+   si el modelo pide una ruta absoluta de fuera, nada en BF se lo impide. Lo
+   que BF garantiza es que el prompt y la carpeta no le dan ninguna ruta del
+   equipo.
 
 ## Carril corto (`short_lane`)
 

@@ -326,6 +326,25 @@ func worktreeFingerprint(worktree string) string {
 }
 
 func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string, error) {
+	return r.agentWithFree(ctx, role, req, nil)
+}
+
+// freeIntakeRequest es lo que recibe un candidato gratuito del intake en
+// lugar de las carpetas y el prompt de los demás: su prompt propio y la skill
+// que se copia como criterios.md en su carpeta aislada.
+type freeIntakeRequest struct {
+	prompt   string
+	criteria string
+}
+
+// agentWithFree recorre la cadena del rol como agent. En intake, un candidato
+// gratuito con free != nil recibe una carpeta aislada (copia de HEAD y
+// criterios) como único directorio de trabajo, sin AddDirs y con free.prompt;
+// si no se puede preparar, se descarta sin llamarlo. Cualquier error de un
+// gratuito del intake que no sea una cancelación pasa al siguiente candidato;
+// si no queda ninguno, se devuelve la cuota o el tiempo agotado de un no
+// gratuito anterior y, si no lo hubo, el error del gratuito.
+func (r *run) agentWithFree(ctx context.Context, role string, req AgentRequest, free *freeIntakeRequest) (string, error) {
 	req.Role = role
 	candidates := append([]Agent{r.o.Agents[role]}, r.fallbacksFor(role)...)
 	isReviewer := strings.HasPrefix(role, "reviewer:")
@@ -337,6 +356,8 @@ func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string,
 		prevName           string
 		lastReason         string
 		rotatedFromPrimary Agent
+		freeOut            string
+		freeErr            error // último error de un gratuito del intake
 	)
 
 	for i, cand := range candidates {
@@ -369,11 +390,48 @@ func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string,
 			r.logf("%s: %s en %s; uso el respaldo %s", role, lastReason, prevName, cand.Name())
 		}
 
-		out, err := r.invokeWithNetworkRetry(ctx, role, cand, req)
+		freeIntake := role == "intake" && IsFreeAgent(cand)
+		var (
+			out string
+			err error
+		)
+		if freeIntake && free != nil {
+			// El permiso free_providers ya se comprobó arriba: sin él no se
+			// llega aquí y no se copia nada.
+			called := false
+			dirErr := withFreeIntakeDir(ctx, r.o.Repo, free.criteria, func(dir string) error {
+				called = true
+				freq := req
+				freq.WorkDir, freq.AddDirs, freq.Prompt = dir, nil, free.prompt
+				out, err = r.invokeWithNetworkRetry(ctx, role, cand, freq)
+				return nil
+			})
+			if !called {
+				if cerr := ctx.Err(); cerr != nil {
+					return "", cerr
+				}
+				r.logf("%s: %s descartado: no se pudo preparar su carpeta aislada: %v", role, cand.Name(), dirErr)
+				freeOut, freeErr = "", fmt.Errorf("%s (%s): no se pudo preparar la carpeta aislada: %w", cand.Name(), role, dirErr)
+				continue
+			}
+			if dirErr != nil {
+				r.logf("%s: aviso: %v", role, dirErr)
+			}
+		} else {
+			out, err = r.invokeWithNetworkRetry(ctx, role, cand, req)
+		}
 		isQuota := errors.Is(err, ErrQuota)
 		isTimeout := errors.Is(err, ErrTimeout)
 		if err == nil {
 			return out, nil
+		}
+		if freeIntake {
+			if cerr := ctx.Err(); cerr != nil {
+				return out, err
+			}
+			r.logf("%s: el proveedor gratuito %s falló (%v); paso al siguiente candidato", role, cand.Name(), err)
+			freeOut, freeErr = out, err
+			continue
 		}
 		if !isQuota && !isTimeout {
 			return out, err
@@ -389,6 +447,9 @@ func (r *run) agent(ctx context.Context, role string, req AgentRequest) (string,
 
 	if lastErr != nil {
 		return lastOut, lastErr
+	}
+	if freeErr != nil {
+		return freeOut, freeErr
 	}
 	return "", fmt.Errorf("%s: ningún agente disponible fuera de las familias que construyeron el código (%s)", role, sortedFamilyKeys(usedChef))
 }
