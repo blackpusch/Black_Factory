@@ -26,6 +26,12 @@ type CheckResult struct {
 	ExitCode int    `json:"exit_code"`
 	// Reused indica que el resultado procede del anillo o de una entrada anterior del mismo comando.
 	Reused bool `json:"reused,omitempty"`
+	// DurationMs es lo que tardó el comando, según su evidencia. Un resultado
+	// reutilizado no gastó tiempo aquí y no la lleva; tampoco la llevan los
+	// registros anteriores a este campo.
+	DurationMs int64 `json:"duration_ms,omitempty"`
+	// TimedOut indica que el comando venció su tiempo límite.
+	TimedOut bool `json:"timed_out,omitempty"`
 	// Failures son las líneas de fallo de la salida (qué prueba falló), si las hay.
 	Failures []string `json:"failures,omitempty"`
 	// FailuresTruncated: hubo más líneas de fallo que las conservadas.
@@ -118,6 +124,7 @@ func RunChecksWithKnown(dir string, checks []CheckResult, known map[string]ring.
 			out[i].Chunk, out[i].Command = c.Chunk, c.Command
 			out[i].Failures = slices.Clone(out[j].Failures)
 			out[i].Reused = true
+			out[i].DurationMs = 0
 			outputs[i] = outputs[j]
 			continue
 		}
@@ -134,7 +141,10 @@ func RunChecksWithKnown(dir string, checks []CheckResult, known map[string]ring.
 		}
 		out[i] = CheckResult{
 			Chunk: c.Chunk, Command: c.Command, ExitCode: ev.ExitCode, Reused: reused,
-			Failures: ev.Failures, FailuresTruncated: ev.FailuresTruncated,
+			Failures: ev.Failures, FailuresTruncated: ev.FailuresTruncated, TimedOut: ev.TimedOut,
+		}
+		if !reused {
+			out[i].DurationMs = ev.DurationMs
 		}
 		outputs[i] = ev.Output
 	}

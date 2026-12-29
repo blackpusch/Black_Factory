@@ -234,6 +234,242 @@ func TestCLIStatsAndValidationFlags(t *testing.T) {
 	}
 }
 
+// statsCLI ejecuta bf stats sobre tel y exige el código de salida.
+func statsCLI(t *testing.T, wantCode int, tel string, flags ...string) (out, errOut string) {
+	t.Helper()
+	cfg := writeStubModelsConfig(t, t.TempDir(), false)
+	var o, e bytes.Buffer
+	args := append([]string{"stats", "--config", cfg, "--telemetry", tel}, flags...)
+	if code := run(context.Background(), args, strings.NewReader(""), &o, &e); code != wantCode {
+		t.Fatalf("bf stats %v = %d, quería %d\n%s%s", flags, code, wantCode, o.String(), e.String())
+	}
+	return o.String(), e.String()
+}
+
+func writeEvents(t *testing.T, lines ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// hasRow comprueba que alguna línea de la tabla tiene exactamente esos campos.
+func hasRow(out, want string) bool {
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Join(strings.Fields(l), " ") == want {
+			return true
+		}
+	}
+	return false
+}
+
+func timesJSON(t *testing.T, tel string, flags ...string) orchestrator.TimesReport {
+	t.Helper()
+	out, _ := statsCLI(t, exitOK, tel, append([]string{"--times", "--json"}, flags...)...)
+	var rep orchestrator.TimesReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("JSON inválido: %v\n%s", err, out)
+	}
+	return rep
+}
+
+func wantMs(t *testing.T, what string, got *int64, want int64) {
+	t.Helper()
+	if got == nil {
+		t.Errorf("%s: sin dato, quería %d ms", what, want)
+	} else if *got != want {
+		t.Errorf("%s = %d ms, quería %d ms", what, *got, want)
+	}
+}
+
+// Eventos de ejemplo: alpha tiene de todo; beta, un agente y una comprobación.
+var timesEvents = []string{
+	`{"ts":"2026-12-20T10:00:00Z","project":"alpha","work_item":"WI-1.md","stage":"chef","role":"chef","actor":"codex","outcome":"ok","tokens_in":10,"tokens_out":2,"duration_ms":60000}`,
+	`{"ts":"2026-12-20T10:01:00Z","project":"alpha","work_item":"WI-1.md","stage":"reviewer:quality","role":"reviewer:quality","actor":"claude","outcome":"ok","duration_ms":120000}`,
+	`{"ts":"2026-12-20T10:02:00Z","project":"alpha","work_item":"WI-1.md","stage":"comprobaciones","actor":"plan","outcome":"ok","duration_ms":60000,"ejecutados":1,"comandos":[{"hash":"aaa","duration_ms":60000,"exit_code":0,"texto":"go test ./..."}]}`,
+	`{"ts":"2026-12-20T10:03:00Z","project":"alpha","work_item":"WI-1.md","stage":"comprobaciones","actor":"chunk","outcome":"ok","duration_ms":210000,"ejecutados":3,"comandos":[{"hash":"aaa","duration_ms":120000,"exit_code":0,"texto":"go test ./..."},{"hash":"aaa","duration_ms":60000,"exit_code":1,"texto":"go test ./...","roja":true},{"hash":"bbb","duration_ms":30000,"exit_code":0,"texto":"go vet ./..."}]}`,
+	`{"ts":"2026-12-20T10:04:00Z","project":"alpha","work_item":"WI-1.md","stage":"comprobaciones","actor":"reverify","outcome":"ok","duration_ms":0,"reutilizados":1,"comandos":[{"hash":"aaa","exit_code":0,"texto":"go test ./...","reutilizado":true}]}`,
+	`{"ts":"2026-12-20T10:04:01Z","project":"alpha","work_item":"WI-1.md","stage":"3_Builder","actor":"reverify","outcome":"passed=true","duration_ms":900}`,
+	`{"ts":"2026-12-20T10:05:00Z","project":"alpha","work_item":"WI-1.md","stage":"espera","actor":"resume","outcome":"ok","duration_ms":600000,"motivo":"persona:firma"}`,
+	`{"ts":"2026-12-20T10:06:00Z","project":"alpha","work_item":"WI-1.md","stage":"espera","actor":"resume","outcome":"ok","duration_ms":300000,"motivo":"cuota"}`,
+	`{"ts":"2026-12-20T10:07:00Z","project":"beta","work_item":"WI-1.md","stage":"chef","role":"chef","actor":"codex","outcome":"ok","duration_ms":30000}`,
+	`{"ts":"2026-12-20T10:08:00Z","project":"beta","work_item":"WI-1.md","stage":"comprobaciones","actor":"integrate","outcome":"ok","duration_ms":240000,"ejecutados":1,"comandos":[{"hash":"aaa","duration_ms":240000,"exit_code":0,"texto":"go test ./..."}]}`,
+}
+
+func TestStatsTimesTotalsAndRepeats(t *testing.T) {
+	t.Parallel()
+	tel := writeEvents(t, timesEvents...)
+	rep := timesJSON(t, tel)
+	if len(rep.Projects) != 2 || rep.Projects[0].Project != "alpha" || rep.Projects[1].Project != "beta" {
+		t.Fatalf("proyectos: %+v", rep.Projects)
+	}
+	alpha := rep.Projects[0]
+	wantMs(t, "agentes de alpha", alpha.Agents.DurationMs, 180000)
+	wantMs(t, "agentes en total", rep.Total.Agents.DurationMs, 210000)
+	wantMs(t, "comprobaciones en total", rep.Total.Checks.Total.DurationMs, 510000)
+	wantMs(t, "espera en total", rep.Total.Waits.Total.DurationMs, 900000)
+	phases := map[string]*int64{}
+	for _, n := range append(rep.Total.Checks.By, rep.Total.Waits.By...) {
+		phases[n.Name] = n.DurationMs
+	}
+	for name, ms := range map[string]int64{"plan": 60000, "chunk": 210000, "reverify": 0, "integrate": 240000, "persona:firma": 600000, "cuota": 300000} {
+		wantMs(t, name, phases[name], ms)
+	}
+	// El reutilizado no cuenta como ejecución: 60, 120, 60 y 240 s.
+	if c := rep.Total.Commands; len(c) != 2 || c[0].Hash != "aaa" || c[0].Runs != 4 || c[1].Hash != "bbb" || c[1].Runs != 1 {
+		t.Fatalf("comandos: %+v", c)
+	}
+	wantMs(t, "tiempo de aaa", rep.Total.Commands[0].DurationMs, 480000)
+	wantMs(t, "mediana de aaa", rep.Total.Commands[0].MedianMs, 90000)
+	// beta ejecuta el mismo comando en otra tarea con igual nombre: no es repetición.
+	if r := rep.Total.Repeats; len(r) != 1 || r[0].Project != "alpha" || r[0].WorkItem != "WI-1.md" || r[0].Repeats != 2 || len(r[0].Commands) != 1 {
+		t.Fatalf("repeticiones: %+v", r)
+	}
+	wantMs(t, "tiempo repetido", rep.Total.Repeats[0].DurationMs, 180000)
+
+	out, _ := statsCLI(t, exitOK, tel, "--times")
+	for _, row := range []string{
+		"== PROYECTO alpha ==", "== PROYECTO beta ==", "== TOTAL ==",
+		"agentes 3.5 3", "comprobaciones 8.5 4", "· chunk 3.5 1", "espera 15.0 2", "· persona:firma 10.0 1",
+		"aaa 8.0 4 90.0 go test ./...", "alpha WI-1.md 2 3.0 aaa go test ./...",
+	} {
+		if !hasRow(out, row) {
+			t.Errorf("falta la fila %q:\n%s", row, out)
+		}
+	}
+	if !strings.Contains(out, "revisores en paralelo se suman") {
+		t.Errorf("no aclara que es tiempo de trabajo:\n%s", out)
+	}
+
+	only, _ := statsCLI(t, exitOK, tel, "--times", "--project", "beta")
+	if strings.Contains(only, "alpha") || !hasRow(only, "agentes 0.5 1") || !hasRow(only, "comprobaciones 4.0 1") {
+		t.Errorf("--project beta:\n%s", only)
+	}
+}
+
+// Lo que no se midió sale como «sin dato» (null en JSON), nunca como 0.
+func TestStatsTimesOldEventsWithoutData(t *testing.T) {
+	t.Parallel()
+	tel := writeEvents(t,
+		`{"ts":"2026-01-10T10:00:00Z","project":"alpha","work_item":"WI-1.md","stage":"chef","actor":"codex","outcome":"ok"}`,
+		`{"ts":"2026-01-10T10:01:00Z","project":"alpha","work_item":"WI-1.md","stage":"3_Builder","actor":"reverify","outcome":"passed=true","duration_ms":0}`,
+		`{"ts":"2026-01-10T10:02:00Z","project":"alpha","work_item":"WI-1.md","stage":"6_Filtro_de_Riesgo","actor":"integrate","outcome":"applied=true","duration_ms":0}`,
+		`una línea que no es JSON`)
+	out, _ := statsCLI(t, exitOK, tel, "--times")
+	for _, row := range []string{"agentes sin dato 1", "comprobaciones sin dato 2", "· reverify sin dato 1", "· integrate sin dato 1", "espera sin dato 0"} {
+		if !hasRow(out, row) {
+			t.Errorf("falta la fila %q:\n%s", row, out)
+		}
+	}
+	if strings.Contains(out, "0.0") {
+		t.Errorf("una duración sin medir sale como 0:\n%s", out)
+	}
+	rep := timesJSON(t, tel)
+	if rep.Total.Agents.DurationMs != nil || rep.Total.Checks.Total.DurationMs != nil || rep.Total.Waits.Total.DurationMs != nil {
+		t.Errorf("JSON: %+v", rep.Total)
+	}
+
+	// Mezclados con eventos medidos, el total avisa de cuántos faltan.
+	mixed, _ := statsCLI(t, exitOK, tel, "--times", "--also", writeEvents(t, timesEvents[0]))
+	if !hasRow(mixed, "agentes 1.0 (+1 sin dato) 2") {
+		t.Errorf("mezcla de eventos medidos y antiguos:\n%s", mixed)
+	}
+}
+
+func TestStatsTimesTopTenCommands(t *testing.T) {
+	t.Parallel()
+	var lines []string
+	for i := 1; i <= 12; i++ {
+		lines = append(lines, fmt.Sprintf(`{"ts":"2026-12-20T10:00:00Z","project":"alpha","work_item":"WI-%d.md","stage":"comprobaciones","actor":"plan","duration_ms":%d,"comandos":[{"hash":"h%02d","duration_ms":%d,"exit_code":0,"texto":"cmd %d"}]}`, i, i*1000, i, i*1000, i))
+	}
+	c := timesJSON(t, writeEvents(t, lines...)).Total.Commands
+	if len(c) != 10 || c[0].Hash != "h12" || c[9].Hash != "h03" {
+		t.Fatalf("los diez comandos con más tiempo: %+v", c)
+	}
+}
+
+// --also une sin duplicar, en las dos vistas, y no modifica ningún archivo.
+func TestStatsAlsoMergesWithoutDuplicates(t *testing.T) {
+	t.Parallel()
+	a := writeEvents(t, timesEvents[:7]...)
+	b := writeEvents(t, timesEvents[4:9]...) // 4, 5 y 6 están en los dos
+	c := writeEvents(t, timesEvents[8:]...)  // 8 está en b y en c
+	files := []string{a, b, c}
+	before := map[string]string{}
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before[f] = string(raw)
+	}
+	// Una corrida estancada: el barrido de bf stats escribiría en la telemetría.
+	work := filepath.Join(t.TempDir(), "work")
+	rec := filepath.Join(work, "runs", "WI-9.json")
+	if err := os.MkdirAll(filepath.Dir(rec), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rec, []byte(`{"stage":"building","work_item":"WI-9.md","project":"alpha"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-90 * 24 * time.Hour)
+	if err := os.Chtimes(rec, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	whole := writeEvents(t, timesEvents...)
+	for _, view := range [][]string{nil, {"--times"}, {"--times", "--json"}, {"--project", "alpha"}} {
+		want, _ := statsCLI(t, exitOK, whole, view...)
+		got, _ := statsCLI(t, exitOK, a, append([]string{"--workdir", work, "--also", b, "--also", c}, view...)...)
+		if got != want {
+			t.Errorf("bf stats %v con --also:\n%s\nquería:\n%s", view, got, want)
+		}
+	}
+	for _, f := range files {
+		if raw, err := os.ReadFile(f); err != nil || string(raw) != before[f] {
+			t.Errorf("%s cambió (%v):\n%s", f, err, raw)
+		}
+	}
+}
+
+func TestStatsAlsoErrors(t *testing.T) {
+	t.Parallel()
+	tel := writeEvents(t, timesEvents...)
+	missing := filepath.Join(t.TempDir(), "no-existe.jsonl")
+	for _, view := range [][]string{nil, {"--times"}} {
+		out, errOut := statsCLI(t, exitError, tel, append([]string{"--also", missing}, view...)...)
+		if out != "" || !strings.Contains(errOut, missing) {
+			t.Errorf("bf stats %v con un archivo ausente: out=%q err=%q", view, out, errOut)
+		}
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Errorf("bf stats creó el archivo ausente: %v", err)
+	}
+	statsCLI(t, exitUsage, tel, "--tasks", "--also", tel)
+	statsCLI(t, exitUsage, tel, "--post-integrate", "--times")
+}
+
+// Sin opciones nuevas la salida es la de siempre: los eventos de comprobaciones
+// y de espera no cuentan, y dos líneas idénticas de un archivo cuentan dos veces.
+func TestStatsWithoutOptionsUnchanged(t *testing.T) {
+	t.Parallel()
+	agent := `{"ts":"2026-12-20T10:00:00Z","project":"p","role":"chef","actor":"claude","outcome":"ok","cost_usd":0.625,"duration_ms":60000}`
+	out, _ := statsCLI(t, exitOK, writeEvents(t, agent, agent, timesEvents[2], timesEvents[5], timesEvents[6]))
+	const want = `AGENTE  llamadas  entrada  salida  caché leída  razonamiento  coste USD  minutos  cuota/errores
+claude  2         0        0       0            0             1.2500     2.0      0/0
+
+ROL   llamadas  entrada  salida  caché leída  razonamiento  coste USD  minutos  cuota/errores
+chef  2         0        0       0            0             1.2500     2.0      0/0
+
+TOTAL: 2 llamadas · 0 tokens de entrada · 0 de salida · 0 de caché leída · 1.2500 USD informados (solo claude informa coste)
+`
+	if out != want {
+		t.Fatalf("cambió la salida de bf stats:\n%s\nquería:\n%s", out, want)
+	}
+}
+
 func TestCLIRetroLessonStatusDecision(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

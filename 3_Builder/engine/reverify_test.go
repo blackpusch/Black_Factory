@@ -79,6 +79,57 @@ func TestRunChecksWithKnownReusesEvidence(t *testing.T) {
 	}
 }
 
+func TestCheckResultDuration(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX")
+	}
+	const slow, known = "sleep 0.1; exit 3", "echo conocido"
+	results, _, err := RunChecksWithKnown(t.TempDir(), []CheckResult{
+		{Chunk: "uno", Command: slow}, {Chunk: "dos", Command: slow}, {Chunk: "tres", Command: known},
+	}, map[string]ring.Evidence{known: {Command: known, DurationMs: 900, TimedOut: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := results[0]; r.Reused || r.ExitCode != 3 || r.DurationMs < 50 {
+		t.Errorf("el comando ejecutado lleva la duración de su evidencia: %+v", r)
+	}
+	for _, r := range results[1:] {
+		if !r.Reused || r.DurationMs != 0 {
+			t.Errorf("un resultado reutilizado no suma tiempo: %+v", r)
+		}
+	}
+	if results[0].TimedOut || !results[2].TimedOut {
+		t.Errorf("timed_out sale de la evidencia: %+v", results)
+	}
+	for i, want := range []bool{true, false, false} {
+		js, err := json.Marshal(results[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(js), `"duration_ms"`) != want {
+			t.Errorf("duration_ms en el resultado %d: %s", i, js)
+		}
+	}
+}
+
+func TestReverificationReadsOldFile(t *testing.T) {
+	t.Parallel()
+	const old = `{"head":"abc","results":[{"chunk":"uno","command":"go test","exit_code":0,"reused":true},` +
+		`{"chunk":"dos","command":"go vet","exit_code":1,"failures":["TestA"]}],"passed":false,"at":"2026-01-02T03:04:05Z"}`
+	var rv Reverification
+	if err := json.Unmarshal([]byte(old), &rv); err != nil {
+		t.Fatal(err)
+	}
+	if rv.Head != "abc" || rv.Passed || len(rv.Results) != 2 || !rv.Results[0].Reused || rv.Results[1].ExitCode != 1 {
+		t.Fatalf("registro antiguo mal leído: %+v", rv)
+	}
+	// Al volver a escribirlo no aparecen duraciones que nadie midió.
+	if js, err := json.Marshal(rv); err != nil || string(js) != old {
+		t.Fatalf("registro antiguo reescrito: %s, %v", js, err)
+	}
+}
+
 func TestEvidenceAtHeadFiltersLastAttempts(t *testing.T) {
 	t.Parallel()
 	chunks := []ring.Chunk{

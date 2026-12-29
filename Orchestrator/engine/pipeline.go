@@ -115,6 +115,9 @@ type run struct {
 	mu           sync.Mutex // eventos desde revisores en paralelo y familias del chef
 	chefFamilies map[string]bool
 	freeAllowed  *bool // permiso de proveedores gratuitos del repo (se lee una vez)
+	// waiting es el record que lee Resume, hasta que la corrida continúa (endWait).
+	waiting     *Record
+	waitingPath string
 }
 
 // freeProvidersAllowed lee una sola vez el permiso del repositorio destino
@@ -529,8 +532,15 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 	return res.Output, err
 }
 
-// finish convierte los fallos de cuota, tiempo límite o red en pausas reanudables.
+// finish cierra la corrida (ver settle) y anota desde cuándo y por qué espera.
 func (r *run) finish(err error) (Result, error) {
+	res, ferr := r.settle(err)
+	r.markStop(err)
+	return res, ferr
+}
+
+// settle convierte los fallos de cuota, tiempo límite o red en pausas reanudables.
+func (r *run) settle(err error) (Result, error) {
 	var when string
 	switch {
 	case errors.Is(err, ErrQuota), errors.Is(err, ErrTimeout):
@@ -877,6 +887,7 @@ func (r *run) ringLoop(ctx context.Context) error {
 			cfg := r.gengisCfg("")
 			cleanOut = bfcore.RedactAllG4(strings.TrimSpace(chefOut))
 			cfg.ChefOutput = cleanOut
+			r.checksStart(checksChunk, len(c.VerifyCommands)+len(c.RedChecks))
 			if err := ring.CheckChunk(ctx, cfg); err != nil {
 				return fmt.Errorf("gengis check: %w", err)
 			}
@@ -887,6 +898,10 @@ func (r *run) ringLoop(ctx context.Context) error {
 		}
 		cc := st.Chunks[st.Index]
 		att := cc.Attempts[len(cc.Attempts)-1]
+		if !pending { // un intento ya comprobado antes de reanudar no se cuenta otra vez
+			r.checksDone(checksChunk, append(timedEvidence(att.Evidence, false), timedEvidence(att.RedEvidence, true)...),
+				map[string]any{"chunk": cc.ID, "attempt": att.N})
+		}
 		if r.o.AutoDecide && !att.QAPassed && beforeFP != "" && chefNeedsClarification(cleanOut) &&
 			worktreeFingerprint(man.Worktree) == beforeFP {
 			// Dejar listo el siguiente intento para bf resume, sin iniciarlo aquí.
@@ -1013,11 +1028,16 @@ func (r *run) afterPlan(ctx context.Context) (Result, error) {
 		}
 		// Todas las verificaciones deben cumplirse sobre el HEAD final (un chunk
 		// pudo verificar un estado intermedio): se comprueba antes de gastar revisores.
-		rv, outputs, err := builder.Reverify(r.res.TaskDir, r.o.Now())
+		planned, _ := builder.VerifyCommands(r.res.TaskDir) // solo para el aviso: Reverify da el error
+		r.checksStart(checksReverify, distinctCommands(planned))
+		start := r.o.Now()
+		rv, outputs, err := builder.Reverify(r.res.TaskDir, start)
 		if err != nil {
 			return r.res, fmt.Errorf("build reverify: %w", err)
 		}
-		r.event("3_Builder", "reverify", fmt.Sprintf("passed=%v", rv.Passed), 0, nil)
+		elapsed := r.o.Now().Sub(start)
+		r.checksDone(checksReverify, timedResults(rv.Results), nil)
+		r.event("3_Builder", "reverify", fmt.Sprintf("passed=%v", rv.Passed), elapsed, nil)
 		if !rv.Passed {
 			var bad []string
 			for i, c := range rv.Results {
@@ -1067,11 +1087,12 @@ func (r *run) afterPlan(ctx context.Context) (Result, error) {
 }
 
 func (r *run) reviewAndDecide(ctx context.Context) (approver.Decision, error) {
-	p, err := reviewers.Packet(r.res.TaskDir, r.o.Vault, r.o.Now())
+	start := r.o.Now()
+	p, err := reviewers.Packet(r.res.TaskDir, r.o.Vault, start)
 	if err != nil {
 		return approver.Decision{}, fmt.Errorf("review packet: %w", err)
 	}
-	r.event("4_Revisores", "packet", fmt.Sprintf("tier-%d", p.Tier), 0, map[string]any{"required": p.Required})
+	r.event("4_Revisores", "packet", fmt.Sprintf("tier-%d", p.Tier), r.o.Now().Sub(start), map[string]any{"required": p.Required})
 	// Un informe del mismo paquete con el worktree sin cambios sigue valiendo
 	// (p. ej., tras reanudar por un review submit agotado, cuota o red): solo
 	// se lanzan los revisores que faltan.
@@ -1258,11 +1279,12 @@ func langPacks(root string, files []string) []string {
 }
 
 func (r *run) gate(ctx context.Context) (Result, error) {
-	g, err := riskgate.Check(r.res.TaskDir, nil, r.o.Now())
+	start := r.o.Now()
+	g, err := riskgate.Check(r.res.TaskDir, nil, start)
 	if err != nil {
 		return r.res, fmt.Errorf("gate check: %w", err)
 	}
-	r.event("6_Filtro_de_Riesgo", "gate", g.Route, 0, map[string]any{
+	r.event("6_Filtro_de_Riesgo", "gate", g.Route, r.o.Now().Sub(start), map[string]any{
 		"reasons": g.Reasons, "soft_notes": g.SoftNotes, "level": g.Level,
 	})
 	if g.Route == riskgate.RouteHITL {
@@ -1296,8 +1318,18 @@ func (r *run) integrate(ctx context.Context) (Result, error) {
 		r.res.Stage, r.res.Message = StageReady, "vía rápida: lista para gate integrate (indica --target y --test para integrar)"
 		return r.res, r.save()
 	}
-	in, err := riskgate.Integrate(r.res.TaskDir, riskgate.IntegrateOptions{Target: r.o.Target, Tests: r.o.Tests, Apply: true, Now: r.o.Now()})
-	r.event("6_Filtro_de_Riesgo", "integrate", fmt.Sprintf("applied=%v", in.Applied), 0, map[string]any{"actions": in.Actions})
+	planned, _ := builder.VerifyCommands(r.res.TaskDir) // solo para el aviso: Integrate da el error
+	for _, t := range r.o.Tests {
+		if strings.TrimSpace(t) != "" {
+			planned = append(planned, builder.CheckResult{Command: t})
+		}
+	}
+	r.checksStart(checksIntegrate, distinctCommands(planned))
+	start := r.o.Now()
+	in, err := riskgate.Integrate(r.res.TaskDir, riskgate.IntegrateOptions{Target: r.o.Target, Tests: r.o.Tests, Apply: true, Now: start})
+	elapsed := r.o.Now().Sub(start)
+	r.checksDone(checksIntegrate, timedResults(in.Checks), nil)
+	r.event("6_Filtro_de_Riesgo", "integrate", fmt.Sprintf("applied=%v", in.Applied), elapsed, map[string]any{"actions": in.Actions})
 	switch {
 	case in.Applied:
 		r.res.Stage, r.res.Message = StageIntegrated, fmt.Sprintf("%s avanzó a %s", r.o.Target, in.MergeCommit)
@@ -1369,6 +1401,10 @@ type Record struct {
 	Tests      []string `json:"tests,omitempty"`
 	AutoDecide bool     `json:"auto_decide,omitempty"`
 	MaxCycles  int      `json:"max_cycles,omitempty"`
+	// Cuándo y por qué se detuvo la corrida (ver markStop). Vacíos en registros
+	// antiguos, en tareas terminadas y mientras la corrida trabaja.
+	PausedAt     string `json:"paused_at,omitempty"`
+	PausedReason string `json:"paused_reason,omitempty"`
 }
 
 // ReadRecord lee el estado de una ejecución (runs/<WI>.json).
@@ -1402,7 +1438,7 @@ func (r *run) save() error {
 	if err := os.MkdirAll(filepath.Join(r.o.WorkDir, "runs"), 0o755); err != nil {
 		return err
 	}
-	js, _ := json.MarshalIndent(Record{
+	return writeRecord(r.recordPath(), Record{
 		Result:          r.res,
 		Project:         r.o.Project,
 		Maturity:        r.o.Maturity,
@@ -1418,8 +1454,15 @@ func (r *run) save() error {
 		Tests:           r.o.Tests,
 		AutoDecide:      r.o.AutoDecide,
 		MaxCycles:       r.o.MaxCycles,
-	}, "", "  ")
-	return os.WriteFile(r.recordPath(), append(js, '\n'), 0o644)
+	})
+}
+
+func writeRecord(path string, rec Record) error {
+	js, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(js, '\n'), 0o644)
 }
 
 // Resume continúa una ejecución detenida (spec aprobada, aprobación HITL
@@ -1468,7 +1511,8 @@ func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
 		return Result{}, err
 	}
 	RegisterWorkdir(o.Telemetry, o.WorkDir)
-	r := &run{o: o, res: rec.Result}
+	waiting := rec // copia con la etapa original, para cerrar la espera sin cambiar nada más
+	r := &run{o: o, res: rec.Result, waiting: &waiting, waitingPath: recordPath}
 	defer r.closeTask()
 	for _, f := range rec.ChefFamilies {
 		r.recordChefFamily(f)
@@ -1480,6 +1524,7 @@ func Resume(ctx context.Context, o Options, recordPath string) (Result, error) {
 	if err != nil {
 		return r.finish(err)
 	}
+	r.markStop(nil)
 	return res, nil
 }
 
@@ -1490,8 +1535,10 @@ func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
 	case StageShortPR:
 		return r.res, fmt.Errorf("la tarea terminó en el carril corto con el PR %s: no hay nada que reanudar", rec.PR)
 	case StageIntake:
+		r.endWait()
 		return r.res, r.fromIntake(ctx)
 	case StageDocDraft:
+		r.endWait()
 		return r.res, r.fromDoc(ctx)
 	case StageHITL:
 		st, err := riskgate.GetStatus(rec.TaskDir)
@@ -1501,6 +1548,7 @@ func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
 		if !st.Cleared {
 			return r.res, errors.New("la ruta HITL aún no tiene aprobación humana vigente (gate approve)")
 		}
+		r.endWait()
 		return r.integrate(ctx)
 	case StageSpecApproval:
 		rep, err := specwriter.GateForRepo(rec.Doc, false, o.Repo)
@@ -1510,6 +1558,7 @@ func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
 		if !rep.OK {
 			return r.res, fmt.Errorf("la spec aún no está aprobada o no pasa su gate:\n%s", issueLines(rep.Issues))
 		}
+		r.endWait()
 		plan, err := builder.Plan(rec.Doc, o.Now())
 		if err != nil {
 			return r.res, err
@@ -1522,6 +1571,7 @@ func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
 		freshPlan = true
 		fallthrough
 	case StagePlanDraft:
+		r.endWait()
 		// Al reanudar (p. ej. tras el bloqueo previo de IRIS en build), un plan
 		// que ya pasa su gate no se vuelve a redactar.
 		if rep, err := specwriter.Gate(r.res.Doc, false); freshPlan || err != nil || !rep.OK {
@@ -1531,6 +1581,9 @@ func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
 			}
 		}
 		return r.build(ctx, r.res.Doc)
+	}
+	if rec.TaskDir != "" {
+		r.endWait()
 	}
 	// Parada en la integración (o lista sin --target): si la aprobación del ciclo
 	// sigue valiendo para el código actual (approver.Verify: mismo HEAD, worktree

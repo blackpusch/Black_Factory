@@ -300,7 +300,9 @@ Al terminar se ejecutarán estas pruebas, que deben pasar: %s.`,
 	for _, c := range r.o.Tests {
 		checks = append(checks, builder.CheckResult{Chunk: "carril-corto", Command: c})
 	}
+	r.checksStart(checksShortLane, distinctCommands(checks))
 	results, _, err := builder.RunChecks(wt, checks)
+	r.checksDone(checksShortLane, timedResults(results), nil)
 	if err != nil {
 		why = append(why, err.Error())
 	}

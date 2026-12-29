@@ -712,8 +712,15 @@ func (r *run) checkPrepCommands(ctx context.Context, taskDir, worktree string) (
 		timeout = ring.QATimeout
 	}
 	runner := ring.ShellRunner{Dir: worktree, Timeout: timeout}
+	r.checksStart(checksPlan, len(cmds))
+	var ran []ring.Evidence
+	// También si se interrumpe: lo ya ejecutado deja su tiempo.
+	defer func() { r.checksDone(checksPlan, timedEvidence(ran, false), nil) }()
 	for _, cmd := range cmds {
 		ev, err := runner.Run(ctx, cmd)
+		if err == nil {
+			ran = append(ran, ev)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", ctx.Err()

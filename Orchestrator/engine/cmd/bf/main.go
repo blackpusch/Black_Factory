@@ -10,6 +10,8 @@
 //	bf check  --request-file pedido.txt [--repo <repo>] [--project <p>] [--vault <v>] [--json]
 //	          (comprueba el pedido sin agentes: G4, rutas del triaje, zonas de riesgo)
 //	bf stats  <workdir>                 (consumo por proveedor y rol)
+//	bf stats  --times [--project P] [--json] [--also events.jsonl]...
+//	          (minutos de agentes, comprobaciones y esperas; --also vale también sin --times)
 //	bf retro  <workdir> [--pin|--discard|--activate L-NNN]  (lecciones aprendidas)
 //	bf pendientes [--vault V] [--import <dir-tarea> --project P | --close P-NNN --by A --evidence E]
 //	bf banco  --role security|quality [--candidate N] [--case <nombre>] [--repeat 1-5]
@@ -119,6 +121,7 @@ Subcomandos:
   check   Comprueba las CLI de agentes y que los revisores no sean de la familia del constructor
           Con --request-file comprueba solo el pedido, sin agentes (G4, rutas del triaje, zonas de riesgo)
   stats   Consumo por proveedor y por rol (tokens, coste, duración) de la telemetría de la factoría [--project p]
+          Con --times, minutos de agentes, comprobaciones y esperas [--json]; --also <archivo> suma otro events.jsonl (repetible)
   retro   Destila lecciones de las tareas terminadas (--pin/--discard/--activate L-NNN para decidir sobre una)
   pendientes  Lista las notas P2/P3 abiertas, importa una tarea o cierra una nota con evidencia
               [--vault V] [--import <dir-tarea> --project P | --close P-NNN --by A --evidence E]
@@ -209,7 +212,10 @@ func (p pipeline) run(ctx context.Context, args []string, in io.Reader, out, err
 	tasksFlag := fs.Bool("tasks", false, "stats: resumen por tarea de los eventos task_closed (retrabajo, etapa final, coste)")
 	postIntegrate := fs.Bool("post-integrate", false, "stats: defectos post-integración (fix:/hotfix:/revert: sobre archivos de tareas integradas)")
 	windowDays := fs.Int("window-days", orchestrator.DefaultDefectWindowDays, "stats --post-integrate: ventana en días tras integrar")
-	jsonOut := fs.Bool("json", false, "stats --tasks / --post-integrate, check --request-file: salida JSON")
+	timesFlag := fs.Bool("times", false, "stats: minutos de agentes, de comprobaciones por fase y de espera por motivo, comandos más lentos y repetidos")
+	var also multi
+	fs.Var(&also, "also", "stats [--times]: suma otro events.jsonl sin contar dos veces las líneas idénticas; solo lo lee (repetible)")
+	jsonOut := fs.Bool("json", false, "stats --tasks / --post-integrate / --times, check --request-file: salida JSON")
 	byFile := fs.Bool("by-file", false, "stats --post-integrate: muestra también la atribución por archivo (apoyo)")
 	var extraRepos multi
 	fs.Var(&extraRepos, "target-repo", "stats --post-integrate: repositorio destino adicional (repetible)")
@@ -282,12 +288,17 @@ func (p pipeline) run(ctx context.Context, args []string, in io.Reader, out, err
 	if sub == "retro" && *pin+*discard+*activate != "" {
 		return lessonStatus(*vault, *pin, *discard, *activate, out, errOut)
 	}
+	if sub == "stats" && (*timesFlag || len(also) > 0) && (*tasksFlag || *postIntegrate) {
+		fmt.Fprintln(errOut, "--times y --also no se combinan con --tasks ni --post-integrate")
+		return exitUsage
+	}
 	cfg, err := orchestrator.LoadConfig(*cfgPath)
 	if err != nil {
 		fmt.Fprintln(errOut, "error:", err)
 		return exitError
 	}
-	if sub == "stats" || sub == "check" {
+	// --times y --also solo leen: el barrido escribiría en la telemetría.
+	if (sub == "stats" && !*timesFlag && len(also) == 0) || sub == "check" {
 		sweepAbandoned(cfg, *telemetry, *workdir, errOut)
 	}
 	if sub == "stats" && *tasksFlag {
@@ -338,7 +349,21 @@ func (p pipeline) run(ctx context.Context, args []string, in io.Reader, out, err
 				path = legacy
 			}
 		}
-		if err := orchestrator.Stats(path, *project, out); err != nil {
+		if *timesFlag {
+			rep, err := orchestrator.TimeStats(path, *project, also...)
+			if err != nil {
+				fmt.Fprintln(errOut, "error:", err)
+				return exitError
+			}
+			if *jsonOut {
+				js, _ := json.MarshalIndent(rep, "", "  ")
+				fmt.Fprintln(out, string(js))
+			} else {
+				orchestrator.PrintTimesReport(out, rep, *project != "")
+			}
+			return exitOK
+		}
+		if err := orchestrator.Stats(path, *project, out, also...); err != nil {
 			fmt.Fprintln(errOut, "error:", err)
 			return exitError
 		}

@@ -572,6 +572,37 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
   `task_closed` (el último de cada WorkItem): etapa final, ruta del gate,
   horas, intentos de QA, ciclos, retrabajo y coste, con la tasa de retrabajo
   sobre las tareas terminadas (sin contar abandonadas).
+- **Comprobaciones (`stage: "comprobaciones"`).** Cada grupo de comandos que
+  ejecuta la factoría deja un evento sin `role`. Su `actor` es la fase: `plan`,
+  `chunk` (con `chunk` y `attempt`), `reverify`, `integrate` o `carril-corto`.
+  Lleva la duración total (`duration_ms`), las cantidades `ejecutados`,
+  `reutilizados`, `fallidos` y `vencidos`, y la lista `comandos`, con `hash`
+  (huella corta), `duration_ms`, `exit_code` y `texto` de cada uno. El texto va
+  redactado, con la carpeta personal como `~` y cortado a 160 caracteres. La
+  salida nunca se guarda. Un resultado reutilizado no suma tiempo.
+- **Esperas (`stage: "espera"`).** Al detenerse, la corrida anota en su registro
+  cuándo y por qué, y `bf resume` emite un evento con `motivo` y `duration_ms`.
+  El motivo es `persona:firma`, `persona:especificacion`, `persona:aclaracion`,
+  `cuota`, `red` u `otra`. Cada espera se cuenta una vez, y un registro antiguo
+  sin fecha no emite nada.
+- **Tiempos (`bf stats --times [--project p] [--json]`).** Por proyecto y en
+  total: minutos de agentes, de comprobaciones por fase y de espera por motivo;
+  los diez comandos con más tiempo, con ejecuciones y mediana; y los comandos
+  repetidos en una misma tarea, con el tiempo que sumaron las ejecuciones
+  posteriores a la primera. Una duración que no se midió, como las de los
+  eventos antiguos, sale como «sin dato» (`null` en JSON), nunca como 0. Es
+  tiempo de trabajo, no de reloj: los revisores en paralelo se suman.
+- **Varias copias de la factoría (`bf stats --also <archivo>`, repetible).** Suma
+  otro `events.jsonl` y cuenta una sola vez las líneas idénticas. Vale para la
+  vista normal y para `--times`, no con `--tasks` ni `--post-integrate`. Un
+  archivo ausente es un error que lo nombra.
+
+  ```bash
+  Orchestrator/bf stats --times --project app --also /ruta/otra-copia/Orchestrator/telemetria/events.jsonl
+  ```
+
+  `--times` y `--also` solo leen: no modifican ningún archivo ni hacen el barrido
+  de corridas abandonadas.
 - **Defectos post-integración (`bf stats --post-integrate [--window-days 14]
   [--target-repo <repo>]... [--json]`).** Sin LLM, sobre `git log --all` de los
   repositorios destino (los de las corridas registradas, más `--target-repo`):
@@ -585,7 +616,7 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
   `--by-file` añade el criterio por archivo (cualquier fix en un archivo de la
   tarea) como apoyo para ver archivos calientes. La tasa se calcula solo sobre
   tareas con la ventana cerrada.
-- **Corridas abandonadas.** `bf check` y `bf stats` barren primero los workdirs
+- **Corridas abandonadas.** `bf check` y `bf stats` (sin `--times` ni `--also`) barren primero los workdirs
   del registro `telemetria/workdirs.txt` (lo actualizan `bf run`/`resume`; con
   `--workdir` se añade otro): una corrida en `intake`, `doc-draft`,
   `plan-draft`, `building`, `incomplete` o `paused-quota` sin actividad
