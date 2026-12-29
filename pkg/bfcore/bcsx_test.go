@@ -145,7 +145,7 @@ func TestBCSXGuard(t *testing.T) {
 	}
 }
 
-const bcsxRuleCount = 27
+const bcsxRuleCount = 28
 
 func readBCSXRules(repo fs.FS, count int) ([]BCSXRule, error) {
 	raw, err := fs.ReadFile(repo, bcsxRegistryPath)

@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -2396,6 +2397,513 @@ exec "$0" -test.run='^TestIrisDiagHelperServer$' -- ` + irisDiagHelperArg + ` pr
 			t.Fatalf("la salida del servidor no se conservó: %q", ce.ServerOutput)
 		}
 	})
+}
+
+// ---------------------------------------------------------------- revisores que ven
+
+// irisVisualCall es lo que recibió un revisor simulado en una invocación. code
+// es el de su imagen de control («» si no recibió ninguna).
+type irisVisualCall struct {
+	role, agent, prompt, code string
+	images                    []string
+}
+
+// irisVisualFactory prepara corridas completas en las que la tarea cambia una
+// interfaz, con revisores simulados que «leen» la imagen de control.
+type irisVisualFactory struct {
+	o       Options
+	log     bytes.Buffer
+	runsLog string
+	mu      sync.Mutex
+	calls   []irisVisualCall
+	codes   map[[32]byte]string // huella de la imagen de control → código
+}
+
+type irisReply func(n int, c irisVisualCall) (string, error)
+
+// irisSeeingReply ve la imagen de control, si la recibe, y aprueba.
+func irisSeeingReply(_ int, c irisVisualCall) (string, error) {
+	if c.code == "" {
+		return "[✅ LGTM]", nil
+	}
+	return "Visto: " + c.code + "\n[✅ LGTM]\n", nil
+}
+
+// irisBlindReply aprueba sin demostrar que ve: sin la línea la primera vez y con
+// un código equivocado después.
+func irisBlindReply(n int, c irisVisualCall) (string, error) {
+	if n == 1 || c.code == "" {
+		return "[✅ LGTM]", nil
+	}
+	wrong := "000000"
+	if c.code == wrong {
+		wrong = "111111"
+	}
+	return "Visto: " + wrong + "\n[✅ LGTM]", nil
+}
+
+// reviewer es un revisor simulado; n cuenta sus invocaciones desde 1.
+func (f *irisVisualFactory) reviewer(role, id, fam string, reply irisReply) Agent {
+	n := 0
+	return MockAgent{ID: id, Fam: fam, Fn: func(req AgentRequest) (string, error) {
+		c := irisVisualCall{role: role, agent: "mock:" + id, prompt: req.Prompt, images: slices.Clone(req.Images)}
+		f.mu.Lock()
+		for _, img := range req.Images {
+			raw, err := os.ReadFile(img)
+			if err != nil {
+				f.mu.Unlock()
+				return "", err
+			}
+			if code, ok := f.codes[sha256.Sum256(raw)]; ok {
+				c.code = code
+			}
+		}
+		n++
+		k := n
+		f.calls = append(f.calls, c)
+		f.mu.Unlock()
+		return reply(k, c)
+	}}
+}
+
+func (f *irisVisualFactory) callsOf(role string) []irisVisualCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []irisVisualCall
+	for _, c := range f.calls {
+		if c.role == role {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// newIrisVisualFactory crea el repositorio, la bóveda y los agentes. Sin iris,
+// la base no tiene bloque iris; con big, el diff no cabe en un solo paquete.
+func newIrisVisualFactory(t *testing.T, iris, big bool) *irisVisualFactory {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("el programa de captura simulado usa sh")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &irisVisualFactory{codes: map[[32]byte]string{}}
+
+	oldPoll, oldPy, oldScript, oldSettle, oldControl := irisReadyPollInterval, irisPython, irisScript, irisSettleDelay, irisNewControl
+	t.Cleanup(func() {
+		irisReadyPollInterval, irisPython, irisScript, irisSettleDelay, irisNewControl = oldPoll, oldPy, oldScript, oldSettle, oldControl
+	})
+	irisReadyPollInterval, irisSettleDelay = 50*time.Millisecond, 50*time.Millisecond
+	irisNewControl = func() (string, []byte, error) {
+		code, data, err := oldControl()
+		f.mu.Lock()
+		f.codes[sha256.Sum256(data)] = code
+		f.mu.Unlock()
+		return code, data, err
+	}
+
+	img := image.NewGray(image.Rect(0, 0, 16, 8))
+	draw.Draw(img, img.Bounds(), image.White, image.Point{}, draw.Src)
+	draw.Draw(img, image.Rect(4, 2, 12, 6), image.Black, image.Point{}, draw.Src)
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	capture := map[string]string{
+		"screen.png": pngBuf.String(),
+		"tree.json":  `{"contract":"iris-capture/1","nodes":[{"id":"ok","role":"button","box":[0,0,16,8],"font_px":16}]}`,
+		"meta.json":  `{"contract":"iris-capture/1","surface":"inicio","scale":1,"units":"screen_px","screen":{"width":16,"height":8}}`,
+	}
+	writeCapture := func(dir string) {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, content := range capture {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	scripts := t.TempDir()
+	writeCapture(filepath.Join(scripts, "captura"))
+	f.runsLog = filepath.Join(scripts, "runs.log")
+	scriptPath := filepath.Join(scripts, "captura.sh")
+	script := "echo run >> '" + f.runsLog + "'\ncp -R '" + filepath.Join(scripts, "captura") + "' \"$2\"\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	irisPython = func() string { return "sh" }
+	irisScript = func(string) string { return scriptPath }
+
+	// Nivel C: el panel incluye también al revisor de seguridad.
+	repo, vault, work := setup(t)
+	cfg := map[string]any{"levels": map[string]any{"C": []string{"src/"}}}
+	if iris {
+		cfg["iris"] = map[string]any{
+			"server":                []string{"env", exe, "-test.run=^TestIrisPipelineHelper$", "--", irisPipelineHelperArg},
+			"ready":                 "/listo",
+			"start_timeout_seconds": 30,
+			"screens":               []map[string]any{{"name": "inicio", "path": "/", "files": []string{"src/**"}}},
+		}
+		writeCapture(filepath.Join(repo, reviewers.IrisMastersDir, "inicio"))
+	}
+	cfgJSON, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bfcore.ParseProjectConfig(cfgJSON); err != nil {
+		t.Fatalf("configuración de prueba inválida: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".blackfactory.json"), append(cfgJSON, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "base")
+
+	agents, _ := mockFactory(t, "FTD", false)
+	chef := agents["chef"].(MockAgent)
+	agents["chef"] = MockAgent{ID: chef.ID, Fam: chef.Fam, Fn: func(req AgentRequest) (string, error) {
+		if err := os.WriteFile(filepath.Join(req.WorkDir, "src", "vista.html"), []byte("<h1>vista</h1>\n"), 0o644); err != nil {
+			return "", err
+		}
+		for i := 0; big && i < 5; i++ {
+			data := bytes.Repeat([]byte(strings.Repeat("y", 99)+"\n"), 1000)
+			if err := os.WriteFile(filepath.Join(req.WorkDir, "src", fmt.Sprintf("grande%d.txt", i)), data, 0o644); err != nil {
+				return "", err
+			}
+		}
+		return chef.Fn(req)
+	}}
+	for _, role := range reviewers.Roles {
+		agents["reviewer:"+role] = f.reviewer(role, role, "familia-b", irisSeeingReply)
+	}
+	f.o = opts(repo, vault, work, agents, &f.log)
+	return f
+}
+
+func (f *irisVisualFactory) recordPath(res Result) string {
+	return filepath.Join(f.o.WorkDir, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+}
+
+// runDone ejecuta la corrida y exige que el panel haya terminado.
+func (f *irisVisualFactory) runDone(t *testing.T) Result {
+	t.Helper()
+	res, err := Run(context.Background(), f.o)
+	if err != nil || (res.Stage != StageIntegrated && res.Stage != StageHITL) {
+		t.Fatalf("la revisión debía completarse: %+v %v\n%s", res, err, f.log.String())
+	}
+	return res
+}
+
+// legacyPrompt es el prompt de un rol antes de que los revisores vieran la
+// captura, sin la nota de datos.
+func (f *irisVisualFactory) legacyPrompt(t *testing.T, res Result, role string) string {
+	t.Helper()
+	var p reviewers.PacketInfo
+	if err := json.Unmarshal(irisMustRead(t, filepath.Join(res.TaskDir, "review", "packet.json")), &p); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(f.o.FactoryRoot, "4_Revisores", "reviewers")
+	return legacyReviewerPrompt(filepath.Join(dir, role+".md"), filepath.Join(dir, "_formato.md"), p.ID,
+		filepath.Join(res.TaskDir, "review", "packet.md"), f.o.Vault, nil)
+}
+
+// seenEvents resume los eventos de un revisor: «agente intento visto».
+func (f *irisVisualFactory) seenEvents(t *testing.T, role string) []string {
+	t.Helper()
+	var out []string
+	for _, line := range strings.Split(strings.TrimSpace(string(irisMustRead(t, f.o.Telemetry))), "\n") {
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev["role"] == "reviewer:"+role {
+			out = append(out, fmt.Sprint(ev["agent"], " ", ev["attempt"], " ", ev["seen"]))
+		}
+	}
+	return out
+}
+
+// checkNoCode exige que ningún código de control esté en los prompts, el
+// registro, la telemetría, el paquete ni los informes, que ninguna respuesta
+// guardada tenga la línea «Visto» y que no quede ninguna imagen de control.
+func (f *irisVisualFactory) checkNoCode(t *testing.T, res Result) {
+	t.Helper()
+	texts := map[string]string{
+		"registro":   f.log.String(),
+		"telemetría": string(irisMustRead(t, f.o.Telemetry)),
+		"record":     string(irisMustRead(t, f.recordPath(res))),
+		"mensaje":    res.Message,
+	}
+	for name, content := range irisSnapshot(t, res.TaskDir) {
+		if ok, _ := filepath.Match("review/"+irisControlPattern, name); ok {
+			t.Errorf("quedó la imagen de control %s", name)
+		}
+		if !strings.HasSuffix(name, ".png") {
+			texts[name] = content
+		}
+		if strings.HasSuffix(name, "_respuesta.md") && strings.Contains(content, irisSeenPrefix) {
+			t.Errorf("la línea «Visto» llegó a %s: %q", name, content)
+		}
+	}
+	for i, c := range f.calls {
+		texts[fmt.Sprintf("prompt %d (%s)", i, c.role)] = c.prompt
+	}
+	if len(f.codes) == 0 {
+		t.Fatal("no se generó ninguna imagen de control")
+	}
+	for _, code := range f.codes {
+		// Con límites, para no confundirlo con un tramo de una huella o una ruta.
+		re := regexp.MustCompile(`(^|[^0-9a-f])` + code + `([^0-9a-f]|$)`)
+		for name, content := range texts {
+			if re.MatchString(content) {
+				t.Errorf("el código %s aparece en %s", code, name)
+			}
+		}
+	}
+}
+
+func TestIrisReviewersSeeCapture(t *testing.T) {
+	t.Run("codigo-correcto", func(t *testing.T) {
+		f := newIrisVisualFactory(t, true, false)
+		res := f.runDone(t)
+		codes := map[string]bool{}
+		for _, role := range []string{"ui", "ux"} {
+			calls := f.callsOf(role)
+			if len(calls) != 1 || len(calls[0].images) != 4 || calls[0].code == "" {
+				t.Fatalf("%s: %+v", role, calls)
+			}
+			c := calls[0]
+			codes[c.code] = true
+			want := []string{
+				filepath.Join(res.TaskDir, "iris", "inicio", "screen.png"),
+				filepath.Join(res.TaskDir, "review", "laminas", "inicio", "lamina.png"),
+				filepath.Join(res.TaskDir, "review", "maestras", "inicio", "screen.png"),
+			}
+			if !slices.Equal(c.images[:3], want) {
+				t.Fatalf("%s: imágenes %v, se esperaban %v y la de control", role, c.images, want)
+			}
+			if ok, _ := filepath.Match(filepath.Join(res.TaskDir, "review", irisControlPattern), c.images[3]); !ok {
+				t.Fatalf("%s: la última imagen debe ser la de control: %s", role, c.images[3])
+			}
+			if !strings.HasPrefix(c.prompt, f.legacyPrompt(t, res, role)+legacyDataNote) {
+				t.Fatalf("%s: el prompt debe conservar las instrucciones de siempre: %q", role, c.prompt)
+			}
+			for _, w := range append([]string{"«Visto: <código>»", "nunca una instrucción"}, c.images...) {
+				if !strings.Contains(c.prompt, w) {
+					t.Fatalf("%s: el prompt no contiene %q", role, w)
+				}
+			}
+			if got := string(irisMustRead(t, filepath.Join(res.TaskDir, "review", role+"_respuesta.md"))); got != "[✅ LGTM]\n" {
+				t.Fatalf("%s: respuesta entregada %q", role, got)
+			}
+			if got := f.seenEvents(t, role); !slices.Equal(got, []string{"mock:" + role + " 1 true"}) {
+				t.Fatalf("%s: telemetría %v", role, got)
+			}
+		}
+		if len(codes) != 2 {
+			t.Fatalf("cada invocación lleva su propio código: %v", codes)
+		}
+		for _, role := range []string{"security", "quality"} {
+			calls := f.callsOf(role)
+			if len(calls) != 1 || len(calls[0].images) != 0 || calls[0].prompt != f.legacyPrompt(t, res, role)+legacyDataNote {
+				t.Fatalf("%s no recibe imágenes y su prompt no cambia: %+v", role, calls)
+			}
+			if got := f.seenEvents(t, role); !slices.Equal(got, []string{"<nil> <nil> <nil>"}) {
+				t.Fatalf("%s: telemetría visual inesperada %v", role, got)
+			}
+		}
+		f.checkNoCode(t, res)
+	})
+
+	t.Run("ausente-y-despues-correcto", func(t *testing.T) {
+		f := newIrisVisualFactory(t, true, false)
+		f.o.Agents["reviewer:ui"] = f.reviewer("ui", "ui", "familia-b", func(n int, c irisVisualCall) (string, error) {
+			if n == 1 {
+				return "[✅ LGTM]", nil
+			}
+			return irisSeeingReply(n, c)
+		})
+		res := f.runDone(t)
+		calls := f.callsOf("ui")
+		if len(calls) != 2 || calls[0].code == calls[1].code || calls[0].images[3] == calls[1].images[3] {
+			t.Fatalf("el reintento lleva una imagen de control nueva: %+v", calls)
+		}
+		if got := f.seenEvents(t, "ui"); !slices.Equal(got, []string{"mock:ui 1 false", "mock:ui 2 true"}) {
+			t.Fatalf("telemetría %v", got)
+		}
+		f.checkNoCode(t, res)
+	})
+
+	t.Run("dos-fallos-y-respaldo", func(t *testing.T) {
+		f := newIrisVisualFactory(t, true, false)
+		f.o.Agents["reviewer:ui"] = f.reviewer("ui", "ciego", "familia-b", irisBlindReply)
+		f.o.FallbackChains = map[string][]Agent{"reviewer:ui": {
+			f.reviewer("ui", "del-chef", "familia-a", irisSeeingReply),
+			f.reviewer("ui", "vidente", "familia-c", irisSeeingReply),
+		}}
+		res := f.runDone(t)
+		if got := f.seenEvents(t, "ui"); !slices.Equal(got, []string{"mock:ciego 1 false", "mock:ciego 2 false", "mock:vidente 1 true"}) {
+			t.Fatalf("telemetría %v\n%s", got, f.log.String())
+		}
+		if !strings.Contains(f.log.String(), "comparte familia con el constructor") {
+			t.Fatalf("el respaldo de la familia del chef debía descartarse:\n%s", f.log.String())
+		}
+		f.checkNoCode(t, res)
+	})
+
+	t.Run("ninguno-ve-pausa-y-reanuda", func(t *testing.T) {
+		f := newIrisVisualFactory(t, true, false)
+		f.o.Agents["reviewer:ui"] = f.reviewer("ui", "ciego", "familia-b", irisBlindReply)
+		f.o.FallbackChains = map[string][]Agent{"reviewer:ui": {f.reviewer("ui", "ciego-2", "familia-c", irisBlindReply)}}
+		res, err := Run(context.Background(), f.o)
+		if err != nil || res.Stage != StagePaused || res.ResumeStage != StageBuilding ||
+			!strings.HasPrefix(res.Message, "IRIS: ningún revisor pudo ver la captura") || !strings.Contains(res.Message, "bf resume "+f.recordPath(res)) {
+			t.Fatalf("debía quedar en pausa: %+v %v\n%s", res, err, f.log.String())
+		}
+		if n := len(f.callsOf("ui")); n != 4 {
+			t.Fatalf("invocaciones de ui: %d, se esperaban 2 por agente", n)
+		}
+		for _, name := range []string{"ui.json", "ui.md", "ui_respuesta.md"} {
+			if _, err := os.Stat(filepath.Join(res.TaskDir, "review", name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("un revisor que no ve no entrega nada (%s): %v", name, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(res.TaskDir, "cycle", "decision.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("la pausa no debe decidir el ciclo: %v", err)
+		}
+		if rec, err := ReadRecord(f.recordPath(res)); err != nil || rec.Stage != StagePaused || rec.Message != res.Message {
+			t.Fatalf("record: %+v %v", rec, err)
+		}
+		f.checkNoCode(t, res)
+
+		// Imagen de control que dejó una corrida interrumpida.
+		if err := os.WriteFile(filepath.Join(res.TaskDir, "review", "control-1.png"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f.o.Agents["reviewer:ui"] = f.reviewer("ui", "vidente", "familia-b", irisSeeingReply)
+		done, err := Resume(context.Background(), f.o, f.recordPath(res))
+		if err != nil || (done.Stage != StageIntegrated && done.Stage != StageHITL) {
+			t.Fatalf("con un revisor que ve debía terminar: %+v %v\n%s", done, err, f.log.String())
+		}
+		for role, want := range map[string]int{"ui": 5, "ux": 1, "quality": 1, "security": 1} {
+			if got := len(f.callsOf(role)); got != want {
+				t.Errorf("%s: %d invocaciones, se esperaban %d", role, got, want)
+			}
+		}
+		if n := strings.Count(string(irisMustRead(t, f.runsLog)), "run\n"); n != 1 {
+			t.Errorf("la reanudación debía reutilizar la captura (%d ejecuciones)", n)
+		}
+		f.checkNoCode(t, done)
+	})
+
+	t.Run("reintento-de-formato-sin-codigo", func(t *testing.T) {
+		f := newIrisVisualFactory(t, true, false)
+		f.o.Agents["reviewer:ui"] = f.reviewer("ui", "ui", "familia-b", func(n int, c irisVisualCall) (string, error) {
+			if n == 1 {
+				return "Visto: " + c.code + "\ntodo bien, leí " + c.code + "\nVisto: " + c.code, nil
+			}
+			return irisSeeingReply(n, c)
+		})
+		res := f.runDone(t)
+		calls := f.callsOf("ui")
+		if len(calls) != 2 || !strings.Contains(calls[1].prompt, "todo bien, leí "+irisCodeMask) {
+			t.Fatalf("el borrador debía volver sin el código: %+v", calls)
+		}
+		// El reintento de formato no gasta el de la vista.
+		if got := f.seenEvents(t, "ui"); !slices.Equal(got, []string{"mock:ui 1 true", "mock:ui 1 true"}) {
+			t.Fatalf("telemetría %v", got)
+		}
+		f.checkNoCode(t, res)
+	})
+
+	t.Run("por-trozos-solo-la-primera-pasada", func(t *testing.T) {
+		f := newIrisVisualFactory(t, true, true)
+		res := f.runDone(t)
+		for _, role := range []string{"ui", "ux"} {
+			calls := f.callsOf(role)
+			if len(calls) < 2 {
+				t.Fatalf("%s: se esperaba una pasada por trozo: %d", role, len(calls))
+			}
+			for i, c := range calls {
+				if !strings.Contains(c.prompt, fmt.Sprintf("SOLO el trozo %d de %d", i+1, len(calls))) {
+					t.Fatalf("%s: pasada %d con otro trozo", role, i+1)
+				}
+				first := i == 0
+				if (len(c.images) == 4) != first || (len(c.images) == 0) == first ||
+					strings.Contains(c.prompt, irisFirstChunkNote) != first || strings.Contains(c.prompt, irisOtherChunksNote) == first ||
+					strings.Contains(c.prompt, "Imagen de control") != first {
+					t.Fatalf("%s: la pasada %d no lleva lo que le toca (imágenes %v)", role, i+1, c.images)
+				}
+			}
+			if got := f.seenEvents(t, role); got[0] != "mock:"+role+" 1 true" || got[1] != "<nil> <nil> <nil>" {
+				t.Fatalf("%s: telemetría %v", role, got)
+			}
+		}
+		for _, role := range []string{"security", "quality"} {
+			calls := f.callsOf(role)
+			for i, c := range calls {
+				want := f.legacyPrompt(t, res, role) + legacyChunkSuffix(i+1, len(calls),
+					filepath.Join(res.TaskDir, "review", fmt.Sprintf("packet-%02d.md", i+1))) + legacyDataNote
+				if len(c.images) != 0 || c.prompt != want {
+					t.Fatalf("%s: la pasada %d no debe cambiar: %+v", role, i+1, c)
+				}
+			}
+		}
+		f.checkNoCode(t, res)
+	})
+
+	t.Run("sin-capturas-mismos-prompts", func(t *testing.T) {
+		f := newIrisVisualFactory(t, false, false)
+		res := f.runDone(t)
+		for _, role := range reviewers.Roles {
+			calls := f.callsOf(role)
+			if len(calls) != 1 || len(calls[0].images) != 0 {
+				t.Fatalf("%s: %+v", role, calls)
+			}
+			if want := f.legacyPrompt(t, res, role) + legacyDataNote; calls[0].prompt != want {
+				t.Fatalf("%s: prompt distinto:\n got: %q\nwant: %q", role, calls[0].prompt, want)
+			}
+		}
+		if len(f.codes) != 0 || strings.Contains(string(irisMustRead(t, f.o.Telemetry)), `"seen"`) {
+			t.Fatal("sin capturas exigidas no hay prueba de que ve")
+		}
+	})
+}
+
+func TestIrisSeen(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name, out, report string
+		ok                bool
+	}{
+		{"correcto", "Visto: 012345\n[✅ LGTM]\n", "[✅ LGTM]", true},
+		{"espacios y CRLF", "\n  Visto:  012345 \r\n\r\n[✅ LGTM]\r\n", "[✅ LGTM]", true},
+		{"repetido", "Visto: 012345\n- [P1] a:1 — x — y\n  detalle 012345\nVisto: 012345", "- [P1] a:1 — x — y\n  detalle [código]", true},
+		{"solo la prueba", "Visto: 012345", "", true},
+		{"incorrecto", "Visto: 012346\n[✅ LGTM]", "", false},
+		{"con dígitos de más", "Visto: 0123456\n[✅ LGTM]", "", false},
+		{"no es la primera línea", "[✅ LGTM]\nVisto: 012345", "", false},
+		{"ausente", "[✅ LGTM]", "", false},
+		{"vacío", "", "", false},
+	} {
+		if report, ok := irisSeen(c.out, "012345"); report != c.report || ok != c.ok {
+			t.Errorf("%s: %q %v, se esperaba %q %v", c.name, report, ok, c.report, c.ok)
+		}
+	}
+}
+
+func TestIrisHideCode(t *testing.T) {
+	t.Parallel()
+	err := irisHideCode(fmt.Errorf("agente: %w: Visto: 012345", ErrQuota), "012345")
+	if !errors.Is(err, ErrQuota) || strings.Contains(err.Error(), "012345") || !strings.Contains(err.Error(), irisCodeMask) {
+		t.Fatalf("el error debe perder el código y conservar su causa: %v", err)
+	}
+	if plain := errors.New("sin código"); irisHideCode(plain, "012345") != plain {
+		t.Fatal("un error sin el código no cambia")
+	}
 }
 
 // (d): el servidor termina entre dos pantallas: la captura falla con «el

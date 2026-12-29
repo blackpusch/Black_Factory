@@ -128,10 +128,16 @@ type AgentRequest struct {
 	WorkDir string   // directorio de trabajo (el único escribible si Edit)
 	AddDirs []string // directorios de contexto (solo para roles de solo lectura)
 	Prompt  string
+	// Images son imágenes que el agente debe ver (opcional): rutas absolutas
+	// dentro de WorkDir o de AddDirs. Solo en modo de solo lectura.
+	Images  []string
 	Edit    bool          // puede editar archivos en WorkDir (solo el chef)
 	Timeout time.Duration // 0 = 30 min
 	// Meta va solo a la telemetría (p. ej. chunk e intento del chef), nunca al agente.
 	Meta map[string]any
+	// seen dice si una respuesta demuestra que el agente vio las imágenes. Solo
+	// lo usa la telemetría (campo «seen»); nunca llega al agente.
+	seen func(out string) bool
 }
 
 // Usage es el consumo de una invocación, según lo informa cada CLI.
@@ -250,9 +256,62 @@ func (a CLIAgent) Name() string {
 	return name
 }
 
+// BCSX-R28: Los revisores de interfaz ven la captura
+
+// checkImages valida las imágenes de una petición: solo en modo de solo lectura
+// y dentro de los directorios que el agente ya recibe (no se amplía ningún
+// permiso para leerlas).
+func checkImages(req AgentRequest) error {
+	if len(req.Images) == 0 {
+		return nil
+	}
+	if req.Edit {
+		return fmt.Errorf("%s: un rol de edición no recibe imágenes", req.Role)
+	}
+	dirs := append([]string{req.WorkDir}, req.AddDirs...)
+	for _, img := range req.Images {
+		if !filepath.IsAbs(img) {
+			return fmt.Errorf("%s: la ruta de la imagen %q debe ser absoluta", req.Role, img)
+		}
+		inside := false
+		for _, d := range dirs {
+			if d == "" {
+				continue
+			}
+			if rel, err := filepath.Rel(d, img); err == nil && filepath.IsLocal(rel) {
+				inside = true
+				break
+			}
+		}
+		if !inside {
+			return fmt.Errorf("%s: la imagen %q está fuera de los directorios que recibe el agente", req.Role, img)
+		}
+	}
+	return nil
+}
+
+// promptWithImages añade al prompt las rutas de las imágenes, para las CLI que
+// las abren con su herramienta de lectura (claude y agy). Sin imágenes devuelve
+// el prompt tal cual.
+func promptWithImages(prompt string, images []string) string {
+	if len(images) == 0 {
+		return prompt
+	}
+	var b strings.Builder
+	b.WriteString(prompt)
+	b.WriteString("\n\nImágenes de esta tarea (abre cada una por su ruta con tu herramienta de lectura):\n")
+	for _, img := range images {
+		b.WriteString("- " + img + "\n")
+	}
+	return b.String()
+}
+
 // command construye la invocación no interactiva de cada CLI. El prompt va
 // por stdin en claude y codex, y como argumento en agy.
 func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, string, error) {
+	if err := checkImages(req); err != nil {
+		return nil, "", err
+	}
 	bin := a.Binary
 	if bin == "" {
 		bin = a.Provider
@@ -261,6 +320,7 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 	stdin := req.Prompt
 	switch a.Provider {
 	case "claude":
+		stdin = promptWithImages(req.Prompt, req.Images)
 		// Nunca Bash ni red; solo la configuración del usuario (no la del
 		// proyecto o el directorio, que un agente anterior podría haber plantado).
 		args = []string{"-p", "--output-format", "json", "--setting-sources", "user", "--no-session-persistence"}
@@ -289,6 +349,15 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 		for _, d := range req.AddDirs {
 			args = append(args, "--add-dir", d)
 		}
+		// -i admite varios valores seguidos y separados por comas: va siempre
+		// antes de otra opción (nunca justo antes del «-» de stdin) y una ruta
+		// con coma se partiría en dos.
+		for _, img := range req.Images {
+			if strings.Contains(img, ",") {
+				return nil, "", fmt.Errorf("%s: codex no admite comas en la ruta de una imagen: %q", req.Role, img)
+			}
+			args = append(args, "-i", img)
+		}
 		if a.Model != "" {
 			args = append(args, "-m", a.Model)
 		}
@@ -304,7 +373,7 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 		// agy no lee el prompt de stdin: va como argumento, con un tope por debajo
 		// del límite del sistema (Linux: 128 KiB por argumento; Windows: ~32 K
 		// caracteres para toda la línea de comandos).
-		prompt := req.Prompt
+		prompt := promptWithImages(req.Prompt, req.Images)
 		if a.Swarm {
 			if req.Edit {
 				return nil, "", fmt.Errorf("%s: el análisis con /swarm requiere solo lectura", req.Role)
@@ -337,6 +406,9 @@ func (a CLIAgent) command(ctx context.Context, req AgentRequest) (*exec.Cmd, str
 		}
 		if len(req.AddDirs) > 0 {
 			return nil, "", fmt.Errorf("%s: %s no admite directorios adicionales", req.Role, a.Provider)
+		}
+		if len(req.Images) > 0 {
+			return nil, "", fmt.Errorf("%s: %s no admite imágenes", req.Role, a.Provider)
 		}
 		if a.Provider == "opencode" {
 			// --print-logs: el único sitio donde opencode dice que se acabó
@@ -402,7 +474,9 @@ func (a CLIAgent) Run(ctx context.Context, req AgentRequest) (AgentResult, error
 		}
 	}
 	cmdReq := req
-	if a.Provider == "agy" && (!a.Swarm || !req.Edit) && len(a.agyPromptWithSwarm(req.Prompt)) > agyMaxPrompt(runtime.GOOS) {
+	// El archivo temporal lleva solo req.Prompt; command añade las rutas de las
+	// imágenes al prompt corto que lo cita.
+	if a.Provider == "agy" && (!a.Swarm || !req.Edit) && len(a.agyPromptWithSwarm(promptWithImages(req.Prompt, req.Images))) > agyMaxPrompt(runtime.GOOS) {
 		workDir := req.WorkDir
 		if strings.TrimSpace(workDir) == "" {
 			tmpDir, terr := os.MkdirTemp("", "bf-agy-workdir-")
@@ -1016,6 +1090,9 @@ func (m MockAgent) Run(_ context.Context, req AgentRequest) (AgentResult, error)
 	}
 	if req.Edit && len(req.AddDirs) > 0 {
 		return AgentResult{}, errors.New("un rol de edición no recibe directorios adicionales")
+	}
+	if err := checkImages(req); err != nil {
+		return AgentResult{}, err
 	}
 	out, err := m.Fn(req)
 	return AgentResult{Output: out}, err

@@ -30,6 +30,7 @@ import (
 	builder "blackfactory/builder"
 	intake "blackfactory/intake"
 	bfcore "blackfactory/pkg/bfcore"
+	reviewers "blackfactory/reviewers"
 	"blackfactory/riskgate"
 	specwriter "blackfactory/specwriter"
 	ring "gengiswap/ring"
@@ -870,6 +871,187 @@ func TestCLIAgentCommands(t *testing.T) {
 	}
 	if _, _, err := (CLIAgent{Provider: "otro"}).command(ctx, AgentRequest{}); err == nil {
 		t.Fatal("proveedor desconocido")
+	}
+}
+
+// Sin imágenes, los argumentos y el stdin de cada proveedor son exactamente los
+// de siempre: las listas van escritas enteras para detectar cualquier cambio.
+func TestCLIAgentCommandsWithoutImagesUnchanged(t *testing.T) {
+	t.Parallel()
+	const (
+		claudeRO   = "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Agent,Task"
+		claudeEdit = "Bash,WebFetch,WebSearch,NotebookEdit,Agent,Task"
+	)
+	for _, c := range []struct {
+		name  string
+		a     CLIAgent
+		edit  bool
+		args  []string
+		stdin string
+	}{
+		{"claude", CLIAgent{Provider: "claude", Model: "opus"}, false,
+			[]string{"claude", "-p", "--output-format", "json", "--setting-sources", "user", "--no-session-persistence",
+				"--allowedTools", "Read,Grep,Glob", "--disallowedTools", claudeRO, "--add-dir", "/x", "--model", "opus",
+				"--strict-mcp-config", "--settings", `{"disableAllHooks":true}`, "--disable-slash-commands"}, "hola"},
+		{"claude-edit", CLIAgent{Provider: "claude"}, true,
+			[]string{"claude", "-p", "--output-format", "json", "--setting-sources", "user", "--no-session-persistence",
+				"--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write,Grep,Glob", "--disallowedTools", claudeEdit,
+				"--strict-mcp-config", "--settings", `{"disableAllHooks":true}`, "--disable-slash-commands"}, "hola"},
+		{"codex", CLIAgent{Provider: "codex", Model: "gpt-x", Effort: "high"}, false,
+			[]string{"codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "-C", "/w", "--add-dir", "/x",
+				"-m", "gpt-x", "-c", "model_reasoning_effort=high", "--ignore-user-config", "-"}, "hola"},
+		{"codex-edit", CLIAgent{Provider: "codex"}, true,
+			[]string{"codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "-C", "/w",
+				"--ignore-user-config", "-"}, "hola"},
+		{"agy", CLIAgent{Provider: "agy", Model: "gemini-pro", Effort: "high"}, false,
+			[]string{"agy", "-p", "hola", "--output-format", "json", "--settings", `{"permissions":{"allow":[]}}`,
+				"--effort", "high", "--add-dir", "/x", "--model", "gemini-pro"}, ""},
+		{"agy-edit", CLIAgent{Provider: "agy"}, true,
+			[]string{"agy", "-p", "hola", "--output-format", "json", "--mode", "accept-edits", "--sandbox",
+				"--settings", `{"permissions":{"allow":["command(*)"]}}`}, ""},
+	} {
+		for _, images := range [][]string{nil, {}} {
+			req := AgentRequest{Role: "r", WorkDir: "/w", Prompt: "hola", Edit: c.edit, Images: images}
+			if !c.edit {
+				req.AddDirs = []string{"/x"}
+			}
+			cmd, stdin, err := c.a.command(context.Background(), req)
+			if err != nil {
+				t.Fatalf("%s: %v", c.name, err)
+			}
+			if !slices.Equal(cmd.Args, c.args) || stdin != c.stdin {
+				t.Errorf("%s: los argumentos sin imágenes cambiaron:\n got %q (stdin %q)\nwant %q (stdin %q)", c.name, cmd.Args, stdin, c.args, c.stdin)
+			}
+		}
+	}
+}
+
+func TestCLIAgentImages(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	work, task := filepath.Join(root, "w"), filepath.Join(root, "tarea")
+	images := []string{filepath.Join(task, "iris", "inicio", "screen.png"), filepath.Join(work, "control.png")}
+	base := AgentRequest{Role: "reviewer:ui", WorkDir: work, AddDirs: []string{task}, Prompt: "revisa"}
+	with := base
+	with.Images = images
+	build := func(t *testing.T, a CLIAgent, req AgentRequest) ([]string, string) {
+		t.Helper()
+		cmd, stdin, err := a.command(context.Background(), req)
+		if err != nil {
+			t.Fatalf("%s: %v", a.Provider, err)
+		}
+		return cmd.Args, stdin
+	}
+	// wantPrompt exige el prompt original seguido de cada ruta en su línea.
+	wantPrompt := func(t *testing.T, prompt string) {
+		t.Helper()
+		if !strings.HasPrefix(prompt, "revisa\n") {
+			t.Fatalf("el prompt original debe conservarse al principio: %q", prompt)
+		}
+		for _, img := range images {
+			if strings.Count(prompt, "- "+img+"\n") != 1 {
+				t.Fatalf("falta la ruta %s en el prompt: %q", img, prompt)
+			}
+		}
+	}
+
+	t.Run("codex", func(t *testing.T) {
+		// Sin modelo ni esfuerzo: -i no puede quedar justo antes del «-» final.
+		args, stdin := build(t, CLIAgent{Provider: "codex"}, with)
+		want := []string{"codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "-C", work, "--add-dir", task,
+			"-i", images[0], "-i", images[1], "--ignore-user-config", "-"}
+		if !slices.Equal(args, want) || stdin != "revisa" {
+			t.Fatalf("codex:\n got %q (stdin %q)\nwant %q", args, stdin, want)
+		}
+		comma := base
+		comma.Images = []string{filepath.Join(task, "a,b.png")}
+		if _, _, err := (CLIAgent{Provider: "codex"}).command(context.Background(), comma); err == nil {
+			t.Fatal("codex partiría una ruta con coma: debe ser un error")
+		}
+	})
+	t.Run("claude", func(t *testing.T) {
+		a := CLIAgent{Provider: "claude", Model: "opus"}
+		plain, _ := build(t, a, base)
+		args, stdin := build(t, a, with)
+		if !slices.Equal(args, plain) {
+			t.Fatalf("las imágenes no deben cambiar los argumentos de claude:\n got %q\nwant %q", args, plain)
+		}
+		wantPrompt(t, stdin)
+	})
+	t.Run("agy", func(t *testing.T) {
+		a := CLIAgent{Provider: "agy", Model: "gemini-pro"}
+		plain, _ := build(t, a, base)
+		args, stdin := build(t, a, with)
+		if stdin != "" || len(args) != len(plain) || args[1] != "-p" {
+			t.Fatalf("agy: %q (stdin %q)", args, stdin)
+		}
+		wantPrompt(t, args[2])
+		plain[2] = args[2] // solo puede cambiar el prompt
+		if !slices.Equal(args, plain) {
+			t.Fatalf("las imágenes solo deben cambiar el prompt de agy:\n got %q\nwant %q", args, plain)
+		}
+	})
+	t.Run("edicion", func(t *testing.T) {
+		edit := AgentRequest{Role: "chef", WorkDir: work, Prompt: "edita", Edit: true, Images: images[1:]}
+		for _, p := range []string{"claude", "codex", "agy", "opencode", "grok"} {
+			if _, _, err := (CLIAgent{Provider: p}).command(context.Background(), edit); err == nil || !strings.Contains(err.Error(), "imágenes") {
+				t.Errorf("%s: Edit con imágenes debe ser un error: %v", p, err)
+			}
+		}
+		called := false
+		mock := MockAgent{ID: "chef", Fn: func(AgentRequest) (string, error) { called = true; return "", nil }}
+		if _, err := mock.Run(context.Background(), edit); err == nil || called {
+			t.Errorf("el agente simulado debe rechazar Edit con imágenes: %v", err)
+		}
+	})
+	t.Run("gratuitos", func(t *testing.T) {
+		for _, p := range []string{"opencode", "grok"} {
+			req := AgentRequest{Role: "intake", WorkDir: work, Prompt: "x", Images: images[1:]}
+			if _, _, err := (CLIAgent{Provider: p}).command(context.Background(), req); err == nil || !strings.Contains(err.Error(), "no admite imágenes") {
+				t.Errorf("%s: %v", p, err)
+			}
+		}
+	})
+	t.Run("fuera-de-los-directorios", func(t *testing.T) {
+		for _, img := range []string{filepath.Join(root, "otra", "x.png"), filepath.Join(task, "..", "x.png"), task + "2" + string(filepath.Separator) + "x.png", "relativa.png"} {
+			req := base
+			req.Images = []string{img}
+			for _, p := range []string{"claude", "codex", "agy"} {
+				if _, _, err := (CLIAgent{Provider: p}).command(context.Background(), req); err == nil {
+					t.Errorf("%s: la imagen %q debía rechazarse", p, img)
+				}
+			}
+		}
+	})
+}
+
+// Un prompt que solo supera el tope de agy al sumar las rutas de las imágenes
+// también pasa al archivo temporal, y las rutas siguen en el argumento.
+func TestAgyRunSpillsPromptWithImages(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("script POSIX")
+	}
+	script := filepath.Join(t.TempDir(), "fake-agy.sh")
+	body := `#!/bin/sh
+file=$(printf "%s" "$2" | tr ' ' '\n' | grep '^\.bf-prompt-.*\.tmp$' | head -n 1)
+[ -f "$file" ] || { echo '{"status":"ERROR","error":"sin archivo de prompt"}'; exit 1; }
+printf "%s" "$2" | grep -q '^- .*/control\.png$' || { echo '{"status":"ERROR","error":"sin la ruta de la imagen"}'; exit 1; }
+printf '{"status":"OK","response":"leidos:%s"}\n' "$(wc -c < "$file" | tr -d ' ')"
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	size := agyMaxPrompt(runtime.GOOS) - 1
+	req := AgentRequest{Role: "reviewer:ui", WorkDir: work, Prompt: strings.Repeat("x", size), Images: []string{filepath.Join(work, "control.png")}}
+	var res AgentResult
+	err := retryTextBusy(func() (err error) {
+		res, err = CLIAgent{Provider: "agy", Binary: script}.Run(context.Background(), req)
+		return err
+	})
+	if err != nil || res.Output != fmt.Sprintf("leidos:%d", size) {
+		t.Fatalf("respuesta %q, error %v", res.Output, err)
 	}
 }
 
@@ -2140,6 +2322,69 @@ func TestQuotaPausesAndFallbackResumes(t *testing.T) {
 	ev, _ := os.ReadFile(filepath.Join(work, "events.jsonl"))
 	if !strings.Contains(string(ev), `"outcome":"quota"`) || !strings.Contains(string(ev), `"tokens_in"`) {
 		t.Fatalf("events.jsonl debe registrar la cuota y los tokens:\n%s", ev)
+	}
+}
+
+// La cadena de un revisor visual: si alguno no pudo ver y ninguno sirvió, la
+// pausa es de IRIS aunque el último fallo sea de cuota; si todos fallaron por
+// cuota, sigue siendo una pausa por cuota.
+func TestSeeingChainPause(t *testing.T) {
+	t.Parallel()
+	blind := func(AgentRequest) (string, error) { return "[✅ LGTM]", nil }
+	quota := func(AgentRequest) (string, error) { return "", fmt.Errorf("proveedor: %w", ErrQuota) }
+	for _, tc := range []struct {
+		name            string
+		first, fallback func(AgentRequest) (string, error)
+		calls           int
+		iris            bool
+	}{
+		{"no ve y sin cuota", blind, quota, 3, true},
+		{"sin cuota y no ve", quota, blind, 3, true},
+		{"todos sin cuota", quota, quota, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, work := t.TempDir(), t.TempDir()
+			if err := os.MkdirAll(filepath.Join(task, "review"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			agent := func(id, fam string, fn func(AgentRequest) (string, error)) Agent {
+				return MockAgent{ID: id, Fam: fam, Fn: func(req AgentRequest) (string, error) {
+					calls++
+					if len(req.Images) != 1 || !fileExists(req.Images[0]) {
+						t.Errorf("%s: falta la imagen de control: %v", id, req.Images)
+					}
+					return fn(req)
+				}}
+			}
+			var log bytes.Buffer
+			r := &run{res: Result{TaskDir: task, WorkItem: "WI-1.md", Stage: StageBuilding}, o: Options{
+				WorkDir: work, Telemetry: filepath.Join(work, "events.jsonl"), EnforceDistinct: true, Now: time.Now, Log: &log,
+				Agents: map[string]Agent{
+					"chef":        MockAgent{ID: "chef", Fam: "familia-a"},
+					"reviewer:ui": agent("primero", "familia-b", tc.first),
+				},
+				FallbackChains: map[string][]Agent{"reviewer:ui": {
+					MockAgent{ID: "del-chef", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+						t.Error("un respaldo de la familia del chef no debe usarse")
+						return "", nil
+					}},
+					agent("segundo", "familia-c", tc.fallback),
+				}},
+			}}
+			out, err := r.readOnlySeeing(context.Background(), "reviewer:ui", []string{task}, "revisa", reviewers.PacketInfo{})
+			if err == nil || out != "" && tc.iris || calls != tc.calls || errors.Is(err, errIrisBlind) != tc.iris || errors.Is(err, ErrQuota) == tc.iris {
+				t.Fatalf("salida %q, error %v, invocaciones %d\n%s", out, err, calls, log.String())
+			}
+			res, err := r.finish(err)
+			if err != nil || res.Stage != StagePaused || res.ResumeStage != StageBuilding || !strings.Contains(res.Message, "bf resume ") ||
+				strings.HasPrefix(res.Message, "IRIS: ningún revisor pudo ver la captura") != tc.iris {
+				t.Fatalf("pausa: %+v %v", res, err)
+			}
+			if left, _ := filepath.Glob(filepath.Join(task, "review", irisControlPattern)); len(left) != 0 {
+				t.Fatalf("quedaron imágenes de control: %v", left)
+			}
+		})
 	}
 }
 

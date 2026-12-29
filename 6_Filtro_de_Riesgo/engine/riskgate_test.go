@@ -2,6 +2,7 @@ package riskgate
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,6 +37,9 @@ type opts struct {
 	zones     string            // filas extra de risk_zones.md
 	reports   map[string]string
 	irisDir   string // captura que se copia a la tarea antes de la revisión
+	// irisScreen copia irisDir a iris/<irisScreen> y escribe iris.json del HEAD
+	irisScreen string
+	remove     string // ruta que borra un commit manual posterior al anillo
 }
 
 // pipeline construye una tarea real (3_Builder + gengis + evidencia), genera
@@ -47,7 +51,12 @@ func pipeline(t *testing.T, o opts) (task, wt string) {
 		os.MkdirAll(filepath.Dir(filepath.Join(b.Worktree, p)), 0o755)
 		os.WriteFile(filepath.Join(b.Worktree, p), []byte(c), 0o644)
 	}
-	if len(o.extra) > 0 {
+	if o.remove != "" {
+		if err := os.RemoveAll(filepath.Join(b.Worktree, o.remove)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(o.extra) > 0 || o.remove != "" {
 		runGit(t, b.Worktree, "add", "-A")
 		runGit(t, b.Worktree, "commit", "-qm", "extra")
 		if rv, _, err := builder.Reverify(b.TaskDir, now); err != nil || !rv.Passed {
@@ -60,8 +69,22 @@ func pipeline(t *testing.T, o opts) (task, wt string) {
 		os.WriteFile(rz, []byte(strings.Replace(string(raw), "| `RZ-001`", strings.TrimRight(o.zones, "\n")+"\n| `RZ-001`", 1)), 0o644)
 	}
 	if o.irisDir != "" {
-		if err := os.CopyFS(filepath.Join(b.TaskDir, "iris"), os.DirFS(o.irisDir)); err != nil {
+		dir := filepath.Join(b.TaskDir, "iris", o.irisScreen)
+		if err := os.CopyFS(dir, os.DirFS(o.irisDir)); err != nil {
 			t.Fatal(err)
+		}
+		if o.irisScreen != "" {
+			head, err := gitC(b.Worktree, "rev-parse", "HEAD")
+			if err != nil {
+				t.Fatal(err)
+			}
+			hashes, err := reviewers.IrisFileHashes(o.irisScreen, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reviewers.WriteIrisManifest(b.TaskDir, reviewers.IrisManifest{Commit: strings.TrimSpace(head), Screens: []reviewers.IrisManifestScreen{hashes}}); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	p, err := reviewers.Packet(b.TaskDir, b.Vault, now)
@@ -684,6 +707,133 @@ func TestCheckRejectsAlteredIris(t *testing.T) {
 	}
 	if _, err := Check(task, nil, now); err == nil || !strings.Contains(err.Error(), "packet.json no coincide") {
 		t.Fatalf("Check debía rechazar el paquete alterado por discrepancia con el estado real, obtuvo %v", err)
+	}
+}
+
+const irisTestCapture = "../../IRIS/optics/testdata/ink_720"
+
+// irisGateOpts es una tarea que cambia la pantalla declarada «inicio», con las
+// maestras dadas en iris_maestras/ del commit base.
+func irisGateOpts(t *testing.T, masters ...string) opts {
+	t.Helper()
+	base := map[string]string{".blackfactory.json": `{"iris": {"server": ["node", "serve.js"], "ready": "/salud",
+  "screens": [{"name": "inicio", "path": "/", "files": ["web/index.html"]}]}}` + "\n"}
+	for _, name := range masters {
+		for _, file := range []string{"screen.png", "tree.json", "meta.json"} {
+			raw, err := os.ReadFile(filepath.Join(irisTestCapture, file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			base["iris_maestras/"+name+"/"+file] = string(raw)
+		}
+	}
+	return opts{
+		initFiles:  base,
+		files:      map[string]string{"web/index.html": "<h1>inicio</h1>\n"},
+		covers:     []string{"web/"},
+		irisDir:    irisTestCapture,
+		irisScreen: "inicio",
+	}
+}
+
+func TestIrisWithoutMasterForcesHITL(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, irisGateOpts(t))
+	r, err := Check(task, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "IRIS: no hay pantalla maestra aprobada; una persona debe mirar la captura"
+	if r.Route != RouteHITL || !slices.Equal(r.Reasons, []string{want}) {
+		t.Fatalf("sin maestras: ruta %s, motivos %q", r.Route, r.Reasons)
+	}
+
+	task, _ = pipeline(t, irisGateOpts(t, "inicio"))
+	if r, err := Check(task, nil, now); err != nil || r.Route != RouteFast {
+		t.Fatalf("con maestra en la base: ruta %s, motivos %q, %v", r.Route, r.Reasons, err)
+	}
+}
+
+func TestIrisMastersChangedForcesHITL(t *testing.T) {
+	t.Parallel()
+	const want = "IRIS: la tarea cambia la carpeta iris_maestras; una persona debe aprobar la referencia"
+	const notes = "iris_maestras/inicio/notas.md"
+	for _, tc := range []struct {
+		name string
+		base map[string]string
+		edit func(*opts)
+	}{
+		{"agrega", nil, func(o *opts) { o.extra = map[string]string{notes: "nueva\n"} }},
+		{"cambia", map[string]string{notes: "antes\n"}, func(o *opts) { o.extra = map[string]string{notes: "después\n"} }},
+		{"borra", map[string]string{notes: "antes\n"}, func(o *opts) { o.remove = notes }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			o := opts{initFiles: tc.base, files: map[string]string{"src/a.go": "package a\n"}, covers: []string{"src/", "iris_maestras/"}}
+			tc.edit(&o)
+			task, _ := pipeline(t, o)
+			r, err := Check(task, nil, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Route != RouteHITL || !slices.Equal(r.Reasons, []string{want}) {
+				t.Fatalf("ruta %s, motivos %q", r.Route, r.Reasons)
+			}
+		})
+	}
+	if reasons := contentRules(reviewers.PacketInfo{ChangedFiles: []string{"iris_maestras_v2/a.md", "src/iris_maestras/a.md"}}); len(reasons) != 0 {
+		t.Errorf("solo cuenta iris_maestras de la raíz: %q", reasons)
+	}
+
+	// Una maestra que añade la propia tarea no cuenta como aprobada.
+	o := irisGateOpts(t)
+	o.covers = append(o.covers, "iris_maestras/")
+	o.extra = map[string]string{}
+	for path, content := range irisGateOpts(t, "inicio").initFiles {
+		if strings.HasPrefix(path, "iris_maestras/") {
+			o.extra[path] = content
+		}
+	}
+	task, _ := pipeline(t, o)
+	r, err := Check(task, nil, now)
+	if err != nil || !containsStr(r.Reasons, want) || !containsStr(r.Reasons, reasonIrisNoMaster) {
+		t.Fatalf("maestra propia: motivos %q, %v", r.Reasons, err)
+	}
+}
+
+func TestCheckRejectsChangedSheetOrMaster(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, irisGateOpts(t, "inicio"))
+	if _, err := Check(task, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"laminas/inicio/lamina.png", "maestras/inicio/screen.png"} {
+		path := filepath.Join(task, "review", filepath.FromSlash(rel))
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, append(slices.Clone(raw), 0), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Check(task, nil, now); !errors.Is(err, reviewers.ErrIrisReviewFile) {
+			t.Errorf("Check con %s cambiado: %v", rel, err)
+		}
+		if _, err := GetStatus(task); !errors.Is(err, reviewers.ErrIrisReviewFile) {
+			t.Errorf("GetStatus con %s cambiado: %v", rel, err)
+		}
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := GetStatus(task); err != nil {
+		t.Fatalf("con los archivos restaurados vuelve a valer: %v", err)
+	}
+
+	a := reviewers.PacketInfo{IrisMasters: []reviewers.IrisManifestScreen{{Name: "inicio", ScreenPNG: "a"}}}
+	b := reviewers.PacketInfo{IrisMasters: []reviewers.IrisManifestScreen{{Name: "inicio", ScreenPNG: "b"}}}
+	if samePacket(a, b) {
+		t.Error("samePacket ignora las maestras")
 	}
 }
 

@@ -102,6 +102,10 @@ type PacketInfo struct {
 	// interfaz eximidos por no_screen con su motivo.
 	IrisCommit string          `json:"iris_commit,omitempty"`
 	IrisExempt []IrisExemption `json:"iris_exempt,omitempty"`
+	// IrisMasters son las maestras de iris_maestras/ del commit base que se
+	// entregan con alguna captura, con las huellas de sus archivos. Solo con
+	// pantallas exigidas (IrisCommit).
+	IrisMasters []IrisManifestScreen `json:"iris_masters,omitempty"`
 }
 
 func git(dir string, args ...string) (string, error) {
@@ -435,6 +439,12 @@ func Packet(taskDir, vault string, now time.Time) (PacketInfo, error) {
 			return info, err
 		}
 	}
+	if err := writeIrisSheets(taskDir, info.Iris); err != nil {
+		return info, err
+	}
+	if err := writeIrisMasters(taskDir, info); err != nil {
+		return info, err
+	}
 	var chunks []string
 	if info.DiffTruncated {
 		chunks = SplitDiff(diff, MaxChunkBytes)
@@ -477,7 +487,8 @@ func Packet(taskDir, vault string, now time.Time) (PacketInfo, error) {
 	return info, os.WriteFile(filepath.Join(dir, "packet.md"), []byte(md), 0o644)
 }
 
-// packetID incluye las mediciones completas porque el texto solo las resume.
+// packetID incluye las mediciones completas (con la huella de cada lámina) y
+// las huellas de las maestras, porque el texto solo las resume.
 // Si cambia el paquete, el documento o las zonas, caducan los informes previos.
 func packetID(md string, p PacketInfo) (string, error) {
 	h := sha256.New()
@@ -486,6 +497,12 @@ func packetID(md string, p PacketInfo) (string, error) {
 		h.Write([]byte("\x00iris\x00"))
 		if err := json.NewEncoder(h).Encode(p.Iris); err != nil {
 			return "", fmt.Errorf("IRIS: mediciones inválidas: %w", err)
+		}
+	}
+	if len(p.IrisMasters) > 0 {
+		h.Write([]byte("\x00iris_maestras\x00"))
+		if err := json.NewEncoder(h).Encode(p.IrisMasters); err != nil {
+			return "", fmt.Errorf("IRIS: maestras inválidas: %w", err)
 		}
 	}
 	for _, f := range []string{p.Doc, filepath.Join(p.Vault, "wiki", "risk_zones.md")} {
@@ -573,6 +590,17 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 	if err != nil {
 		return PacketInfo{}, "", fmt.Errorf("IRIS: %w", err)
 	}
+	// BCSX-R28: Los revisores de interfaz ven la captura
+	// Las maestras salen de la base, nunca de la rama: una tarea no aprueba su
+	// propia referencia.
+	var irisUsed []IrisManifestScreen
+	if irisCommit != "" {
+		masters, err := irisMasters(man.Worktree, s.base)
+		if err != nil {
+			return PacketInfo{}, "", err
+		}
+		irisUsed = irisAssignMasters(iris, masters)
+	}
 	// G4, señales, tier, niveles y motivos blandos: una sola fuente de verdad.
 	a := AssessDiff(s.diff, s.files, zones, cfg.Levels)
 	maturity := strings.TrimSpace(man.Maturity)
@@ -599,7 +627,7 @@ func compute(taskDir, vault string, now time.Time) (PacketInfo, string, error) {
 		Level: a.Level, LevelFiles: a.LevelFiles, SoftReasons: a.SoftReasons,
 		BCSXGuard:      bfcore.BCSXGuard(reg, s.files),
 		BastionScanned: cfg.Bastion, Bastion: bastion,
-		Iris: iris, IrisCommit: irisCommit, IrisExempt: irisExempt,
+		Iris: iris, IrisCommit: irisCommit, IrisExempt: irisExempt, IrisMasters: irisUsed,
 	}
 	return info, s.diff, nil
 }

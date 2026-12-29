@@ -24,7 +24,8 @@ estado del panel).
 ├── skills/review-panel/SKILL.md   (cómo lanzar el panel con subagentes sin contexto)
 ├── engine/                        (módulo Go blackfactory/reviewers)
 │   ├── packet.go   (review packet: diff, evidencia, zonas de riesgo, nivel y revisores)
-│   ├── iris.go     (medición óptica de capturas de la tarea)
+│   ├── iris.go     (medición óptica de capturas de la tarea y pantallas maestras)
+│   ├── iris_visual.go (lámina de piezas e imagen de control)
 │   ├── submit.go   (review submit / status: validación de informes y estado del panel)
 │   └── cmd/review/ (CLI)
 └── review                         (binario local; review.exe en Windows; ignorado por .gitignore)
@@ -183,6 +184,39 @@ en Windows la parada de los hijos tiene un límite (ver
 usa (o exímelas en `no_screen`): si no, cada paquete que toque esos archivos
 dará error.
 
+#### Revisores que ven la captura (BCSX-R28)
+
+Con pantallas exigidas, `ui` y `ux` reciben imágenes además del paquete; los
+demás revisores, no. **Las imágenes se envían a los proveedores de los modelos:
+las capturas y las maestras solo deben contener datos inventados.**
+
+- **Lámina de piezas** (`review/laminas/<name>/lamina.png`): cada nodo `image`,
+  `graphic` y `button`, recortado con 4 px lógicos de margen y ampliado sin
+  suavizar, en una cuadrícula en el orden de `order`, hasta 40 por captura.
+  `packet.md` lista fila, columna, `id` y caja de cada pieza y cuántas quedaron
+  fuera.
+- **Casi-alineaciones:** `packet.md` lista los dos nodos, el borde o centro y la
+  diferencia en px lógicos, de mayor a menor, hasta 30, y cuántas quedaron
+  fuera.
+- **Maestras** (`review/maestras/<nombre>/`): hasta dos por captura, copiadas de
+  `iris_maestras/` del commit base; primero la del mismo nombre y después por
+  orden alfabético. Una inválida detiene el paquete (`ErrIrisMasterInvalid`).
+  Para aprobar una hace falta una tarea con revisión humana: los pasos están en
+  [IRIS](../IRIS/README.md#pantallas-maestras-iris_maestras).
+- **Imagen de control:** la genera `NewIrisControl` y la usa el
+  [Orquestador](../Orchestrator/README.md#revisores-que-ven-la-captura) para
+  comprobar que el revisor ve. No forma parte del paquete ni de su
+  identificador.
+
+El criterio está en la sección «Con captura de IRIS» de
+[`ui.md`](reviewers/ui.md) (desalineación, iconos genéricos y falta de sincronía)
+y, más breve, en la de [`ux.md`](reviewers/ux.md).
+
+El identificador del paquete incluye las huellas de las láminas y de las
+maestras, y `6_Filtro_de_Riesgo` las comprueba con `VerifyIrisReviewFiles`:
+cambiar una después de la revisión invalida el paquete. El filtro exige revisión
+humana si no hay ninguna maestra aprobada o si la tarea toca `iris_maestras/`.
+
 ### BASTION en el paquete de revisión
 
 Si el `.blackfactory.json` del commit base declara `"bastion": true`,
@@ -284,7 +318,7 @@ sintético o un commit pasado sin necesitar una tarea real.
   más trozos, o un solo archivo supera el límite, se listan los archivos y se
   pide revisarlos en el worktree.
 - Cada paquete tiene un **ID** (huella de `packet.md`, las mediciones IRIS
-  completas si las hay, el documento aprobado y `wiki/risk_zones.md`).
+  completas y las maestras si las hay, el documento aprobado y `wiki/risk_zones.md`).
   `review submit --packet <ID>` exige el ID del
   paquete que recibió el revisor: un informe de un paquete anterior se
   rechaza, y los ya entregados quedan obsoletos si el paquete cambia.

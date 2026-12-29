@@ -42,6 +42,12 @@ const (
 	MaxFastFilesA     = 40
 )
 
+// Motivos de revisión humana por las pantallas maestras de IRIS.
+const (
+	reasonIrisNoMaster       = "IRIS: no hay pantalla maestra aprobada; una persona debe mirar la captura"
+	reasonIrisMastersChanged = "IRIS: la tarea cambia la carpeta iris_maestras; una persona debe aprobar la referencia"
+)
+
 // reDB detecta archivos de base de datos o esquemas (G3).
 var reDB = regexp.MustCompile(`(?i)(\.(sql|sqlite3?|db|mdb|accdb|ddl)$|(^|/)(migrations?|schemas?|seeds?|db|database|prisma|alembic)(/|\.|$))`)
 
@@ -213,6 +219,11 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 		return Result{}, fmt.Errorf("review/packet.json no coincide con el estado real (cambió el código, la bóveda o el archivo): repite review packet, el panel y cycle decide")
 	}
 	p = c
+	// Lo que miraron los revisores: las láminas y las maestras de review/ deben
+	// ser las del paquete recalculado.
+	if err := reviewers.VerifyIrisReviewFiles(taskDir, p); err != nil {
+		return Result{}, fmt.Errorf("%w: repite review packet, el panel y cycle decide", err)
+	}
 	// BCSX-R02: Nivel D no integrable
 	if p.Level == reviewers.LevelD {
 		return Result{}, fmt.Errorf("nivel D: %s solo cambia con un commit manual del autor; esta tarea no puede integrarse", strings.Join(p.LevelFiles[reviewers.LevelD], ", "))
@@ -303,7 +314,7 @@ func rulesWithSidecars(p reviewers.PacketInfo, covers []string, coversErr error,
 
 // contentRules devuelve los motivos de HITL que dependen solo del contenido
 // del cambio: nivel C, nivel de riesgo 2 sin motivos blandos, zonas de riesgo,
-// G4, G3 y tamaño según el nivel. No mira el alcance (covers_paths).
+// G4, G3, maestras de IRIS y tamaño según el nivel. No mira el alcance (covers_paths).
 func contentRules(p reviewers.PacketInfo) (reasons []string) {
 	reasons, _ = contentRulesWithNotes(p)
 	return reasons
@@ -372,6 +383,18 @@ func contentRulesWithNotes(p reviewers.PacketInfo) (reasons, notes []string) {
 	if len(graves) > 0 {
 		add("BASTION, hallazgos graves de seguridad: " + strings.Join(graves, "; "))
 	}
+	// BCSX-R28: Los revisores de interfaz ven la captura
+	// IRIS: con pantallas exigidas y sin maestra en la base, o si la tarea toca
+	// las maestras, decide una persona.
+	if p.IrisCommit != "" && len(p.IrisMasters) == 0 {
+		add(reasonIrisNoMaster)
+	}
+	for _, f := range p.ChangedFiles {
+		if f == reviewers.IrisMastersDir || strings.HasPrefix(f, reviewers.IrisMastersDir+"/") {
+			add(reasonIrisMastersChanged)
+			break
+		}
+	}
 	// BCSX-R10: G3 en bases de datos y esquemas
 	var db []string
 	for _, f := range p.ChangedFiles {
@@ -430,7 +453,7 @@ func samePacket(a, b reviewers.PacketInfo) bool {
 			mat = "prod"
 		}
 		js, _ := json.Marshal([]any{p.Base, p.Head, p.DirtyHash, mat, p.Tier, p.TierReasons, p.UI, p.Required,
-			p.Level, p.LevelFiles, p.SoftReasons, p.BCSXGuard, p.BastionScanned, p.Bastion, p.Iris,
+			p.Level, p.LevelFiles, p.SoftReasons, p.BCSXGuard, p.BastionScanned, p.Bastion, p.Iris, p.IrisMasters,
 			p.ChangedFiles, p.RiskZones, p.G4Warnings, p.G4Hits, p.Signals, p.SignalsCapped, p.DiffBytes, p.DiffTruncated})
 		return string(js)
 	}

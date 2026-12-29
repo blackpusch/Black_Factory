@@ -45,7 +45,7 @@ const (
 	StageBuilding     = "building"      // tarea creada: construcción en curso
 	StageIntake       = "intake"        // WorkItem creado, triaje pendiente
 	StageDocDraft     = "doc-draft"     // documento creado, contenido pendiente
-	StagePaused       = "paused-quota"  // pausa reanudable por cuota, tiempo límite o red
+	StagePaused       = "paused-quota"  // pausa reanudable por cuota, tiempo límite, red o porque ningún revisor pudo ver la captura
 )
 
 // Options configura una ejecución de bf.
@@ -348,6 +348,16 @@ type freeIntakeRequest struct {
 // si no queda ninguno, se devuelve la cuota o el tiempo agotado de un no
 // gratuito anterior y, si no lo hubo, el error del gratuito.
 func (r *run) agentWithFree(ctx context.Context, role string, req AgentRequest, free *freeIntakeRequest) (string, error) {
+	return r.agentChain(ctx, role, req, free, r.invokeWithNetworkRetry)
+}
+
+// agentCall invoca a un candidato de la cadena de un rol.
+type agentCall func(ctx context.Context, role string, a Agent, req AgentRequest) (string, error)
+
+// agentChain es agentWithFree con la invocación de cada candidato en call. Si
+// call devuelve errIrisNotSeen, pasa al siguiente como con la cuota; si al final
+// ninguno sirvió y alguno no pudo ver, el error es errIrisBlind.
+func (r *run) agentChain(ctx context.Context, role string, req AgentRequest, free *freeIntakeRequest, call agentCall) (string, error) {
 	req.Role = role
 	candidates := append([]Agent{r.o.Agents[role]}, r.fallbacksFor(role)...)
 	isReviewer := strings.HasPrefix(role, "reviewer:")
@@ -360,7 +370,9 @@ func (r *run) agentWithFree(ctx context.Context, role string, req AgentRequest, 
 		lastReason         string
 		rotatedFromPrimary Agent
 		freeOut            string
-		freeErr            error // último error de un gratuito del intake
+		freeErr            error    // último error de un gratuito del intake
+		failures           []string // por qué no sirvió cada candidato invocado
+		blind              bool     // alguno no demostró que ve la captura
 	)
 
 	for i, cand := range candidates {
@@ -406,7 +418,7 @@ func (r *run) agentWithFree(ctx context.Context, role string, req AgentRequest, 
 				called = true
 				freq := req
 				freq.WorkDir, freq.AddDirs, freq.Prompt = dir, nil, free.prompt
-				out, err = r.invokeWithNetworkRetry(ctx, role, cand, freq)
+				out, err = call(ctx, role, cand, freq)
 				return nil
 			})
 			if !called {
@@ -421,10 +433,11 @@ func (r *run) agentWithFree(ctx context.Context, role string, req AgentRequest, 
 				r.logf("%s: aviso: %v", role, dirErr)
 			}
 		} else {
-			out, err = r.invokeWithNetworkRetry(ctx, role, cand, req)
+			out, err = call(ctx, role, cand, req)
 		}
 		isQuota := errors.Is(err, ErrQuota)
 		isTimeout := errors.Is(err, ErrTimeout)
+		notSeen := errors.Is(err, errIrisNotSeen)
 		if err == nil {
 			return out, nil
 		}
@@ -436,18 +449,25 @@ func (r *run) agentWithFree(ctx context.Context, role string, req AgentRequest, 
 			freeOut, freeErr = out, err
 			continue
 		}
-		if !isQuota && !isTimeout {
+		if !isQuota && !isTimeout && !notSeen {
 			return out, err
 		}
 		lastOut, lastErr = out, err
 		prevName = cand.Name()
-		if isTimeout {
+		switch {
+		case notSeen:
+			lastReason, blind = "prueba de que ve la captura no superada", true
+		case isTimeout:
 			lastReason = "tiempo límite agotado"
-		} else {
+		default:
 			lastReason = "cuota agotada"
 		}
+		failures = append(failures, prevName+": "+lastReason)
 	}
 
+	if blind {
+		return "", fmt.Errorf("%w (%s; %s)", errIrisBlind, role, strings.Join(failures, "; "))
+	}
 	if lastErr != nil {
 		return lastOut, lastErr
 	}
@@ -528,6 +548,9 @@ func (r *run) invoke(ctx context.Context, role string, a Agent, req AgentRequest
 	for k, v := range req.Meta {
 		extra[k] = v
 	}
+	if req.seen != nil && err == nil {
+		extra["seen"] = req.seen(res.Output)
+	}
 	r.event(role, a.Name(), outcome, res.Duration, extra)
 	return res.Output, err
 }
@@ -539,10 +562,13 @@ func (r *run) finish(err error) (Result, error) {
 	return res, ferr
 }
 
-// settle convierte los fallos de cuota, tiempo límite o red en pausas reanudables.
+// settle convierte los fallos de cuota, tiempo límite o red, y que ningún
+// revisor pueda ver la captura, en pausas reanudables.
 func (r *run) settle(err error) (Result, error) {
 	var when string
 	switch {
+	case errors.Is(err, errIrisBlind):
+		when = "cuando el revisor o uno de sus respaldos en models.json pueda abrir imágenes"
 	case errors.Is(err, ErrQuota), errors.Is(err, ErrTimeout):
 		when = "cuando se restablezca la cuota o quieras reintentar (o con un fallback en models.json)"
 	case errors.Is(err, ErrNetwork):
@@ -1180,6 +1206,11 @@ func (r *run) reviewAndDecide(ctx context.Context) (approver.Decision, error) {
 			r.event("4_Revisores", "reuse", "ok", 0, map[string]any{"reused": reused, "missing": toRun})
 		}
 	}
+	if p.IrisCommit != "" {
+		if err := irisCleanControls(r.res.TaskDir); err != nil {
+			return approver.Decision{}, fmt.Errorf("IRIS: imágenes de control: %w", err)
+		}
+	}
 	var wg sync.WaitGroup
 	errs := make([]error, len(toRun))
 	for i, role := range toRun {
@@ -1190,6 +1221,16 @@ func (r *run) reviewAndDecide(ctx context.Context) (approver.Decision, error) {
 		}(i, role)
 	}
 	wg.Wait()
+	// Que ningún revisor pueda ver la captura manda sobre los demás fallos, que
+	// se anotan: es la pausa que debe leer la persona.
+	if i := slices.IndexFunc(errs, func(e error) bool { return errors.Is(e, errIrisBlind) }); i >= 0 {
+		for j, e := range errs {
+			if e != nil && j != i {
+				r.logf("reviewer:%s: %v", toRun[j], e)
+			}
+		}
+		return approver.Decision{}, errs[i]
+	}
 	for _, e := range errs {
 		if e != nil {
 			return approver.Decision{}, e
@@ -1206,7 +1247,8 @@ func (r *run) reviewAndDecide(ctx context.Context) (approver.Decision, error) {
 
 // reviewer lanza un revisor sin contexto previo: solo su prompt, el formato y
 // el paquete. Su respuesta se entrega literal; si el formato no es válido, el
-// mismo revisor la corrige.
+// mismo revisor la corrige. Con capturas exigidas por IRIS, ui y ux reciben las
+// imágenes y deben demostrar que las ven (readOnlySeeing).
 func (r *run) reviewer(ctx context.Context, p reviewers.PacketInfo, role string) error {
 	man, err := readManifest(r.res.TaskDir)
 	if err != nil {
@@ -1226,7 +1268,7 @@ func (r *run) reviewer(ctx context.Context, p reviewers.PacketInfo, role string)
 	}
 	feedback := ""
 	for attempt := 0; ; attempt++ {
-		out, err := r.readOnly(ctx, "reviewer:"+role, []string{man.Worktree, r.res.TaskDir, r.o.Vault, r.o.FactoryRoot, filepath.Dir(r.res.Doc)}, prompt+r.lessons("reviewer")+feedback)
+		out, err := r.askReviewer(ctx, p, role, man.Worktree, prompt+r.lessons("reviewer")+feedback, irisSeesCapture(p, role))
 		if err != nil {
 			return err
 		}
@@ -1245,17 +1287,35 @@ func (r *run) reviewer(ctx context.Context, p reviewers.PacketInfo, role string)
 	}
 }
 
+// askReviewer hace una pregunta a un revisor con el contexto de lectura de la
+// tarea; con visual, además con las imágenes de IRIS y la prueba de que las ve.
+func (r *run) askReviewer(ctx context.Context, p reviewers.PacketInfo, role, worktree, prompt string, visual bool) (string, error) {
+	dirs := []string{worktree, r.res.TaskDir, r.o.Vault, r.o.FactoryRoot, filepath.Dir(r.res.Doc)}
+	// BCSX-R28: Los revisores de interfaz ven la captura
+	if visual {
+		return r.readOnlySeeing(ctx, "reviewer:"+role, dirs, prompt, p)
+	}
+	return r.readOnly(ctx, "reviewer:"+role, dirs, prompt)
+}
+
 // chunkedReviewer revisa un diff grande por trozos (BCSX-R25): una pasada del
 // mismo revisor por cada review/packet-NN.md, cada respuesta validada (y
 // corregida por el revisor si hace falta) y todas fundidas en un solo informe
-// con reviewers.MergeChunkReports antes de entregarlo.
+// con reviewers.MergeChunkReports antes de entregarlo. Las imágenes de IRIS y
+// la prueba de que se ven van solo en la primera pasada.
 func (r *run) chunkedReviewer(ctx context.Context, p reviewers.PacketInfo, role, worktree, prompt string) error {
 	var parts []string
 	for i, chunk := range p.Chunks {
 		chunkPrompt := prompt + reviewerChunkPrompt(i+1, len(p.Chunks), filepath.Join(r.res.TaskDir, "review", chunk))
+		visual := irisSeesCapture(p, role) && i == 0
+		if visual {
+			chunkPrompt += irisFirstChunkNote
+		} else if irisSeesCapture(p, role) {
+			chunkPrompt += irisOtherChunksNote
+		}
 		feedback := ""
 		for attempt := 0; ; attempt++ {
-			out, err := r.readOnly(ctx, "reviewer:"+role, []string{worktree, r.res.TaskDir, r.o.Vault, r.o.FactoryRoot, filepath.Dir(r.res.Doc)}, chunkPrompt+r.lessons("reviewer")+feedback)
+			out, err := r.askReviewer(ctx, p, role, worktree, chunkPrompt+r.lessons("reviewer")+feedback, visual)
 			if err != nil {
 				return err
 			}

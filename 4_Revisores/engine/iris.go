@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -329,6 +330,231 @@ type IrisMeasurement struct {
 	Grid         optics.GridResult  `json:"grid"`
 	Phi          optics.PhiResult   `json:"phi"`
 	DNA          *optics.DNACompare `json:"dna,omitempty"`
+	// Pieces son las piezas de la lámina (hasta irisMaxPieces) y PiecesLeftOut,
+	// cuántas no cupieron.
+	Pieces        []IrisPiece `json:"pieces,omitempty"`
+	PiecesLeftOut int         `json:"pieces_left_out,omitempty"`
+	// SheetSHA256 es el sha256 (hex) de la lámina; vacío si no tiene piezas.
+	SheetSHA256 string `json:"sheet_sha256,omitempty"`
+	// Masters son los nombres de las maestras que se entregan con esta captura
+	// (hasta irisMaxMasters); sus huellas están en PacketInfo.IrisMasters.
+	Masters []string `json:"masters,omitempty"`
+}
+
+// BCSX-R28: Los revisores de interfaz ven la captura
+
+// IrisMastersDir es la carpeta de pantallas maestras en la raíz del repositorio
+// del proyecto: una captura iris-capture/1 por carpeta, iris_maestras/<nombre>/.
+const IrisMastersDir = "iris_maestras"
+
+const (
+	irisMaxMasters       = 2
+	irisReviewMastersDir = "maestras" // dentro de <tarea>/review
+)
+
+var (
+	// ErrIrisMasterInvalid: iris_maestras del commit base tiene algo que no es
+	// una captura válida.
+	ErrIrisMasterInvalid = errors.New("IRIS: pantalla maestra inválida")
+	// ErrIrisReviewFile: una lámina o una maestra de <tarea>/review no es la que
+	// identifica el paquete.
+	ErrIrisReviewFile = errors.New("IRIS: una lámina o una maestra cambió después de generar el paquete")
+)
+
+func irisSHA256(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// gitBlob devuelve el contenido exacto de un blob (git recorta los saltos de
+// línea finales).
+func gitBlob(repo, spec string) ([]byte, error) {
+	cmd := exec.Command("git", "-C", repo, "cat-file", "blob", spec)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git cat-file blob %s: %w: %s", spec, err, strings.TrimSpace(stderr.String()))
+	}
+	return out, nil
+}
+
+// irisWriteMaster escribe en dir los tres archivos de la maestra name del
+// commit base y devuelve sus huellas.
+func irisWriteMaster(repo, base, name, dir string) (IrisManifestScreen, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return IrisManifestScreen{}, err
+	}
+	for _, file := range irisFiles {
+		data, err := gitBlob(repo, base+":"+IrisMastersDir+"/"+name+"/"+file)
+		if err != nil {
+			return IrisManifestScreen{}, err
+		}
+		if err := os.WriteFile(filepath.Join(dir, file), data, 0o644); err != nil {
+			return IrisManifestScreen{}, err
+		}
+	}
+	return IrisFileHashes(name, dir)
+}
+
+// irisMasters lee y valida todas las maestras del commit base, por orden
+// alfabético. Nunca mira la rama ni el worktree. Los archivos sueltos de
+// iris_maestras (p. ej. un README) no cuentan; una captura suelta, un enlace
+// simbólico, un submódulo o una carpeta sin captura válida son un error.
+func irisMasters(repo, base string) ([]IrisManifestScreen, error) {
+	invalid := func(format string, args ...any) ([]IrisManifestScreen, error) {
+		return nil, fmt.Errorf("%w: %s", ErrIrisMasterInvalid, fmt.Sprintf(format, args...))
+	}
+	raw, err := git(repo, "ls-tree", "-r", "-z", "--full-tree", base, "--", IrisMastersDir)
+	if err != nil {
+		return nil, fmt.Errorf("IRIS: %s de la base %s: %w", IrisMastersDir, short(base), err)
+	}
+	found := map[string][]string{}
+	for _, entry := range splitZ(raw) {
+		info, path, _ := strings.Cut(entry, "\t")
+		mode, _, _ := strings.Cut(info, " ")
+		if mode != "100644" && mode != "100755" {
+			return invalid("%s no es un archivo regular", path)
+		}
+		rel, inside := strings.CutPrefix(path, IrisMastersDir+"/")
+		if !inside {
+			return invalid("%s debe ser una carpeta", IrisMastersDir)
+		}
+		name, file, nested := strings.Cut(rel, "/")
+		if !nested {
+			if slices.Contains(irisFiles, rel) {
+				return invalid("%s está suelto; cada maestra va en su carpeta", path)
+			}
+			continue
+		}
+		found[name] = append(found[name], file)
+	}
+	if len(found) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(found))
+	folded := map[string]string{}
+	for name := range found {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	tmp, err := os.MkdirTemp("", "bf-iris-maestras-")
+	if err != nil {
+		return nil, fmt.Errorf("IRIS: maestras: %w", err)
+	}
+	defer os.RemoveAll(tmp)
+	out := make([]IrisManifestScreen, 0, len(names))
+	for _, name := range names {
+		if !irisSafeName(name) {
+			return invalid("nombre %q", name)
+		}
+		// En un disco que no distingue mayúsculas, una copia pisaría a la otra.
+		if other, dup := folded[strings.ToLower(name)]; dup {
+			return invalid("%q y %q solo difieren en mayúsculas", other, name)
+		}
+		folded[strings.ToLower(name)] = name
+		for _, file := range irisFiles {
+			if !slices.Contains(found[name], file) {
+				return invalid("%q: falta %s", name, file)
+			}
+		}
+		dir := filepath.Join(tmp, name)
+		m, err := irisWriteMaster(repo, base, name, dir)
+		if err != nil {
+			return nil, fmt.Errorf("IRIS: maestra %q: %w", name, err)
+		}
+		if _, err := optics.LoadCapture(dir); err != nil {
+			return invalid("%q: %v", name, err)
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+// irisPickMasters elige hasta irisMaxMasters maestras para una pantalla:
+// primero la de su mismo nombre y después las demás en el orden de all.
+func irisPickMasters(all []IrisManifestScreen, screen string) (names []string) {
+	for _, m := range all {
+		if m.Name == screen {
+			names = append(names, m.Name)
+		}
+	}
+	for _, m := range all {
+		if m.Name != screen && len(names) < irisMaxMasters {
+			names = append(names, m.Name)
+		}
+	}
+	return names
+}
+
+// irisAssignMasters anota en cada captura sus maestras y devuelve las que usa
+// alguna, en el orden de all.
+func irisAssignMasters(measurements []IrisMeasurement, all []IrisManifestScreen) (used []IrisManifestScreen) {
+	picked := map[string]bool{}
+	for i := range measurements {
+		measurements[i].Masters = irisPickMasters(all, measurements[i].Name)
+		for _, name := range measurements[i].Masters {
+			picked[name] = true
+		}
+	}
+	for _, m := range all {
+		if picked[m.Name] {
+			used = append(used, m)
+		}
+	}
+	return used
+}
+
+// irisMasterPath es la copia de una maestra que leen los revisores:
+// <tarea>/review/maestras/<nombre>.
+func irisMasterPath(taskDir, name string) string {
+	return filepath.Join(taskDir, "review", irisReviewMastersDir, name)
+}
+
+// writeIrisMasters rehace <tarea>/review/maestras con las maestras del paquete,
+// leídas otra vez del commit base.
+func writeIrisMasters(taskDir string, p PacketInfo) error {
+	if err := os.RemoveAll(filepath.Join(taskDir, "review", irisReviewMastersDir)); err != nil {
+		return fmt.Errorf("IRIS: maestras: %w", err)
+	}
+	for _, want := range p.IrisMasters {
+		got, err := irisWriteMaster(p.Worktree, p.Base, want.Name, irisMasterPath(taskDir, want.Name))
+		if err != nil {
+			return fmt.Errorf("IRIS: maestra %q: %w", want.Name, err)
+		}
+		if got != want {
+			return fmt.Errorf("IRIS: maestra %q: la copia no coincide con el commit base", want.Name)
+		}
+	}
+	return nil
+}
+
+// VerifyIrisReviewFiles comprueba que las láminas y las maestras de
+// <tarea>/review sean las que identifica el paquete p. Un archivo cambiado o
+// ausente cumple errors.Is(err, ErrIrisReviewFile).
+func VerifyIrisReviewFiles(taskDir string, p PacketInfo) error {
+	for _, m := range p.Iris {
+		if m.SheetSHA256 == "" {
+			continue
+		}
+		got, err := irisFileSHA256(irisSheetPath(taskDir, m.Name))
+		if err != nil {
+			return fmt.Errorf("%w: lámina de %q: %v", ErrIrisReviewFile, m.Name, err)
+		}
+		if got != m.SheetSHA256 {
+			return fmt.Errorf("%w: lámina de %q", ErrIrisReviewFile, m.Name)
+		}
+	}
+	for _, want := range p.IrisMasters {
+		got, err := IrisFileHashes(want.Name, irisMasterPath(taskDir, want.Name))
+		if err != nil {
+			return fmt.Errorf("%w: maestra %q: %v", ErrIrisReviewFile, want.Name, err)
+		}
+		if got != want {
+			return fmt.Errorf("%w: maestra %q", ErrIrisReviewFile, want.Name)
+		}
+	}
+	return nil
 }
 
 var irisFiles = []string{"screen.png", "tree.json", "meta.json"}
@@ -402,6 +628,14 @@ func measureIris(taskDir, repo, base string) ([]IrisMeasurement, error) {
 		}
 		// Misma retícula que iris-optics grid por defecto, en píxeles lógicos.
 		m := IrisMeasurement{Name: name, ScreenSHA256: screenSum, Ink: optics.Ink(c), Grid: optics.Grid(c, 4, 2), Phi: optics.PhiMetrics(c)}
+		m.Pieces, m.PiecesLeftOut = irisPieces(c)
+		sheet, err := irisSheetPNG(c, m.Pieces)
+		if err != nil {
+			return nil, fmt.Errorf("lámina de %q: %w", name, err)
+		}
+		if sheet != nil {
+			m.SheetSHA256 = irisSHA256(sheet)
+		}
 		if dna != nil {
 			comparison, err := optics.CompareDNA(*dna, c)
 			if err != nil {
@@ -457,23 +691,28 @@ func irisDNA(repo, base string) (*optics.DNA, error) {
 
 // writeIrisMD escribe la sección IRIS de packet.md: el commit capturado (de
 // iris.json), las exenciones de no_screen con su motivo literal y, por cada
-// captura, la ruta absoluta de su screen.png y sus medidas. Sin capturas,
-// commit ni exenciones no escribe nada.
+// captura, la ruta absoluta de su screen.png, sus medidas, sus
+// casi-alineaciones y las piezas de su lámina. Sin capturas, commit ni
+// exenciones no escribe nada.
 func writeIrisMD(b *strings.Builder, p PacketInfo, taskDir string) {
 	measurements := p.Iris
 	if len(measurements) == 0 && p.IrisCommit == "" && len(p.IrisExempt) == 0 {
 		return
 	}
-	irisRoot := filepath.Join(taskDir, "iris")
-	if abs, err := filepath.Abs(irisRoot); err == nil {
-		irisRoot = abs
+	absTask := taskDir
+	if abs, err := filepath.Abs(taskDir); err == nil {
+		absTask = abs
 	}
+	irisRoot := filepath.Join(absTask, "iris")
 	b.WriteString("\n## Medición óptica IRIS\n\n")
 	if p.IrisCommit != "" {
 		fmt.Fprintf(b, "- Commit capturado: %s (iris.json; igual al HEAD revisado)\n", p.IrisCommit)
 	}
 	for _, e := range p.IrisExempt {
 		fmt.Fprintf(b, "- Eximido por no_screen: %s — motivo: %s\n", e.File, e.Reason)
+	}
+	if p.IrisCommit != "" && len(p.IrisMasters) == 0 {
+		fmt.Fprintf(b, "- Maestras: no hay ninguna aprobada en %s/ del commit base; la sincronía se juzga entre las pantallas de esta tarea\n", IrisMastersDir)
 	}
 	for _, m := range measurements {
 		var fill float64
@@ -486,6 +725,13 @@ func writeIrisMD(b *strings.Builder, p PacketInfo, taskDir string) {
 		}
 		fmt.Fprintf(b, "\n  - Grid · %d/%d bordes en la retícula de %d px, %d casi-alineaciones\n",
 			m.Grid.OnGrid, m.Grid.Edges, m.Grid.Base, len(m.Grid.NearMisses))
+		if top, leftOut := irisNearMisses(m.Grid.NearMisses); len(top) > 0 {
+			fmt.Fprintf(b, "  - Casi-alineaciones · %d de %d, de mayor a menor diferencia en px lógicos (quedaron fuera %d):\n",
+				len(top), len(m.Grid.NearMisses), leftOut)
+			for _, n := range top {
+				fmt.Fprintf(b, "    - %q y %q · %s · %g px\n", n.A, n.B, irisEdgeName(n.Edge), n.Delta)
+			}
+		}
 		fmt.Fprintf(b, "  - Phi · %d proporciones", len(m.Phi.Aspects)+len(m.Phi.Splits)+len(m.Phi.TypeScale))
 		for _, kind := range []string{"aspect", "split", "type-scale"} {
 			if mean, ok := m.Phi.MeanErr[kind]; ok {
@@ -500,5 +746,37 @@ func writeIrisMD(b *strings.Builder, p PacketInfo, taskDir string) {
 			fmt.Fprintf(b, "  - DNA · distancia de paleta %g, colores nuevos %v, separaciones nuevas %v, tamaños de letra nuevos %v\n",
 				d.PaletteDistance, d.NewColors, d.NewSpacing, d.NewFontPx)
 		}
+		for _, name := range m.Masters {
+			fmt.Fprintf(b, "  - Maestra %q (commit base): %s\n", name, filepath.Join(irisMasterPath(absTask, name), "screen.png"))
+		}
+		if len(m.Pieces) == 0 {
+			b.WriteString("  - Lámina de piezas · sin piezas (ningún nodo image, graphic o button)\n")
+			continue
+		}
+		fmt.Fprintf(b, "  - Lámina de piezas · %d de %d (quedaron fuera %d): %s\n",
+			len(m.Pieces), len(m.Pieces)+m.PiecesLeftOut, m.PiecesLeftOut, irisSheetPath(absTask, m.Name))
+		for _, p := range m.Pieces {
+			fmt.Fprintf(b, "    - fila %d, columna %d · %q (%s) · caja x=%d y=%d ancho=%d alto=%d px de imagen\n",
+				p.Row, p.Col, p.ID, p.Role, p.Box[0], p.Box[1], p.Box[2], p.Box[3])
+		}
 	}
+}
+
+// irisEdgeName nombra en packet.md el borde o centro de una casi-alineación.
+func irisEdgeName(edge string) string {
+	switch edge {
+	case "left":
+		return "borde izquierdo"
+	case "right":
+		return "borde derecho"
+	case "top":
+		return "borde superior"
+	case "bottom":
+		return "borde inferior"
+	case "center-x":
+		return "centro horizontal"
+	case "center-y":
+		return "centro vertical"
+	}
+	return edge
 }

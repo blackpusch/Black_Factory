@@ -354,6 +354,48 @@ rama base, toda tarea que toque un archivo de interfaz sin pantalla se detiene,
 y el carril corto deja de aplicar a esos archivos. Comprueba también que el
 servidor de muestra arranca con `IRIS_PORT` y que `ready` responde `200`.
 
+### Revisores que ven la captura
+
+Con pantallas exigidas, los revisores `ui` y `ux` reciben la captura de cada
+pantalla, su lámina de piezas, hasta dos maestras por pantalla y una imagen de
+control (BCSX-R28). Los demás revisores no reciben imágenes, y sin pantallas
+exigidas los prompts no cambian.
+
+> **Las capturas se envían a los proveedores de los modelos** de esos revisores
+> y de sus respaldos. Por eso el servidor de muestra y las maestras solo deben
+> contener **datos inventados**.
+
+**Cómo llegan.** `codex` las adjunta con `-i`; `claude` y `agy` las abren por su
+ruta, que va en el prompt. Todas están dentro de los directorios que el revisor
+ya recibe: no se amplía ningún permiso. Son solo para modo de solo lectura (con
+edición es un error), y `opencode` y `grok` no las admiten.
+
+**Prueba de que ve.** En cada invocación, BF dibuja un PNG con un código de seis
+dígitos al azar, que se borra al terminar. La respuesta debe empezar por
+`Visto: <código>`; BF comprueba la línea y la quita antes de `review submit`. El
+código no aparece en el prompt, el nombre del archivo, el paquete, el registro
+ni la telemetría.
+
+- Si falta o es incorrecta, se repite una vez con el mismo agente y una imagen
+  nueva. Si vuelve a fallar, se pasa al siguiente de su cadena de respaldo, con
+  las mismas reglas de familias. No gasta los reintentos de formato.
+- Si no queda ninguno, ese revisor no entrega informe y la ejecución queda en
+  `paused-quota` con un mensaje que empieza por `IRIS: ningún revisor pudo ver
+  la captura`. Pon en `models.json`, para `reviewer:ui` y `reviewer:ux`, un
+  modelo o un respaldo que abra imágenes y ejecuta `bf resume <registro>`: los
+  informes vigentes y la captura se reutilizan.
+- En una revisión por trozos, las imágenes, los criterios visuales y la prueba
+  van solo en la primera pasada.
+- Telemetría: el evento de cada invocación visual lleva `role`, `agent`,
+  `attempt` (1 o 2) y `seen` (si pasó la prueba).
+
+**Maestras.** Son las pantallas de referencia de `iris_maestras/`, leídas del
+commit base. Sin ninguna, o si la tarea cambia esa carpeta, el filtro de riesgo
+exige revisión humana. Para aprobar una, copia una captura con datos inventados
+a `iris_maestras/<name>/` en una tarea que cubra esa carpeta y apruébala con
+`gate approve`; vale para las tareas que partan de ese commit. Pasos y reglas en
+[IRIS](../IRIS/README.md#pantallas-maestras-iris_maestras).
+
 ## Consumo, cuota, timeouts y caídas de red
 
 - Cada invocación usa el modo JSON de su CLI y registra en la telemetría de la

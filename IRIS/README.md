@@ -17,7 +17,8 @@ pero se trabaja pieza a pieza.
 | I7. Taller de Piezas | pendiente |
 | IW1. Driver web (`IRIS/web/iris_web.py`, Playwright + Chromium) | hecho |
 | IW2. Capturas en cada tarea (bloque `iris` de `.blackfactory.json`) | hecho |
-| IW3. Otros navegadores (p. ej. ego-lite) con el mismo recolector | pendiente |
+| IW3. Revisores que ven la captura y la comparan con las maestras | hecho |
+| Otros navegadores (p. ej. ego-lite) con el mismo recolector | pendiente |
 
 Si la tarea incluye capturas en `iris/`, [`4_Revisores`](../4_Revisores/README.md#medición-óptica-iris)
 guarda las mediciones en `packet.json` y las resume en `packet.md`.
@@ -104,6 +105,65 @@ sigan en marcha. En Unix se cierra el grupo entero. Las pruebas que dependen de
 **Antes de activar el bloque**, declara en `screens` (o exime en `no_screen`)
 todas las pantallas que el proyecto ya usa: desde ese commit, toda tarea que
 toque un archivo de interfaz sin pantalla se detiene.
+
+## Revisores que ven (IW3)
+
+Con pantallas exigidas por el bloque `iris`, los revisores `ui` y `ux` reciben
+las imágenes y deben demostrar que las ven (BCSX-R28). Lo medible lo mide
+`iris-optics`; el modelo lo confirma con la vista y juzga lo que no se puede
+medir.
+
+> **Las capturas se envían a los proveedores de los modelos.** La captura, la
+> lámina de piezas y las maestras salen del equipo hacia el proveedor de cada
+> revisor. Por eso solo deben contener **datos inventados**: nunca nombres,
+> cuentas ni datos reales.
+
+**El criterio.** Tres defectos hacen rechazar una pantalla: desalineación,
+iconos genéricos y falta de sincronía entre pantallas. Introducidos o empeorados
+por la tarea son `P1`; si ya estaban, `P3`. El texto completo está en
+[`ui.md`](../4_Revisores/reviewers/ui.md); [`ux.md`](../4_Revisores/reviewers/ux.md)
+solo comprueba que se entienden el estado, los textos y la acción principal. La
+proporción áurea nunca es un hallazgo por sí sola.
+
+### Pantallas maestras (`iris_maestras/`)
+
+Una maestra es una pantalla aprobada que sirve de referencia para la sincronía.
+Cada una es una carpeta `iris-capture/1` en la raíz del repositorio del
+proyecto:
+
+```text
+iris_maestras/
+├── inicio/     screen.png · tree.json · meta.json
+└── ajustes/    screen.png · tree.json · meta.json
+```
+
+- Se leen **siempre del commit base** de la tarea, nunca de su rama.
+- Con cada captura se entregan hasta dos: primero la que se llama igual que la
+  pantalla y después las demás por orden alfabético.
+- Se validan todas, no solo las elegidas. Una inválida detiene el paquete con
+  `IRIS: pantalla maestra inválida`: falta un archivo, la captura no cumple el
+  contrato, los archivos están sueltos en `iris_maestras/`, hay un enlace
+  simbólico o dos nombres solo difieren en mayúsculas.
+- Sin ninguna maestra, los revisores comparan entre sí las pantallas de la tarea
+  y el filtro de riesgo exige revisión humana con `IRIS: no hay pantalla maestra
+  aprobada; una persona debe mirar la captura`.
+
+**Cómo aprobar una maestra:**
+
+1. Elige una captura terminada, hecha con datos inventados:
+   `<tarea>/iris/<name>/`, o una hecha con `iris_web.py`. Mírala: será la vara
+   con la que se midan las demás.
+2. Copia sus tres archivos, sin cambiarlos, a `iris_maestras/<name>/`, con el
+   mismo nombre que la pantalla, en una tarea cuyo `covers_paths` incluya
+   `iris_maestras/`.
+3. El filtro de riesgo lleva esa tarea a revisión humana con `IRIS: la tarea
+   cambia la carpeta iris_maestras; una persona debe aprobar la referencia`. La
+   persona mira la imagen y aprueba con `gate approve`.
+4. La maestra vale para las tareas cuyo commit base ya la contiene. **Una tarea
+   no aprueba su propia referencia.**
+
+Cambiar o borrar una maestra sigue el mismo camino. Si el repositorio es
+público, la maestra también lo será.
 
 ## `iris-optics` (I2)
 

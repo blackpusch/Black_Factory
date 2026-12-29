@@ -437,6 +437,40 @@
         "TestAfterPlanIrisCapture",
         "TestBuildIrisPrecheck"
       ]
+    },
+    {
+      "id": "BCSX-R28",
+      "nombre": "Los revisores de interfaz ven la captura",
+      "enunciado": "Con pantallas exigidas por el bloque iris, los revisores ui y ux (y solo ellos) reciben la captura de cada pantalla, su lámina de piezas, hasta dos maestras por pantalla de iris_maestras/ del commit base (nunca de la rama; una inválida es un error) y una imagen de control con un código de seis dígitos al azar por invocación. La respuesta debe empezar por «Visto: <código>», línea que se quita antes de review submit; el código no aparece en el prompt, el paquete, el registro ni la telemetría. Si falla, se repite una vez con el mismo agente y después se pasa a su respaldo con las reglas de familias; si ninguno ve, la tarea queda en pausa reanudable sin informe de ese revisor. En una revisión por trozos solo la primera pasada lleva imágenes. El identificador del paquete incluye las huellas de láminas y maestras, y el gate las comprueba. Exigen HITL la falta de maestra aprobada y cualquier cambio de la tarea en iris_maestras/. Las imágenes solo se admiten en modo de solo lectura y dentro de los directorios que el agente ya recibe.",
+      "origen": "IW3 de IRIS (2026-12-29): revisores que ven",
+      "archivos": [
+        "Orchestrator/engine/agents.go",
+        "Orchestrator/engine/iris.go",
+        "Orchestrator/engine/pipeline.go",
+        "4_Revisores/engine/iris_visual.go",
+        "4_Revisores/engine/iris.go",
+        "4_Revisores/engine/packet.go",
+        "6_Filtro_de_Riesgo/engine/riskgate.go"
+      ],
+      "pruebas": [
+        "TestCLIAgentCommandsWithoutImagesUnchanged",
+        "TestCLIAgentImages",
+        "TestIrisReviewersSeeCapture",
+        "TestIrisSeen",
+        "TestIrisHideCode",
+        "TestSeeingChainPause",
+        "TestIrisControlImage",
+        "TestIrisSheetCrop",
+        "TestIrisPiecesOrderAndLimit",
+        "TestIrisMDListsNearMissesAndPieces",
+        "TestPacketIrisSheets",
+        "TestPacketIrisMasters",
+        "TestPacketIrisMastersInvalid",
+        "TestIrisReviewerGuides",
+        "TestIrisWithoutMasterForcesHITL",
+        "TestIrisMastersChangedForcesHITL",
+        "TestCheckRejectsChangedSheetOrMaster"
+      ]
     }
   ]
 }
