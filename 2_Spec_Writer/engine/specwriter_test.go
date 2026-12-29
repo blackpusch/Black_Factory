@@ -3,6 +3,7 @@ package specwriter
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -557,5 +558,229 @@ func TestPromoteResumesAfterInterruptionAndKeepsAllEvidence(t *testing.T) {
 	}
 	if r := mustGate(t, ftd, false); r.OK {
 		t.Fatal("el FTD debe quedar promovido")
+	}
+}
+
+const (
+	decRoles = "Quién ve el aviso — condiciona: el filtro por rol"
+	decDatos = "Cuánto se guarda el registro — condiciona: la tarea de limpieza"
+)
+
+// pendingFTD deja un FTD redactado, listo para promover, con las decisiones
+// heredadas que se indiquen en su WorkItem.
+func pendingFTD(t *testing.T, inherited ...string) (vault, ftd string, o PromotePendingOptions) {
+	t.Helper()
+	vault = newVault(t)
+	wi := triagedWI(t, "Aviso de caducidad", "Muestra un aviso antes de caducar",
+		map[string]string{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "false", "affected_paths": "[src/avisos/]"}, inherited...)
+	ftd, err := New(NewOptions{WorkItemPath: wi, Vault: vault, Project: "avisos", Author: "Ana", Branch: "bf/aviso-de-caducidad", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(filepath.ToSlash(ftd), "/ftd/") {
+		t.Fatalf("la prueba parte de un FTD: %s", ftd)
+	}
+	replaceSection(t, ftd, "## Intent", "Avisar antes de caducar.")
+	replaceSection(t, ftd, "## Checklist", "- [ ] Mostrar el aviso — test del aviso")
+	replaceSection(t, ftd, "## Next", "Construir.")
+	return vault, ftd, PromotePendingOptions{FTDPath: ftd, WorkItemPath: wi, Decisions: []string{decRoles, decDatos},
+		Reason: "el pedido no dice quién lo ve ni cuánto se guarda", Now: now}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// checkPending comprueba el estado final: WorkItem en ASDD con exactamente
+// want, una sola spec con todas pendientes, FTD promovido y bóveda válida.
+func checkPending(t *testing.T, vault string, o PromotePendingOptions, res PromoteResult, want ...string) {
+	t.Helper()
+	w, err := intake.Load(o.WorkItemPath)
+	if err != nil || w.Lane != intake.LaneASDD {
+		t.Fatalf("el WorkItem debe quedar en ASDD: %q %v", w.Lane, err)
+	}
+	if got := strings.Join(w.OpenDecisions, "\n"); got != strings.Join(want, "\n") {
+		t.Fatalf("decisiones del WorkItem:\n%s\nesperadas:\n%s", got, strings.Join(want, "\n"))
+	}
+	if issues := intake.Validate(w); len(issues) > 0 {
+		t.Fatalf("WorkItem inválido: %v", issues)
+	}
+	specs, _ := filepath.Glob(filepath.Join(vault, "projects", "avisos", "specs", "*.md"))
+	if len(specs) != 1 || specs[0] != res.Spec {
+		t.Fatalf("una sola spec (%s): %v", res.Spec, specs)
+	}
+	spec := readFile(t, res.Spec)
+	if n := strings.Count(strings.Join(sectionLines(spec, "## Open decisions"), "\n"), "- [ ] "); n != len(want) {
+		t.Fatalf("%d decisiones pendientes en la spec, esperadas %d:\n%s", n, len(want), spec)
+	}
+	for _, d := range want {
+		if what, dep, ok := intake.ParseDecision(d); ok {
+			d = what + " (condiciona: " + dep + ")"
+		}
+		if n := strings.Count(spec, "- [ ] "+d+"\n"); n != 1 {
+			t.Fatalf("%q aparece %d veces en la spec:\n%s", d, n, spec)
+		}
+	}
+	d, err := bfcore.ParseDocument("spec.md", spec)
+	if err != nil || d.Meta.Status != StatusDraft || d.Meta.Extra["decisions_seeded"] != strconv.Itoa(len(want)) {
+		t.Fatalf("spec: status=%s decisions_seeded=%s %v", d.Meta.Status, d.Meta.Extra["decisions_seeded"], err)
+	}
+	if r := mustGate(t, o.FTDPath, false); r.OK || r.Status != StatusPromoted {
+		t.Fatalf("el FTD debe quedar promovido: %+v", r)
+	}
+	for name, s := range map[string]string{"WorkItem": w.Raw, "spec": spec} {
+		if n := strings.Count(s, "al redactar el FTD aparecieron decisiones pendientes"); n != 1 {
+			t.Fatalf("%s: la nota aparece %d veces:\n%s", name, n, s)
+		}
+		if !strings.Contains(s, o.Reason) || strings.Contains(s, "contradi") {
+			t.Fatalf("%s: debe dar el motivo y no hablar de contradicción:\n%s", name, s)
+		}
+	}
+	if rep, err := bfcore.ValidateVault(vault); err != nil || !rep.OK {
+		t.Fatalf("la bóveda debe seguir válida: %v %+v", err, rep.Issues)
+	}
+}
+
+func TestPromotePendingSeveralDecisions(t *testing.T) {
+	vault, _, o := pendingFTD(t, "Color del aviso")
+	res, err := PromotePending(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.PriorBranch != "bf/aviso-de-caducidad" || res.FTD != o.FTDPath || res.WorkItem != o.WorkItemPath {
+		t.Fatalf("%+v", res)
+	}
+	checkPending(t, vault, o, res, "Color del aviso", decRoles, decDatos)
+}
+
+func TestPromotePendingSingleDecision(t *testing.T) {
+	vault, _, o := pendingFTD(t)
+	o.Decisions = o.Decisions[:1]
+	res, err := PromotePending(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPending(t, vault, o, res, decRoles)
+}
+
+func TestPromotePendingDoesNotDuplicateDecisions(t *testing.T) {
+	// El WorkItem ya tenía la primera, sin decir qué condiciona, y el redactor
+	// repite la segunda con otra redacción de espacios, mayúsculas y salto.
+	vault, _, o := pendingFTD(t, "Quién ve el aviso")
+	o.Decisions = append(o.Decisions, "cuánto se  guarda\nel registro — condiciona: otra cosa")
+	res, err := PromotePending(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPending(t, vault, o, res, decRoles, decDatos)
+}
+
+func TestPromotePendingRejectsInvalidInputWithoutChanges(t *testing.T) {
+	vault, ftd, o := pendingFTD(t)
+	ftdBefore, wiBefore := readFile(t, ftd), readFile(t, o.WorkItemPath)
+	for name, change := range map[string]func(*PromotePendingOptions){
+		"sin condiciona":           func(o *PromotePendingOptions) { o.Decisions = []string{"Quién ve el aviso"} },
+		"una válida y otra no":     func(o *PromotePendingOptions) { o.Decisions = []string{decRoles, "Cuánto se guarda"} },
+		"condiciona vacío":         func(o *PromotePendingOptions) { o.Decisions = []string{"Quién ve el aviso — condiciona: "} },
+		"el WorkItem no la leería": func(o *PromotePendingOptions) { o.Decisions = []string{decRoles, "<b>Plazo</b> — condiciona: el aviso"} },
+		"sin decisiones":           func(o *PromotePendingOptions) { o.Decisions = nil },
+		"sin motivo":               func(o *PromotePendingOptions) { o.Reason = " " },
+	} {
+		bad := o
+		change(&bad)
+		if _, err := PromotePending(bad); err == nil {
+			t.Fatalf("%s: debía rechazarse", name)
+		}
+		if readFile(t, ftd) != ftdBefore || readFile(t, o.WorkItemPath) != wiBefore {
+			t.Fatalf("%s: un rechazo no debe cambiar archivos", name)
+		}
+		if specs, _ := filepath.Glob(filepath.Join(vault, "projects", "avisos", "specs", "*.md")); len(specs) != 0 {
+			t.Fatalf("%s: un rechazo no debe crear la spec: %v", name, specs)
+		}
+	}
+}
+
+func TestPromotePendingResumesAfterEachCut(t *testing.T) {
+	for _, cut := range []string{"tras el WorkItem", "tras la spec", "tras marcar el FTD"} {
+		t.Run(cut, func(t *testing.T) {
+			vault, ftd, o := pendingFTD(t, "Color del aviso")
+			ftdBefore := readFile(t, ftd)
+			first, err := PromotePending(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wiAfter, specAfter := readFile(t, o.WorkItemPath), readFile(t, first.Spec)
+			// Se deshacen los pasos que el corte no dejó hacer.
+			if cut != "tras marcar el FTD" {
+				if err := os.WriteFile(ftd, []byte(ftdBefore), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if cut == "tras el WorkItem" {
+				if err := os.Remove(first.Spec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := PromotePending(o)
+			if err != nil || res != first {
+				t.Fatalf("la reanudación debe terminar igual: %+v %v", res, err)
+			}
+			if readFile(t, o.WorkItemPath) != wiAfter || readFile(t, res.Spec) != specAfter {
+				t.Fatal("la reanudación no debe cambiar lo ya hecho")
+			}
+			checkPending(t, vault, o, res, "Color del aviso", decRoles, decDatos)
+		})
+	}
+}
+
+func TestPromotePendingResumeAddsNewDecisionToExistingSpec(t *testing.T) {
+	vault, ftd, o := pendingFTD(t)
+	ftdBefore := readFile(t, ftd)
+	o.Decisions = []string{decRoles}
+	first, err := PromotePending(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(ftd, []byte(ftdBefore), 0o644)
+	o.Decisions = []string{decRoles, decDatos}
+	res, err := PromotePending(o)
+	if err != nil || res.Spec != first.Spec {
+		t.Fatalf("%+v %v", res, err)
+	}
+	w, _ := intake.Load(o.WorkItemPath)
+	if strings.Join(w.OpenDecisions, "\n") != decRoles+"\n"+decDatos {
+		t.Fatalf("WorkItem: %v", w.OpenDecisions)
+	}
+	spec := readFile(t, res.Spec)
+	for _, want := range []string{"- [ ] Quién ve el aviso (condiciona: el filtro por rol)\n", "- [ ] Cuánto se guarda el registro (condiciona: la tarea de limpieza)\n", "decisions_seeded: 2\n"} {
+		if strings.Count(spec, want) != 1 {
+			t.Fatalf("%q debe aparecer una vez:\n%s", want, spec)
+		}
+	}
+	if specs, _ := filepath.Glob(filepath.Join(vault, "projects", "avisos", "specs", "*.md")); len(specs) != 1 {
+		t.Fatalf("una sola spec: %v", specs)
+	}
+}
+
+func TestPromotePendingRejectsForeignSpec(t *testing.T) {
+	vault, _, o := pendingFTD(t)
+	wiBefore := readFile(t, o.WorkItemPath)
+	foreign := filepath.Join(vault, "projects", "avisos", "specs", "aviso-de-caducidad.md")
+	if err := os.MkdirAll(filepath.Dir(foreign), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(foreign, []byte("ajena"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PromotePending(o); err == nil {
+		t.Fatal("una spec de otro origen no se reutiliza")
+	}
+	if readFile(t, foreign) != "ajena" || readFile(t, o.WorkItemPath) != wiBefore {
+		t.Fatal("no debe tocar la spec ajena ni el WorkItem")
 	}
 }

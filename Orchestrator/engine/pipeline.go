@@ -645,31 +645,94 @@ func (r *run) fromIntake(ctx context.Context) error {
 	return r.fromDoc(ctx)
 }
 
-// fromDoc redacta el documento y, en FTD, construye.
+// fromDoc redacta el documento y, en FTD, construye. Si al redactar el FTD
+// aparecen decisiones de la persona, lo promueve a spec ASDD y se detiene ahí.
 func (r *run) fromDoc(ctx context.Context) error {
-	w, _ := intake.Load(r.res.WorkItem)
-	if w.Lane == intake.LaneASDD {
-		if err := r.writeSpec(ctx); err != nil {
-			return err
-		}
-		r.res.Stage = StageSpecApproval
-		// Las rutas pueden contener espacios o caracteres que interpreta el shell.
-		quote := func(path string) string { return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'" }
-		approve := "2_Spec_Writer/spec approve " + quote(r.res.Doc) + " --by \"…\""
-		if r.o.Repo != "" {
-			approve += " --repo " + quote(r.o.Repo)
-		}
-		r.res.Message = "spec ASDD redactada: una persona debe aprobarla (" + approve + ") y después ejecutar bf resume " + quote(r.recordPath())
-		return r.save()
+	w, err := intake.Load(r.res.WorkItem)
+	if err != nil {
+		return err
 	}
-	// Al reanudar, un FTD que ya pasa su gate no se vuelve a redactar.
-	if rep, err := specwriter.Gate(r.res.Doc, false); err != nil || !rep.OK {
+	if w.Lane == intake.LaneASDD {
+		// Un WorkItem en ASDD con un FTD es una promoción cortada: se termina.
+		if isFTD(r.res.Doc) {
+			if err := r.promoteFTD(w); err != nil {
+				return err
+			}
+		}
+		return r.specForApproval(ctx)
+	}
+	// Al reanudar, un FTD que ya pasa su gate no se vuelve a redactar; uno con
+	// decisiones del redactor ya anotadas, tampoco.
+	if rep, err := specwriter.Gate(r.res.Doc, false); err != nil || len(ftdIssues(rep)) > 0 {
 		if err := r.writeFTD(ctx); err != nil {
 			return err
 		}
 	}
-	_, err := r.build(ctx, r.res.Doc)
+	if len(pendingDecisions(r.res.Doc)) > 0 {
+		if err := r.promoteFTD(w); err != nil {
+			return err
+		}
+		return r.specForApproval(ctx)
+	}
+	_, err = r.build(ctx, r.res.Doc)
 	return err
+}
+
+func isFTD(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	d, err := bfcore.ParseDocument(filepath.Base(path), string(raw))
+	return err == nil && d.Meta.Type == specwriter.TypeFTD
+}
+
+// promoteFTD pasa el FTD actual a spec ASDD con las decisiones que dejó el
+// redactor y sigue la corrida con la spec. Repetirla tras un corte la termina.
+func (r *run) promoteFTD(w intake.WorkItem) error {
+	decisions := pendingDecisions(r.res.Doc)
+	if len(decisions) == 0 {
+		// Una persona pudo editar el FTD tras el corte: el WorkItem ya las tiene.
+		for _, d := range w.OpenDecisions {
+			if _, _, ok := intake.ParseDecision(d); ok {
+				decisions = append(decisions, d)
+			}
+		}
+	}
+	p, err := specwriter.PromotePending(specwriter.PromotePendingOptions{
+		FTDPath: r.res.Doc, WorkItemPath: r.res.WorkItem, Decisions: decisions,
+		Reason: "ni el pedido, ni el repositorio, ni la bóveda las responden", Now: r.o.Now()})
+	if err != nil {
+		return fmt.Errorf("promoción del FTD a ASDD: %w", err)
+	}
+	r.event("2_Spec_Writer", "spec", "promoted", 0, map[string]any{"doc": filepath.Base(p.Spec), "decisions": len(decisions)})
+	r.logf("al redactar el FTD aparecieron %d decisión(es) para la persona: pasa a ASDD (%s)", len(decisions), p.Spec)
+	r.res.Doc = p.Spec
+	return r.save()
+}
+
+// specForApproval redacta la spec y detiene la corrida hasta que una persona
+// la apruebe.
+func (r *run) specForApproval(ctx context.Context) error {
+	if err := r.writeSpec(ctx); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(r.res.Doc)
+	if err != nil {
+		return err
+	}
+	r.res.Stage = StageSpecApproval
+	// Las rutas pueden contener espacios o caracteres que interpreta el shell.
+	quote := func(path string) string { return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'" }
+	approve := "2_Spec_Writer/spec approve " + quote(r.res.Doc) + " --by \"…\""
+	if r.o.Repo != "" {
+		approve += " --repo " + quote(r.o.Repo)
+	}
+	r.res.Message = "spec ASDD redactada: una persona debe aprobarla (" + approve + ") y después ejecutar bf resume " + quote(r.recordPath())
+	if n := waitingDecisions(string(raw)); n > 0 && isPromotedSpec(string(raw)) {
+		r.res.Message += fmt.Sprintf(". Al redactar el FTD aparecieron decisiones para la persona: %d decisión(es) esperan respuesta en «Open decisions» antes de aprobar", n)
+	}
+	return r.save()
 }
 
 func firstWords(s string, n int) string {
@@ -1536,10 +1599,13 @@ func (r *run) resumeFrom(ctx context.Context, rec Record) (Result, error) {
 		return r.res, fmt.Errorf("la tarea terminó en el carril corto con el PR %s: no hay nada que reanudar", rec.PR)
 	case StageIntake:
 		r.endWait()
-		return r.res, r.fromIntake(ctx)
+		// La llamada cambia r.res: se lee después, no en la misma expresión.
+		err := r.fromIntake(ctx)
+		return r.res, err
 	case StageDocDraft:
 		r.endWait()
-		return r.res, r.fromDoc(ctx)
+		err := r.fromDoc(ctx)
+		return r.res, err
 	case StageHITL:
 		st, err := riskgate.GetStatus(rec.TaskDir)
 		if err != nil {

@@ -47,10 +47,21 @@ propio de ninguna sección.
 
 **Decisiones en un FTD.** Solo una persona resuelve las decisiones heredadas
 del WorkItem (`- [ ] Decisión: …`). Un agente no puede marcar casillas: `bf`
-convierte cualquier `[x]` suyo en `[ ]`. Si el agente escribe en `## Scope`
-sus propias líneas «- [ ] Decisión: …», `bf` las guarda como viñetas
-«- Decisión tomada: …». Así no se confunden con las heredadas, no bloquean el
-gate y no se acumulan entre reintentos.
+convierte cualquier `[x]` suyo en `[ ]`. Tampoco da por tomada una decisión de
+la persona. La respuesta del redactor separa dos listas opcionales:
+
+- `open_decisions`: decisiones que no responden el pedido, el repositorio ni
+  la bóveda y que cambian lo que verá el usuario, los datos, la seguridad, el
+  coste u otro sistema. Forma: «<decisión> — condiciona: <qué depende>». Con
+  una basta para que `bf` no construya: promueve el FTD a ASDD (ver
+  [Decisiones que aparecen al redactar](#decisiones-que-aparecen-al-redactar)).
+- `assumptions`: las demás elecciones, con su motivo. Se ven en `## Scope`
+  como «- Supuesto: …» y no detienen la construcción.
+
+Si el redactor escribe en `## Scope` una casilla «- [ ] Decisión: …», marcada
+o no, o una entrada de `open_decisions` sin «condiciona», `bf` rechaza la
+respuesta y le pide corregirla. Al agotar los reintentos, la corrida falla sin
+construir.
 
 ### Aprobación de una spec ASDD
 
@@ -115,6 +126,21 @@ restringe a ciertos roles). Entonces no se reinicia: se **promueve**.
   (cuyo worktree y tarea se pueden retirar; su rama se conserva).
 
 El tamaño nunca justifica una promoción; solo una decisión que condiciona algo.
+
+### Decisiones que aparecen al redactar
+
+Cuando el redactor de un FTD devuelve `open_decisions`, `bf` lo promueve con
+`PromotePending` (`engine/promote.go`), que comparte el código de
+`spec promote`. No hay que ejecutar ningún comando. Diferencias:
+
+- Admite varias decisiones y no repite las que el WorkItem ya tenga.
+- La nota del WorkItem y la spec dicen que las decisiones aparecieron al
+  redactar el FTD, no que contradigan una decisión previa.
+- Es reanudable: repetirla tras un corte la termina, con una sola spec y sin
+  decisiones duplicadas.
+
+Después `bf` redacta la spec y se detiene en `spec-approval`. La persona
+resuelve cada línea de «Open decisions» y aprueba con `spec approve`.
 
 ## Compilación y uso
 

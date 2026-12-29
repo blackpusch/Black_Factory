@@ -39,7 +39,14 @@ Códigos de salida: `0` ok, `1` error o gate fallido, `2` uso incorrecto. Sin
    - `## Scope`: qué entra y qué queda explícitamente fuera. Si el WorkItem
      dejó decisiones independientes, aparecen aquí como `- [ ] Decisión: …`:
      resuélvelas con el usuario (`- [x] Decisión: … — resolución`) antes de
-     construir.
+     construir. No añadas casillas de decisión tuyas: `bf` las rechaza.
+   - Decisiones que encuentres al redactar. Es **decisión de la persona** si no
+     la responden el pedido, el repositorio ni la bóveda y además cambia lo que
+     verá el usuario, los datos, la seguridad, el coste u otro sistema: no la
+     tomes. Con `bf`, devuélvela en `open_decisions` («<decisión> — condiciona:
+     <qué depende>»); el FTD pasa a ASDD y se detiene en la aprobación de la
+     spec. Sin `bf`, pregunta al usuario. Lo demás es un **supuesto**: va en
+     `assumptions` con su motivo y queda en `## Scope` como `- Supuesto: …`.
    - `## Checklist`: una línea por tarea,
      `- [ ] tarea — comprobación que la demuestra`.
    - `## Evidence`: se rellena durante la construcción. Una tarea solo se marca

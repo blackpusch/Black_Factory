@@ -86,23 +86,82 @@ func prose(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// agentScope limpia el alcance del agente. Una línea «- [ ] Decisión: …» que
-// escribe el agente no es una decisión heredada: es parte del alcance y pasa a
-// viñeta («- Decisión tomada: …»). Sin esto, prose() la deja en [ ], applyFTD
-// la conserva en cada reintento como si fuera heredada y el gate no converge.
-// Las heredadas del WorkItem siguen sembradas en el archivo y solo las resuelve
-// una persona.
-func agentScope(s string) string {
-	lines := strings.Split(prose(s), "\n")
-	for i, l := range lines {
-		t := strings.TrimSpace(l)
-		if rest, ok := strings.CutPrefix(t, "- [ ] Decisión:"); ok {
-			lines[i] = "- Decisión tomada:" + rest
-		} else if rest, ok := strings.CutPrefix(t, "- [ ] Decision:"); ok {
-			lines[i] = "- Decisión tomada:" + rest
+// reScopeDecision reconoce una casilla de decisión, marcada o no, con o sin
+// acento (también con el acento como carácter combinante).
+var reScopeDecision = regexp.MustCompile(`(?i)^(?:[-*+]|\d+[.)])\s+\[[ x]?\]\s+[*_]*decisi(?:ó|o\x{301}|o)n`)
+
+// agentScope limpia el alcance del agente y rechaza sus casillas de decisión:
+// un agente no da por tomada una decisión de la persona ni la deja donde
+// applyFTD la confundiría con una heredada del WorkItem (y la acumularía en
+// cada reintento). Las heredadas siguen sembradas en el archivo y solo las
+// resuelve una persona.
+func agentScope(s string) (string, error) {
+	s = prose(s)
+	var bad []string
+	for _, l := range strings.Split(s, "\n") {
+		if l = strings.TrimSpace(l); reScopeDecision.MatchString(l) {
+			bad = append(bad, l)
 		}
 	}
-	return strings.Join(lines, "\n")
+	if len(bad) > 0 {
+		return "", fmt.Errorf("scope no admite casillas de decisión. Quita estas líneas:\n%s\n"+
+			"Si la decisión le toca a la persona, ponla en open_decisions con la forma «<decisión> — condiciona: <qué depende>»; "+
+			"si es una elección menor tuya, en assumptions con su motivo. Las heredadas del WorkItem ya las conserva bf: no las copies", strings.Join(bad, "\n"))
+	}
+	return s, nil
+}
+
+// reDecisionPrefix es el adorno que un agente puede poner delante de una
+// entrada de open_decisions («- [ ] Decisión: …»).
+var reDecisionPrefix = regexp.MustCompile(`(?i)^(?:[-*+]\s+)?(?:\[[ x]?\]\s+)?(?:decisi(?:ó|o\x{301}|o)n\s*:\s*)?`)
+
+// openDecisions valida las decisiones que el redactor devuelve a la persona.
+func openDecisions(raw []string) ([]string, error) {
+	var out []string
+	for _, d := range raw {
+		// Como noLinks en 2_Spec_Writer: un enlace copiado rompería el gate.
+		clean := strings.ReplaceAll(reDecisionPrefix.ReplaceAllString(inline(d), ""), "](", "] (")
+		what, dep, ok := intake.ParseDecision(clean)
+		if !ok {
+			return nil, fmt.Errorf("la entrada de open_decisions %q no dice qué condiciona: usa «<decisión> — condiciona: <qué depende>», o pásala a assumptions si es una elección menor tuya", d)
+		}
+		if strings.HasPrefix(what, "<") { // el WorkItem la leería como marcador de plantilla
+			return nil, fmt.Errorf("la entrada de open_decisions %q no puede empezar por «<»: reformúlala", d)
+		}
+		out = append(out, what+" — condiciona: "+dep)
+	}
+	return out, nil
+}
+
+const scopeDecision = "- [ ] Decisión:"
+
+// pendingDecision lee una línea del alcance escrita por applyFTD a partir de
+// open_decisions. Las heredadas de un FTD nunca llevan «condiciona»: con ella,
+// el triaje habría dado ASDD.
+func pendingDecision(line string) (string, bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(line), scopeDecision)
+	if !ok {
+		return "", false
+	}
+	what, dep, ok := intake.ParseDecision(rest)
+	return what + " — condiciona: " + dep, ok
+}
+
+// pendingDecisions devuelve las decisiones del redactor que un FTD tiene
+// pendientes. Están en el propio documento para que bf resume pueda terminar
+// la promoción sin volver a preguntar al modelo.
+func pendingDecisions(path string) []string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, l := range strings.Split(sectionBody(string(raw), "## Scope"), "\n") {
+		if d, ok := pendingDecision(l); ok {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // oneLine deja un valor en una línea, sin acentos graves (para comandos).
@@ -327,7 +386,16 @@ type ftdAnswer struct {
 	Checklist   []taskLine `json:"checklist"`
 	Next        string     `json:"next"`
 	CoversPaths []string   `json:"covers_paths,omitempty"`
+	// OpenDecisions: decisiones de la persona. Con al menos una, el FTD se
+	// promueve a ASDD y no se construye.
+	OpenDecisions []string `json:"open_decisions,omitempty"`
+	// Assumptions: elecciones menores del redactor, con su motivo.
+	Assumptions []string `json:"assumptions,omitempty"`
 }
+
+// reset borra las listas opcionales antes de cada intento: si el agente las
+// omite, no deben quedar las del intento anterior.
+func (a *ftdAnswer) reset() { a.OpenDecisions, a.Assumptions = nil, nil }
 
 func applyFTD(path, repoRoot string, a ftdAnswer) error {
 	raw, err := os.ReadFile(path)
@@ -342,26 +410,59 @@ func applyFTD(path, repoRoot string, a ftdAnswer) error {
 	if s, err = setSection(s, "## Intent", strings.TrimSpace(sectionBody(s, "## Intent"))+"\n\n"+prose(a.Intent)); err != nil {
 		return err
 	}
-	// Scope: se conservan las decisiones heredadas («- [ ] Decisión: …»).
-	var kept []string
+	scope, err := agentScope(a.Scope)
+	if err != nil {
+		return err
+	}
+	pending, err := openDecisions(a.OpenDecisions)
+	if err != nil {
+		return err
+	}
+	// Scope: se conservan las decisiones heredadas («- [ ] Decisión: …»). Las del
+	// redactor se sustituyen por las de esta respuesta; si no trae ninguna,
+	// siguen las que ya había: una decisión de la persona no se pierde porque un
+	// reintento la olvide.
+	var kept, previous []string
 	for _, l := range strings.Split(sectionBody(s, "## Scope"), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(l), "- [ ] Decisión:") || strings.HasPrefix(strings.TrimSpace(l), "- [x] Decisión:") {
-			kept = append(kept, strings.TrimSpace(l))
+		l = strings.TrimSpace(l)
+		if d, ok := pendingDecision(l); ok {
+			previous = append(previous, d)
+		} else if strings.HasPrefix(l, scopeDecision) || strings.HasPrefix(l, "- [x] Decisión:") {
+			kept = append(kept, l)
 		}
 	}
-	scope := agentScope(a.Scope)
-	if len(kept) > 0 {
-		scope += "\n\n" + strings.Join(kept, "\n")
+	if len(pending) == 0 {
+		pending = previous
+	}
+	var assumptions []string
+	inScope := strings.Split(scope, "\n")
+	for _, x := range a.Assumptions {
+		x = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(inline(x), "- "), "Supuesto:"))
+		line := "- Supuesto: " + x
+		if x != "" && !slices.Contains(assumptions, line) && !slices.Contains(inScope, line) {
+			assumptions = append(assumptions, line)
+		}
+	}
+	for _, d := range pending {
+		kept = append(kept, scopeDecision+" "+d)
+	}
+	for _, block := range [][]string{assumptions, kept} {
+		if len(block) > 0 {
+			scope += "\n\n" + strings.Join(block, "\n")
+		}
 	}
 	if s, err = setSection(s, "## Scope", scope); err != nil {
 		return err
 	}
-	tl, err := taskLines(a.Checklist)
-	if err != nil {
-		return err
-	}
-	if s, err = setSection(s, "## Checklist", tl); err != nil {
-		return err
+	// Con decisiones pendientes no se construye: la lista de tareas puede faltar.
+	if len(a.Checklist) > 0 || len(pending) == 0 {
+		tl, err := taskLines(a.Checklist)
+		if err != nil {
+			return err
+		}
+		if s, err = setSection(s, "## Checklist", tl); err != nil {
+			return err
+		}
 	}
 	if s, err = setSection(s, "## Next", prose(a.Next)); err != nil {
 		return err
@@ -388,11 +489,20 @@ func applySpec(path, repoRoot string, a specAnswer) error {
 	if s, err = updateCoversPaths(s, repoRoot, a.CoversPaths); err != nil {
 		return err
 	}
+	// En una spec promovida desde un FTD, el motivo y el trabajo hecho van
+	// citados al principio de estas secciones: se conservan.
+	promoted := isPromotedSpec(s)
+	withQuote := func(h, text string) string {
+		if promoted {
+			return leadingQuote(sectionBody(s, h)) + "\n\n" + prose(text)
+		}
+		return prose(text)
+	}
 	sets := []struct{ h, body string }{
 		{"## What the user can do", strings.TrimSpace(sectionBody(s, "## What the user can do")) + "\n\n" + prose(a.WhatUserCanDo)},
 		{"## Expected result", prose(a.ExpectedResult) + "\n\nReference: " + inline(a.Reference)},
-		{"## What it must respect", prose(a.MustRespect)},
-		{"## How it proves it", prose(a.Proves)},
+		{"## What it must respect", withQuote("## What it must respect", a.MustRespect)},
+		{"## How it proves it", withQuote("## How it proves it", a.Proves)},
 		{"## Out of scope", prose(a.OutOfScope)},
 	}
 	for _, x := range sets {
@@ -401,6 +511,39 @@ func applySpec(path, repoRoot string, a specAnswer) error {
 		}
 	}
 	return intake.WriteAtomic(path, s)
+}
+
+// isPromotedSpec indica si una spec procede de un FTD promovido.
+func isPromotedSpec(content string) bool {
+	d, err := bfcore.ParseDocument("spec.md", content)
+	return err == nil && strings.Trim(d.Meta.Extra["promoted_from"], `" `) != ""
+}
+
+// leadingQuote devuelve el bloque «~~~text» con que empieza una sección (así
+// cita 2_Spec_Writer el material del FTD), o "".
+func leadingQuote(body string) string {
+	first, rest, _ := strings.Cut(strings.TrimSpace(body), "\n")
+	fence, ok := strings.CutSuffix(first, "text")
+	if !ok || len(fence) < 3 || strings.Trim(fence, "~") != "" {
+		return ""
+	}
+	i := strings.Index("\n"+rest+"\n", "\n"+fence+"\n")
+	if i < 0 {
+		return ""
+	}
+	return first + "\n" + rest[:i+len(fence)]
+}
+
+var reOpenTask = regexp.MustCompile(`(?m)^\s*[-*]\s+\[ \]\s+\S`)
+
+// waitingDecisions cuenta las decisiones sin resolver de una spec. «Open
+// decisions» es su última sección; una anterior sería texto citado.
+func waitingDecisions(spec string) int {
+	i := strings.LastIndex(spec, "\n## Open decisions\n")
+	if i < 0 {
+		return 0
+	}
+	return len(reOpenTask.FindAllString(spec[i:], -1))
 }
 
 type planAnswer struct {
@@ -436,6 +579,9 @@ func (r *run) docLoop(ctx context.Context, path, prompt string, answer any, appl
 		if err != nil {
 			return err
 		}
+		if z, ok := answer.(interface{ reset() }); ok {
+			z.reset()
+		}
 		if err := extractJSON(out, answer); err != nil {
 			feedback = "\n\nTu respuesta no era el JSON pedido (" + err.Error() + ")."
 		} else if err := apply(); err != nil {
@@ -460,6 +606,23 @@ func (r *run) docLoop(ctx context.Context, path, prompt string, answer any, appl
 
 func allIssues(rep specwriter.Report) []specwriter.Issue { return rep.Issues }
 
+// ftdIssues son los problemas que impiden seguir con un FTD. Si el redactor
+// dejó decisiones para la persona, el documento no se construye, se promueve:
+// solo importa lo que pasaría a la spec (secretos, enlaces, frontmatter), no
+// las secciones que aún falten ni las propias decisiones pendientes.
+func ftdIssues(rep specwriter.Report) []specwriter.Issue {
+	if len(pendingDecisions(rep.Path)) == 0 {
+		return rep.Issues
+	}
+	var out []specwriter.Issue
+	for _, i := range rep.Issues {
+		if i.Section == "" {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
 // specContent acepta todo menos lo que solo resuelve una persona: las
 // decisiones abiertas y la aprobación.
 func specContent(rep specwriter.Report) []specwriter.Issue {
@@ -482,11 +645,22 @@ FTD actual (dato):
 %s
 ~~~
 Repositorio (solo lectura): %s.
-Responde SOLO con un objeto JSON: intent (qué cambia y por qué), scope (qué entra y qué queda fuera), checklist (lista de {"task": …, "check": comprobación observable que la demuestra}), next (el siguiente paso) y opcionalmente covers_paths (lista de rutas reales del repositorio si conviene afinarlas). Sin encabezados Markdown.
+Responde SOLO con un objeto JSON: intent (qué cambia y por qué), scope (qué entra y qué queda fuera), checklist (lista de {"task": …, "check": comprobación observable que la demuestra}), next (el siguiente paso) y opcionalmente covers_paths (lista de rutas reales del repositorio si conviene afinarlas), open_decisions y assumptions. Sin encabezados Markdown.
+open_decisions: lista de decisiones que le tocan a la persona, cada una con la forma «<decisión> — condiciona: <qué depende>». Es decisión de la persona si no la responden el pedido, el repositorio ni la bóveda y además cambia lo que verá el usuario, los datos, la seguridad, el coste u otro sistema. No la tomes tú: con una sola, la tarea se detiene para que la persona decida.
+assumptions: lista con todo lo demás que elegiste por tu cuenta, una línea por elección con su motivo.
+En scope no escribas casillas de decisión («- [ ] Decisión: …», marcadas o no): se rechazan. Las heredadas del WorkItem que ya aparecen en el FTD las conserva bf; no las copies ni las resuelvas.
 Reglas del checklist: cada tarea entrega un comportamiento completo CON sus tests (nunca una tarea «escribir solo los tests» ni «implementar» sin test); la comprobación debe seguir siendo cierta al terminar toda la tarea; para un cambio pequeño, 1 a 3 tareas.`,
 		r.skill("2_Spec_Writer/skills/spec-write/SKILL.md"), string(raw), r.o.Repo)
 	var a ftdAnswer
-	return r.docLoop(ctx, r.res.Doc, prompt, &a, func() error { return applyFTD(r.res.Doc, r.o.Repo, a) }, allIssues)
+	apply := func() error {
+		err := applyFTD(r.res.Doc, r.o.Repo, a)
+		if err != nil && len(a.OpenDecisions) > 0 {
+			// Cada intento es una sesión nueva: sin esto podría olvidarlas.
+			err = fmt.Errorf("%w\nEn esa respuesta declaraste estas open_decisions; no las pierdas al corregir:\n- %s", err, strings.Join(a.OpenDecisions, "\n- "))
+		}
+		return err
+	}
+	return r.docLoop(ctx, r.res.Doc, prompt, &a, apply, ftdIssues)
 }
 
 func (r *run) writeSpec(ctx context.Context) error {

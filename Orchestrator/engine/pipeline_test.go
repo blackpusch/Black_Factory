@@ -28,6 +28,7 @@ import (
 	approver "blackfactory/approver"
 	brain "blackfactory/brain"
 	builder "blackfactory/builder"
+	intake "blackfactory/intake"
 	bfcore "blackfactory/pkg/bfcore"
 	"blackfactory/riskgate"
 	specwriter "blackfactory/specwriter"
@@ -1095,6 +1096,292 @@ func TestASDDStopsForApprovalThenResumes(t *testing.T) {
 	res2, err := Resume(context.Background(), o, rec)
 	if err != nil || res2.Stage != StageIntegrated || !strings.Contains(filepath.ToSlash(res2.Doc), "/plans/") {
 		t.Fatalf("resume: %+v %v\n%s", res2, err, log.String())
+	}
+}
+
+// ftdReply es la respuesta JSON de un redactor de FTD simulado.
+func ftdReply(scope string, open, assumptions []string) string {
+	m := map[string]any{"intent": "Añadir la segunda línea.", "scope": scope, "next": "Construir.",
+		"checklist": []taskLine{{Task: "Añadir la línea dos", Check: "el archivo contiene dos"}}}
+	if open != nil {
+		m["open_decisions"] = open
+	}
+	if assumptions != nil {
+		m["assumptions"] = assumptions
+	}
+	return jsonText(m)
+}
+
+const specReply = `{"what_user_can_do":"Leer dos líneas.","expected_result":"El archivo tiene la línea dos.","reference":"ejemplo acordado","must_respect":"El formato actual.","proves":"grep de la línea.","out_of_scope":"Otras líneas."}`
+
+// decisionAgents simula un redactor de FTD que da replies[n] en su llamada n
+// (la última se repite) y uno de specs que llama a spec. Devuelve los prompts
+// del primero y las llamadas al chef.
+func decisionAgents(t *testing.T, spec func() (string, error), replies ...string) (map[string]Agent, *[]string, *int) {
+	t.Helper()
+	agents, _ := mockFactory(t, "FTD", false)
+	prompts, chefCalls, prepAtFirst := []string{}, 0, 0
+	chefAfterPrep(agents, &prompts, &chefCalls, &prepAtFirst)
+	agents["spec"] = MockAgent{ID: "spec", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		if strings.Contains(req.Prompt, "Spec ASDD actual (dato)") {
+			return spec()
+		}
+		prompts = append(prompts, req.Prompt)
+		return replies[min(len(prompts), len(replies))-1], nil
+	}}
+	return agents, &prompts, &chefCalls
+}
+
+const (
+	decFormato = "Formato de la línea — condiciona: el test de aceptación"
+	decLectura = "Quién la lee — condiciona: los permisos del archivo"
+)
+
+func readText(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// checkPromoted comprueba la parada en spec-approval tras promover el FTD:
+// WorkItem en ASDD con exactamente want, FTD promovido y una sola spec con
+// todas pendientes.
+func checkPromoted(t *testing.T, vault string, res Result, want ...string) {
+	t.Helper()
+	if res.Stage != StageSpecApproval || res.TaskDir != "" {
+		t.Fatalf("debe detenerse en spec-approval sin tarea: %+v", res)
+	}
+	for _, m := range []string{"spec approve", "bf resume", fmt.Sprintf("%d decisión(es) esperan", len(want))} {
+		if !strings.Contains(res.Message, m) {
+			t.Fatalf("falta %q en el mensaje: %s", m, res.Message)
+		}
+	}
+	w, err := intake.Load(res.WorkItem)
+	if err != nil || w.Lane != intake.LaneASDD || !slices.Equal(w.OpenDecisions, want) {
+		t.Fatalf("WorkItem: carril %q, decisiones %q, %v", w.Lane, w.OpenDecisions, err)
+	}
+	specs, _ := filepath.Glob(filepath.Join(vault, "projects", "demo", "specs", "*.md"))
+	if len(specs) != 1 || specs[0] != res.Doc {
+		t.Fatalf("una sola spec (%s): %v", res.Doc, specs)
+	}
+	spec := readText(t, res.Doc)
+	if n := waitingDecisions(spec); n != len(want) {
+		t.Fatalf("%d decisiones pendientes, se esperaban %d:\n%s", n, len(want), spec)
+	}
+	for _, d := range want {
+		if what, dep, ok := intake.ParseDecision(d); ok {
+			d = what + " (condiciona: " + dep + ")"
+		}
+		if n := strings.Count(spec, "- [ ] "+d+"\n"); n != 1 {
+			t.Fatalf("%q aparece %d veces en la spec:\n%s", d, n, spec)
+		}
+	}
+	for name, s := range map[string]string{"WorkItem": w.Raw, "spec": spec} {
+		if n := strings.Count(s, "al redactar el FTD aparecieron decisiones pendientes"); n != 1 {
+			t.Fatalf("%s: el motivo aparece %d veces:\n%s", name, n, s)
+		}
+	}
+	if !strings.Contains(spec, "El formato actual.") || !strings.Contains(spec, "status: draft") {
+		t.Fatalf("la spec debe quedar redactada y sin aprobar:\n%s", spec)
+	}
+	ftd := readText(t, filepath.Join(vault, "projects", "demo", "ftd", "linea-dos.md"))
+	if !strings.Contains(ftd, "status: promoted") || strings.Contains(ftd+spec, "Decisión tomada") {
+		t.Fatalf("el FTD debe quedar promovido:\n%s", ftd)
+	}
+}
+
+// Dos decisiones del redactor, una ya presente en el WorkItem sin decir qué
+// condiciona: llegan a la persona en la spec y no se construye nada.
+func TestRunFTDOpenDecisionsStopAtSpecApproval(t *testing.T) {
+	t.Parallel()
+	repo, vault, work := setup(t)
+	specCalls := 0
+	agents, prompts, chefCalls := decisionAgents(t, func() (string, error) {
+		// Sección solo con la cita del FTD: no es contenido propio y el gate pide
+		// otro intento, que conserva la cita una sola vez.
+		if specCalls++; specCalls == 1 {
+			return strings.Replace(specReply, "El formato actual.", "", 1), nil
+		}
+		return specReply, nil
+	}, ftdReply("Dentro: src/a.txt.", []string{decFormato, decLectura}, []string{"La línea va al final porque es lo habitual"}))
+	agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		return `{"authorizes_change":"yes","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["src/"],"open_decisions":["Color del texto","Formato de la línea"]}`, nil
+	}}
+	var log bytes.Buffer
+	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	checkPromoted(t, vault, res, "Color del texto", decFormato, decLectura)
+	if *chefCalls != 0 || len(*prompts) != 1 || specCalls != 2 {
+		t.Fatalf("chef %d, redactor de FTD %d, redactor de spec %d", *chefCalls, len(*prompts), specCalls)
+	}
+	for _, want := range []string{"open_decisions", "assumptions", "la seguridad, el coste u otro sistema"} {
+		if !strings.Contains((*prompts)[0], want) {
+			t.Errorf("falta %q en el prompt del redactor", want)
+		}
+	}
+	rec, err := ReadRecord(filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json"))
+	if err != nil || rec.Stage != StageSpecApproval || rec.Doc != res.Doc {
+		t.Fatalf("registro: %+v %v", rec, err)
+	}
+}
+
+// bf resume termina una promoción cortada en cualquier punto, sin volver a
+// preguntar al redactor del FTD, sin duplicar decisiones ni crear otra spec.
+func TestResumeCompletesCutPromotion(t *testing.T) {
+	t.Parallel()
+	for _, cut := range []string{"antes del WorkItem", "tras el WorkItem", "tras la spec", "tras marcar el FTD", "al redactar la spec"} {
+		t.Run(cut, func(t *testing.T) {
+			t.Parallel()
+			repo, vault, work := setup(t)
+			quota, wiBefore := true, ""
+			agents, prompts, chefCalls := decisionAgents(t, func() (string, error) {
+				if quota {
+					return "", fmt.Errorf("spec: %w", ErrQuota)
+				}
+				return specReply, nil
+			}, ftdReply("Dentro: src/a.txt.", []string{decFormato, decLectura}, nil))
+			writer := agents["spec"].(MockAgent)
+			agents["spec"] = MockAgent{ID: writer.ID, Fam: writer.Fam, Fn: func(req AgentRequest) (string, error) {
+				if wiBefore == "" { // primera llamada: el WorkItem triado, aún en FTD
+					wis, _ := filepath.Glob(filepath.Join(work, "wi", "WI-*.md"))
+					if len(wis) != 1 {
+						return "", fmt.Errorf("WorkItems: %v", wis)
+					}
+					raw, err := os.ReadFile(wis[0])
+					if err != nil {
+						return "", err
+					}
+					wiBefore = string(raw)
+				}
+				return writer.Fn(req)
+			}}
+			var log bytes.Buffer
+			o := opts(repo, vault, work, agents, &log)
+			res, err := Run(context.Background(), o)
+			if err != nil || res.Stage != StagePaused || res.ResumeStage != StageDocDraft {
+				t.Fatalf("la spec sin cuota debe pausar: %+v %v\n%s", res, err, log.String())
+			}
+
+			// Se deshacen los pasos que el corte no dejó hacer.
+			ftd := filepath.Join(vault, "projects", "demo", "ftd", "linea-dos.md")
+			record := filepath.Join(work, "runs", strings.TrimSuffix(filepath.Base(res.WorkItem), ".md")+".json")
+			write := func(path, content string) {
+				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if cut != "al redactar la spec" {
+				rec, err := ReadRecord(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec.Doc = ftd
+				if err := writeRecord(record, rec); err != nil {
+					t.Fatal(err)
+				}
+				if cut != "tras marcar el FTD" {
+					write(ftd, strings.Replace(readText(t, ftd), "status: promoted", "status: in-progress", 1))
+					if cut != "tras la spec" {
+						if err := os.Remove(res.Doc); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if cut == "antes del WorkItem" {
+					write(res.WorkItem, wiBefore)
+				}
+			}
+
+			quota = false
+			res, err = Resume(context.Background(), o, record)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, log.String())
+			}
+			checkPromoted(t, vault, res, decFormato, decLectura)
+			if *chefCalls != 0 || len(*prompts) != 1 {
+				t.Fatalf("chef %d, redactor de FTD %d", *chefCalls, len(*prompts))
+			}
+		})
+	}
+}
+
+// Con solo supuestos se construye: aparecen una vez aunque haya reintentos.
+func TestRunFTDAssumptionsOnlyBuilds(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	supuestos := []string{"La línea va al final — es lo habitual"}
+	rejected := ftdReply("Dentro: src/a.txt.\n- [ ] algo pendiente", nil, supuestos)
+	agents, prompts, chefCalls := decisionAgents(t, func() (string, error) {
+		t.Error("sin decisiones no hay spec")
+		return specReply, nil
+	}, rejected, rejected, ftdReply("Dentro: src/a.txt.", []string{}, supuestos))
+	var log bytes.Buffer
+	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+	if err != nil || res.Stage != StageIntegrated {
+		t.Fatalf("%+v %v\n%s", res, err, log.String())
+	}
+	if len(*prompts) != 3 || *chefCalls == 0 {
+		t.Fatalf("redactor %d, chef %d", len(*prompts), *chefCalls)
+	}
+	ftd := readText(t, res.Doc)
+	if n := strings.Count(ftd, "- Supuesto: La línea va al final — es lo habitual\n"); n != 1 || strings.Contains(ftd, "Decisión tomada") {
+		t.Fatalf("el supuesto aparece %d veces:\n%s", n, ftd)
+	}
+}
+
+// Una casilla de decisión en scope, o una decisión sin «condiciona», se
+// rechaza: el aviso lo explica, la respuesta corregida continúa y, si el
+// redactor insiste, la corrida falla sin construir.
+func TestRunFTDRejectsAgentDecisions(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ bad, quoted string }{
+		"casilla sin marcar": {ftdReply("Dentro: src/a.txt.\n- [ ] Decisión: Separador — tabulador", nil, nil), "Separador — tabulador"},
+		"casilla marcada":    {ftdReply("Dentro: src/a.txt.\n- [x] Decisión: Separador — tabulador", nil, nil), "Separador — tabulador"},
+		"variante sin tilde": {ftdReply("Dentro: src/a.txt.\n- [ ] Decision: Separador — tabulador", nil, nil), "Separador — tabulador"},
+		"sin condiciona":     {ftdReply("Dentro: src/a.txt.", []string{"Separador o tabulador"}, nil), "Separador o tabulador"},
+	} {
+		t.Run(name+"/insiste", func(t *testing.T) {
+			t.Parallel()
+			repo, vault, work := setup(t)
+			agents, prompts, chefCalls := decisionAgents(t, func() (string, error) { return specReply, nil }, tc.bad)
+			var log bytes.Buffer
+			res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+			if err == nil || !strings.Contains(err.Error(), "no queda listo tras 3 intento(s)") {
+				t.Fatalf("debe fallar al agotar los reintentos: %+v %v", res, err)
+			}
+			if *chefCalls != 0 || len(*prompts) != 3 || res.TaskDir != "" {
+				t.Fatalf("no debe construir: chef %d, redactor %d, %+v", *chefCalls, len(*prompts), res)
+			}
+		})
+		t.Run(name+"/corrige", func(t *testing.T) {
+			t.Parallel()
+			if runtime.GOOS == "windows" {
+				t.Skip("comandos POSIX en los chunks de prueba")
+			}
+			repo, vault, work := setup(t)
+			// La segunda respuesta omite open_decisions: no debe quedar la anterior.
+			agents, prompts, chefCalls := decisionAgents(t, func() (string, error) { return specReply, nil },
+				tc.bad, ftdReply("Dentro: src/a.txt.", nil, []string{"Separador tabulador porque ya se usa"}))
+			var log bytes.Buffer
+			res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+			if err != nil || res.Stage != StageIntegrated || *chefCalls == 0 || len(*prompts) != 2 {
+				t.Fatalf("la respuesta corregida debe continuar: %+v %v (redactor %d)\n%s", res, err, len(*prompts), log.String())
+			}
+			_, feedback, _ := strings.Cut((*prompts)[1], "No se pudo aplicar tu respuesta")
+			for _, want := range []string{tc.quoted, "open_decisions", "assumptions"} {
+				if !strings.Contains(feedback, want) {
+					t.Errorf("falta %q en el aviso: %s", want, feedback)
+				}
+			}
+		})
 	}
 }
 

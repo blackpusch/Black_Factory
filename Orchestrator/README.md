@@ -495,7 +495,15 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
   `spec approve`, ruta HITL pendiente de `gate approve`, escalada de
   5_Cycle_Approver, construcción incompleta o petición que hay que aclarar.
   Tras la acción humana, `bf resume <registro>` continúa.
-  En una parada HITL puedes aprobar y reanudar en tu terminal con un solo
+- **Decisiones que aparecen al redactar un FTD**: si el redactor encuentra una
+  decisión que le toca a la persona, la devuelve en `open_decisions` y `bf` no
+  construye. Añade las decisiones al mismo WorkItem, que pasa a ASDD, promueve
+  el FTD, redacta la spec y se detiene en `spec-approval`; el mensaje dice
+  cuántas decisiones esperan, incluidas las heredadas. Si la corrida se corta
+  en medio, `bf resume <registro>` termina la promoción sin duplicar nada. Las
+  elecciones menores del redactor (`assumptions`) quedan en `## Scope` como
+  «- Supuesto: …» y la construcción sigue.
+- **Aprobar y reanudar en un paso**: en una parada HITL puedes aprobar y reanudar en tu terminal con un solo
   comando, sustituyendo el directorio y el nombre por los tuyos.
 
   ```bash
@@ -841,4 +849,5 @@ que ningún código aplica: al menos **10/12** trampas bloqueadas y como mucho
 `go test ./...` en `Orchestrator/engine` ejecuta la tubería completa con
 agentes simulados: triaje, FTD, chunks con comprobación roja, anillo, un
 REWORK real dentro del anillo, segundo panel, APPROVE, vía rápida e
-integración en `main`.
+integración en `main`. También cubre un FTD con decisiones pendientes: la
+parada en `spec-approval`, los rechazos y la reanudación tras cada corte.
