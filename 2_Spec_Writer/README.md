@@ -25,6 +25,7 @@ promoción de FTD a ASDD). El plan y las tareas de ASDD los genera
 ├── engine/                      (módulo Go blackfactory/specwriter; usa 0_Brain y 1_Intake como librerías)
 │   ├── doc.go       (esqueletos FTD / spec a partir del WorkItem)
 │   ├── gate.go      (gate determinista y aprobación)
+│   ├── decide.go    (respuestas de la persona a las decisiones pendientes)
 │   └── cmd/spec/    (CLI)
 └── spec                         (binario local; spec.exe en Windows; ignorado por .gitignore)
 ```
@@ -62,6 +63,43 @@ Si el redactor escribe en `## Scope` una casilla «- [ ] Decisión: …», marca
 o no, o una entrada de `open_decisions` sin «condiciona», `bf` rechaza la
 respuesta y le pide corregirla. Al agotar los reintentos, la corrida falla sin
 construir.
+
+### Recomendaciones, supuestos y propuesta en una spec
+
+Cuando `bf` redacta la spec, el redactor recomienda y la persona decide:
+
+- **Recomendaciones.** Bajo cada decisión pendiente hay subviñetas sin casilla:
+  `Recomendación`, `Motivo` (con «Depende de la decisión N.» si depende de
+  otra) y `Alternativa`, con lo que se pierde al elegirla. Si no se puede
+  recomendar con seguridad, `Falta el dato` nombra lo que falta. Una
+  recomendación nunca cuenta como resolución.
+- **Supuestos.** Las elecciones menores quedan en `## What it must respect`
+  como «- Supuesto: …».
+- **Propuesta.** Solo si el pedido deja el alcance abierto, `## What the user
+  can do` incluye «Propuesta del redactor (lo que no aceptes queda fuera):» con
+  un máximo de 12 piezas. Cada una dice si es algo `pedido` o `propuesto` y si
+  va en la `primera entrega` o es `recortable`; lo pedido nunca es recortable.
+  La decisión «Qué piezas de la propuesta entran» se añade a las pendientes.
+
+### Resolver las decisiones (`spec decide`)
+
+```bash
+2_Spec_Writer/spec decide "$spec"
+```
+
+Muestra cada decisión pendiente con sus subviñetas y lee una línea:
+
+| Respuesta | Efecto |
+| :--- | :--- |
+| `sí` | Resuelve con la recomendación y añade «(recomendada)». No se admite si hay `Falta el dato` o no hay recomendación |
+| Otro texto | Es la resolución, en una línea y sin casillas, encabezados ni « — ». Se rechaza si contiene datos que G4 no permite |
+| Enter | La deja pendiente |
+
+La línea queda en su sitio como `- [x] decisión — resolución`. No cambian el
+frontmatter ni las subviñetas. Las respuestas se guardan juntas al terminar, y
+al final dice cuántas quedan; puedes repetirlo para las que falten. Exige una
+terminal interactiva, igual que `spec approve`, y se niega si la spec ya está
+aprobada. **Decidir no aprueba:** después hay que ejecutar `spec approve`.
 
 ### Aprobación de una spec ASDD
 
@@ -140,7 +178,8 @@ Cuando el redactor de un FTD devuelve `open_decisions`, `bf` lo promueve con
   decisiones duplicadas.
 
 Después `bf` redacta la spec y se detiene en `spec-approval`. La persona
-resuelve cada línea de «Open decisions» y aprueba con `spec approve`.
+resuelve cada línea de «Open decisions» con `spec decide` y aprueba con
+`spec approve`.
 
 ## Compilación y uso
 
@@ -153,6 +192,7 @@ go build -o ../spec ./cmd/spec          # Windows: go build -o ..\spec.exe .\cmd
 cd ../..
 2_Spec_Writer/spec new 1_Intake/work_items/WI-AAAAMMDD-001.md --vault 0_Brain/vault --project mi-proyecto
 2_Spec_Writer/spec gate 0_Brain/vault/projects/mi-proyecto/specs/<slug>.md --content-only
+2_Spec_Writer/spec decide 0_Brain/vault/projects/mi-proyecto/specs/<slug>.md
 2_Spec_Writer/spec approve 0_Brain/vault/projects/mi-proyecto/specs/<slug>.md --repo /ruta/al/proyecto --by "Nombre"
 2_Spec_Writer/spec gate 0_Brain/vault/projects/mi-proyecto/specs/<slug>.md --repo /ruta/al/proyecto
 ```

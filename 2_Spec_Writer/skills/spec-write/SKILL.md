@@ -15,6 +15,7 @@ Cuando `1_Intake` entrega un WorkItem con `status: triaged` y `lane: FTD` o
 ```text
 2_Spec_Writer/spec new <WorkItem.md> --vault 0_Brain/vault [--project <proyecto>] [--author A] [--branch B]
 2_Spec_Writer/spec gate <doc.md> [--content-only] [--json]
+2_Spec_Writer/spec decide <spec.md>                       ← SOLO lo ejecuta una persona
 2_Spec_Writer/spec approve <spec.md> --by "<persona>"     ← SOLO lo ejecuta una persona
 ```
 
@@ -67,10 +68,28 @@ Códigos de salida: `0` ok, `1` error o gate fallido, `2` uso incorrecto. Sin
    Además, `## Out of scope`, y en `## Open decisions` cada decisión heredada
    del WorkItem debe quedar resuelta (`- [x] decisión — resolución`). Si no
    puedes resolver una, pregunta al usuario; no la inventes.
+
+   Ayuda a decidir sin decidir por la persona:
+   - **Recomienda** en cada decisión pendiente, con subviñetas sin casilla:
+     `  - Recomendación: …`, `  - Motivo: …` y `  - Alternativa: … (se pierde:
+     …)`. Piensa en quién usa el resultado, qué recibe de verdad y qué puede
+     fallar. Si depende de otra decisión, dilo en el motivo y sé coherente con
+     ella. Si te falta un dato, nómbralo en `  - Falta el dato: …`; no lo
+     inventes.
+   - Anota las elecciones menores como `- Supuesto: …` en `## What it must
+     respect`, con su motivo.
+   - **Propón** solo si el pedido deja el alcance abierto: hasta 12 piezas en
+     `## What the user can do`, separando lo pedido de lo propuesto y la primera
+     entrega de lo recortable. No amplíes un pedido concreto.
+
+   Con `bf`, todo esto va en los campos de la respuesta JSON y `bf` lo escribe.
 4. **Pasar el gate**:
    - FTD: `spec gate <doc>` debe dar OK antes de entregar a `3_Builder` (al
      principio, con al menos una tarea en la Checklist).
-   - ASDD: `spec gate <spec> --content-only` debe dar OK. Después, **pide al
+   - ASDD: si quedan decisiones pendientes, **pide al usuario** que ejecute
+     `spec decide <spec>` en su terminal: «sí» acepta la recomendación, otro
+     texto es su decisión y Enter la deja pendiente. Con todas resueltas,
+     `spec gate <spec> --content-only` debe dar OK. Después, **pide al
      usuario** que ejecute `spec approve <spec> --by "<su nombre>"` en su
      terminal.
 5. **Entregar a `3_Builder`** solo si `spec gate <doc>` (sin `--content-only`)
@@ -86,6 +105,8 @@ carril ASDD (`spec approve`, `build plan`, `build task --from <prior_branch>`).
 
 ## Reglas
 
+- **Nunca ejecutes `spec decide`**: las decisiones las toma la persona. Una
+  recomendación no es una resolución.
 - **Nunca ejecutes `spec approve`**, ni lo simules con una pseudo-terminal, ni
   edites los campos de aprobación. La aprobación de un agente no cuenta como la
   de un humano. El motor exige una terminal interactiva y que se escriba

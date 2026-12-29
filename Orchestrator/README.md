@@ -503,6 +503,19 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
   en medio, `bf resume <registro>` termina la promoción sin duplicar nada. Las
   elecciones menores del redactor (`assumptions`) quedan en `## Scope` como
   «- Supuesto: …» y la construcción sigue.
+- **La spec recomienda y propone**: el redactor de la spec no resuelve las
+  decisiones, pero deja bajo cada una su recomendación, el motivo, la
+  alternativa y, si hace falta, el dato que falta. Sus elecciones menores
+  quedan en `## What it must respect` como «- Supuesto: …». Si el pedido deja
+  el alcance abierto, añade una propuesta de hasta 12 piezas y la decisión «Qué
+  piezas de la propuesta entran»; un pedido concreto no se amplía. `bf` rechaza
+  y reintenta una respuesta a la que le falte una recomendación o cuya
+  propuesta sea incoherente.
+- **Resolver y aprobar una spec**: con decisiones pendientes, el mensaje de
+  `spec-approval` nombra primero `2_Spec_Writer/spec decide '<spec>'` y después
+  `spec approve`. `spec decide` pregunta por cada decisión en tu terminal: «sí»
+  acepta la recomendación, otro texto es tu decisión y Enter la deja pendiente.
+  No aprueba la spec (ver [`2_Spec_Writer`](../2_Spec_Writer/README.md)).
 - **Aprobar y reanudar en un paso**: en una parada HITL puedes aprobar y reanudar en tu terminal con un solo
   comando, sustituyendo el directorio y el nombre por los tuyos.
 

@@ -728,8 +728,13 @@ func (r *run) specForApproval(ctx context.Context) error {
 	if r.o.Repo != "" {
 		approve += " --repo " + quote(r.o.Repo)
 	}
-	r.res.Message = "spec ASDD redactada: una persona debe aprobarla (" + approve + ") y después ejecutar bf resume " + quote(r.recordPath())
-	if n := waitingDecisions(string(raw)); n > 0 && isPromotedSpec(string(raw)) {
+	n := waitingDecisions(string(raw))
+	decide := ""
+	if n > 0 {
+		decide = "resolver sus decisiones pendientes (2_Spec_Writer/spec decide " + quote(r.res.Doc) + "), "
+	}
+	r.res.Message = "spec ASDD redactada: una persona debe " + decide + "aprobarla (" + approve + ") y después ejecutar bf resume " + quote(r.recordPath())
+	if n > 0 && isPromotedSpec(string(raw)) {
 		r.res.Message += fmt.Sprintf(". Al redactar el FTD aparecieron decisiones para la persona: %d decisión(es) esperan respuesta en «Open decisions» antes de aprobar", n)
 	}
 	return r.save()

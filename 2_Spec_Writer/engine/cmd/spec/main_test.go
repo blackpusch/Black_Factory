@@ -110,6 +110,52 @@ func TestCLI_ApproveRequiresHumanTTY(t *testing.T) {
 	}
 }
 
+func TestCLI_DecideThenApprove(t *testing.T) {
+	p := asddSpecReady(t)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const decision = "Qué pedidos ve cada rol (condiciona: la consulta del export)"
+	const recommendation = "\n  - Recomendación: los de su organización\n  - Motivo: es lo que ya muestra la pantalla"
+	before := strings.Replace(string(raw), "- [x] "+decision+" — solo los de su organización", "- [ ] "+decision+recommendation, 1)
+	if before == string(raw) {
+		t.Fatalf("la spec de prueba no tiene la decisión:\n%s", raw)
+	}
+	if err := os.WriteFile(p, []byte(before), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	e, _, errOut := testEnv("sí\n", false)
+	if code := run([]string{"decide", p}, e); code != exitError || !strings.Contains(errOut.String(), "spec decide requiere una terminal interactiva") {
+		t.Fatalf("sin TTY (agente) no debe poder decidir: code=%d err=%s", code, errOut)
+	}
+	if after, err := os.ReadFile(p); err != nil || string(after) != before {
+		t.Fatalf("sin TTY el archivo debe quedar idéntico: %v\n%s", err, after)
+	}
+
+	e, _, errOut = testEnv("aprobar\n", true)
+	if code := run([]string{"approve", p, "--by", "Ana"}, e); code != exitError {
+		t.Fatalf("con la decisión pendiente no se aprueba: code=%d err=%s", code, errOut)
+	}
+	e, out, errOut := testEnv("sí\n", true)
+	if code := run([]string{"decide", p}, e); code != exitOK || !strings.Contains(out.String(), "quedan 0 decisión(es) pendientes") {
+		t.Fatalf("decide: code=%d out=%s err=%s", code, out, errOut)
+	}
+	want := strings.Replace(before, "- [ ] "+decision, "- [x] "+decision+" — los de su organización (recomendada)", 1)
+	if after, err := os.ReadFile(p); err != nil || string(after) != want {
+		t.Fatalf("solo debe cambiar la línea de la decisión: %v\n%s", err, after)
+	}
+	e, _, errOut = testEnv("aprobar\n", true)
+	if code := run([]string{"approve", p, "--by", "Ana"}, e); code != exitOK {
+		t.Fatalf("approve tras decidir: code=%d err=%s", code, errOut)
+	}
+	e, _, _ = testEnv("sí\n", true)
+	if code := run([]string{"decide", p}, e); code != exitError {
+		t.Fatalf("una spec aprobada no se decide: code=%d", code)
+	}
+}
+
 // El propio binario de pruebas simula bf-llave sin necesitar Touch ID ni un shell.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "firmar" {
@@ -223,7 +269,7 @@ func TestCLI_RepoWithoutKeysRequiresConfirmation(t *testing.T) {
 
 func TestCLI_Usage(t *testing.T) {
 	e, _, _ := testEnv("", false)
-	for _, args := range [][]string{{}, {"new", "x.md"}, {"gate"}, {"approve", "x.md"}, {"otro"}} {
+	for _, args := range [][]string{{}, {"new", "x.md"}, {"gate"}, {"approve", "x.md"}, {"decide"}, {"decide", "x.md", "y.md"}, {"otro"}} {
 		if code := run(args, e); code != exitUsage {
 			t.Fatalf("%v debía ser uso incorrecto, code=%d", args, code)
 		}

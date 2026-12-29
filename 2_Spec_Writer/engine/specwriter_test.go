@@ -207,6 +207,28 @@ func TestASDD_SpecGateAndApproval(t *testing.T) {
 	}
 }
 
+// Una spec recién generada por New trae las decisiones heredadas sin
+// recomendación: «sí» no vale y se resuelven con texto propio.
+func TestDecideInheritedDecisionsFromNew(t *testing.T) {
+	p, err := New(NewOptions{WorkItemPath: asddWI(t), Vault: newVault(t), Project: "pedidos", Author: "Ana", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := mustDecide(t, p, "sí\nlo que acordó el equipo\n\n", 1); !strings.Contains(out, "no tiene recomendación") {
+		t.Fatalf("sin recomendación, «sí» no se admite:\n%s", out)
+	}
+	mustDecide(t, p, "lo mismo para todos\n", 0)
+	spec := readFile(t, p)
+	for _, want := range []string{") — lo que acordó el equipo\n", ") — lo mismo para todos\n", "decisions_seeded: 2\n", "status: draft\n"} {
+		if strings.Count(spec, want) != 1 {
+			t.Fatalf("%q debe aparecer una vez:\n%s", want, spec)
+		}
+	}
+	if r := mustGate(t, p, true); hasIssue(r, "## Open decisions") {
+		t.Fatalf("decisiones resueltas: %+v", r.Issues)
+	}
+}
+
 func TestApproveRefusesIncompleteSpec(t *testing.T) {
 	vault := newVault(t)
 	p, _ := New(NewOptions{WorkItemPath: asddWI(t), Vault: vault, Project: "pedidos", Now: now})

@@ -2,6 +2,7 @@
 //
 //	spec new     <WorkItem.md> --vault V [--project P] [--author A] [--branch B] [--json]
 //	spec gate    <doc.md> [--repo R] [--llave <bf-llave>] [--content-only] [--json]
+//	spec decide  <spec.md> (solo en terminal interactiva)
 //	spec approve <spec.md> --by "<persona>" [--repo R] [--llave <bf-llave>] (solo en terminal interactiva)
 //
 // Códigos de salida: 0 ok, 1 error o gate fallido, 2 uso incorrecto.
@@ -66,6 +67,8 @@ func run(args []string, e env) int {
 		return cmdNew(args[1:], e)
 	case "gate":
 		return cmdGate(args[1:], e)
+	case "decide":
+		return cmdDecide(args[1:], e)
 	case "approve":
 		return cmdApprove(args[1:], e)
 	case "promote":
@@ -85,6 +88,7 @@ func usage(w io.Writer) {
 Subcomandos:
   new      Genera el documento FTD o la spec ASDD de un WorkItem triado en la bóveda de 0_Brain
   gate     Comprueba un documento y, con --repo, la firma exigida por el repositorio
+  decide   Pregunta por cada decisión pendiente de una spec ASDD en terminal interactiva (no la aprueba)
   approve  Aprueba una spec ASDD en terminal interactiva (con --repo y approver_keys usa Touch ID)
   promote  Promueve un FTD en curso a spec ASDD (mismo WorkItem; conserva el trabajo hecho)
 
@@ -182,6 +186,27 @@ func cmdGate(args []string, e env) int {
 }
 
 var errNotHuman = errors.New("spec approve requiere una terminal interactiva: la aprobación la hace una persona, nunca un agente")
+
+var errDecideNotHuman = errors.New("spec decide requiere una terminal interactiva: las decisiones las toma una persona, nunca un agente")
+
+func cmdDecide(args []string, e env) int {
+	flags, pos := splitArgs(args, nil)
+	fs := flag.NewFlagSet("decide", flag.ContinueOnError)
+	fs.SetOutput(e.errOut)
+	if err := fs.Parse(flags); err != nil || len(pos) != 1 {
+		fmt.Fprintln(e.errOut, "uso: spec decide <spec.md>")
+		return exitUsage
+	}
+	if !e.isTTY {
+		fmt.Fprintln(e.errOut, "error:", errDecideNotHuman)
+		return exitError
+	}
+	if _, err := specwriter.Decide(pos[0], e.in, e.out); err != nil {
+		fmt.Fprintln(e.errOut, "error:", err)
+		return exitError
+	}
+	return exitOK
+}
 
 func cmdApprove(args []string, e env) int {
 	flags, pos := splitArgs(args, map[string]bool{"by": true, "repo": true, "llave": true})

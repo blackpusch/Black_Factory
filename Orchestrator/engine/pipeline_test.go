@@ -1004,7 +1004,7 @@ func approveASDDWithoutSignature(t *testing.T, repo, vault, work string, log *by
 		if strings.Contains(req.Prompt, "plan ASDD") {
 			return `{"approach":"Añadir la línea en src/a.txt.","tasks":[{"task":"Añadir la línea dos","check":"el archivo contiene dos"}]}`, nil
 		}
-		return `{"what_user_can_do":"Leer dos líneas.","expected_result":"El archivo tiene la línea dos.","reference":"ejemplo acordado","must_respect":"El formato actual.","proves":"grep de la línea.","out_of_scope":"Otras líneas."}`, nil
+		return specReply(1), nil
 	}}
 	o := opts(repo, vault, work, agents, log)
 	res, err := Run(context.Background(), o)
@@ -1112,7 +1112,46 @@ func ftdReply(scope string, open, assumptions []string) string {
 	return jsonText(m)
 }
 
-const specReply = `{"what_user_can_do":"Leer dos líneas.","expected_result":"El archivo tiene la línea dos.","reference":"ejemplo acordado","must_respect":"El formato actual.","proves":"grep de la línea.","out_of_scope":"Otras líneas."}`
+// testRecs son n recomendaciones completas, una por decisión.
+func testRecs(n int) []recommendation {
+	var out []recommendation
+	for i := 1; i <= n; i++ {
+		out = append(out, recommendation{Order: i, Recommendation: fmt.Sprintf("opción %d", i), Reason: fmt.Sprintf("motivo %d", i),
+			Alternative: fmt.Sprintf("alternativa %d", i), Tradeoff: fmt.Sprintf("pérdida %d", i)})
+	}
+	return out
+}
+
+// testRecText es lo que BF escribe bajo la decisión i con testRecs.
+func testRecText(i int) string {
+	return fmt.Sprintf("  - Recomendación: opción %[1]d\n  - Motivo: motivo %[1]d\n  - Alternativa: alternativa %[1]d (se pierde: pérdida %[1]d)\n", i)
+}
+
+// testSpecAnswer es una respuesta válida del redactor de specs para un pedido
+// concreto con n decisiones pendientes.
+func testSpecAnswer(n int) specAnswer {
+	return specAnswer{WhatUserCanDo: "Leer dos líneas.", ExpectedResult: "El archivo tiene la línea dos.", Reference: "ejemplo acordado",
+		MustRespect: "El formato actual.", Proves: "grep de la línea.", OutOfScope: "Otras líneas.", Recommendations: testRecs(n)}
+}
+
+func specReply(n int) string { return jsonText(testSpecAnswer(n)) }
+
+// testPieces es una propuesta de n piezas: la primera pedida, la segunda
+// recortable y las demás de la primera entrega.
+func testPieces(n int) []proposalPiece {
+	var out []proposalPiece
+	for i := 1; i <= n; i++ {
+		p := proposalPiece{Name: fmt.Sprintf("Pieza %d", i), Value: fmt.Sprintf("aporte %d", i), Origin: originProposed, Stage: stageFirst}
+		switch i {
+		case 1:
+			p.Origin = originAsked
+		case 2:
+			p.Stage = stageOptional
+		}
+		out = append(out, p)
+	}
+	return out
+}
 
 // decisionAgents simula un redactor de FTD que da replies[n] en su llamada n
 // (la última se repite) y uno de specs que llama a spec. Devuelve los prompts
@@ -1146,6 +1185,52 @@ func readText(t *testing.T, path string) string {
 	return string(raw)
 }
 
+// checkDecideFirst comprueba que el mensaje de la parada nombra spec decide, con
+// la ruta de la spec, antes que spec approve.
+func checkDecideFirst(t *testing.T, res Result) {
+	t.Helper()
+	decide := strings.Index(res.Message, "2_Spec_Writer/spec decide '"+res.Doc+"'")
+	approve := strings.Index(res.Message, "2_Spec_Writer/spec approve '"+res.Doc+"'")
+	if decide < 0 || approve < 0 || decide > approve {
+		t.Errorf("con decisiones pendientes, spec decide va antes que spec approve: %s", res.Message)
+	}
+}
+
+// Sin decisiones pendientes el mensaje solo pide aprobar.
+func TestSpecApprovalMessageWithoutDecisions(t *testing.T) {
+	t.Parallel()
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		return jsonText(map[string]any{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "false",
+			"clarification_question": "", "affected_paths": []string{"src/"}, "open_decisions": []string{decFormato}}), nil
+	}}
+	agents["spec"] = MockAgent{ID: "spec", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		// Una persona resolvió la decisión antes de que se redactara la spec.
+		specs, _ := filepath.Glob(filepath.Join(vault, "projects", "demo", "specs", "*.md"))
+		if len(specs) != 1 {
+			return "", fmt.Errorf("specs: %v", specs)
+		}
+		raw, err := os.ReadFile(specs[0])
+		if err != nil {
+			return "", err
+		}
+		resolved := regexp.MustCompile(`(?m)^- \[ \] (.+)$`).ReplaceAllString(string(raw), "- [x] $1 — resuelta")
+		if err := os.WriteFile(specs[0], []byte(resolved), 0o644); err != nil {
+			return "", err
+		}
+		return specReply(0), nil
+	}}
+	var log bytes.Buffer
+	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+	if err != nil || res.Stage != StageSpecApproval {
+		t.Fatalf("%+v %v\n%s", res, err, log.String())
+	}
+	if strings.Contains(res.Message, "spec decide") || !strings.Contains(res.Message, "2_Spec_Writer/spec approve ") {
+		t.Errorf("sin decisiones pendientes no se nombra spec decide: %s", res.Message)
+	}
+}
+
 // checkPromoted comprueba la parada en spec-approval tras promover el FTD:
 // WorkItem en ASDD con exactamente want, FTD promovido y una sola spec con
 // todas pendientes.
@@ -1159,6 +1244,7 @@ func checkPromoted(t *testing.T, vault string, res Result, want ...string) {
 			t.Fatalf("falta %q en el mensaje: %s", m, res.Message)
 		}
 	}
+	checkDecideFirst(t, res)
 	w, err := intake.Load(res.WorkItem)
 	if err != nil || w.Lane != intake.LaneASDD || !slices.Equal(w.OpenDecisions, want) {
 		t.Fatalf("WorkItem: carril %q, decisiones %q, %v", w.Lane, w.OpenDecisions, err)
@@ -1203,9 +1289,9 @@ func TestRunFTDOpenDecisionsStopAtSpecApproval(t *testing.T) {
 		// Sección solo con la cita del FTD: no es contenido propio y el gate pide
 		// otro intento, que conserva la cita una sola vez.
 		if specCalls++; specCalls == 1 {
-			return strings.Replace(specReply, "El formato actual.", "", 1), nil
+			return strings.Replace(specReply(3), "El formato actual.", "", 1), nil
 		}
-		return specReply, nil
+		return specReply(3), nil
 	}, ftdReply("Dentro: src/a.txt.", []string{decFormato, decLectura}, []string{"La línea va al final porque es lo habitual"}))
 	agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
 		return `{"authorizes_change":"yes","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["src/"],"open_decisions":["Color del texto","Formato de la línea"]}`, nil
@@ -1243,7 +1329,7 @@ func TestResumeCompletesCutPromotion(t *testing.T) {
 				if quota {
 					return "", fmt.Errorf("spec: %w", ErrQuota)
 				}
-				return specReply, nil
+				return specReply(2), nil
 			}, ftdReply("Dentro: src/a.txt.", []string{decFormato, decLectura}, nil))
 			writer := agents["spec"].(MockAgent)
 			agents["spec"] = MockAgent{ID: writer.ID, Fam: writer.Fam, Fn: func(req AgentRequest) (string, error) {
@@ -1310,6 +1396,340 @@ func TestResumeCompletesCutPromotion(t *testing.T) {
 	}
 }
 
+// quotedRequest tiene encabezados iguales a los de los documentos.
+const quotedRequest = "Añade la línea dos a src/a.txt\n\n## Scope\n\nsolo ese archivo\n\n## Expected result\n\ndos líneas en total"
+
+// checkOnce comprueba que cada texto aparece exactamente una vez.
+func checkOnce(t *testing.T, doc string, want ...string) {
+	t.Helper()
+	for _, w := range want {
+		if n := strings.Count(doc, w); n != 1 {
+			t.Errorf("%q aparece %d veces:\n%s", w, n, doc)
+		}
+	}
+}
+
+// El gate rechaza los tres intentos (la decisión heredada es de la persona) y
+// el FTD conserva la petición citada y una sola copia del texto del agente.
+func TestRunFTDRetriesKeepOneIntent(t *testing.T) {
+	t.Parallel()
+	repo, vault, work := setup(t)
+	reply := jsonText(map[string]any{"intent": "Texto del redactor.\n### Motivo\nLo pide el consumidor.", "scope": "Dentro: src/a.txt.",
+		"checklist": []taskLine{{Task: "Escribir la línea", Check: "el archivo la contiene"}}, "next": "Construir."})
+	agents, prompts, chefCalls := decisionAgents(t, func() (string, error) {
+		t.Error("sin decisiones del redactor no hay spec")
+		return specReply(1), nil
+	}, reply)
+	agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		return `{"authorizes_change":"yes","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["src/"],"open_decisions":["Color del texto"]}`, nil
+	}}
+	var log bytes.Buffer
+	o := opts(repo, vault, work, agents, &log)
+	o.Request = quotedRequest
+	if _, err := Run(context.Background(), o); err == nil || !strings.Contains(err.Error(), "no queda listo tras 3 intento(s)") {
+		t.Fatalf("la decisión heredada debe impedir construir: %v\n%s", err, log.String())
+	}
+	if len(*prompts) != 3 || *chefCalls != 0 {
+		t.Fatalf("redactor %d, chef %d", len(*prompts), *chefCalls)
+	}
+	checkOnce(t, readText(t, filepath.Join(vault, "projects", "demo", "ftd", "linea-dos.md")),
+		"~~~text\n"+quotedRequest+"\n~~~\n", "Texto del redactor.", "Motivo\n", "Lo pide el consumidor.",
+		"Dentro: src/a.txt.", "- [ ] Decisión: Color del texto\n", "- [ ] Escribir la línea — ", "Construir.")
+}
+
+// Tres intentos de spec, nueva o promovida desde un FTD: una sola copia de cada
+// texto del agente y una sola «Reference:», con el material citado intacto.
+func TestRunSpecRetriesKeepOneCopy(t *testing.T) {
+	t.Parallel()
+	for _, promoted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("promovida=%t", promoted), func(t *testing.T) {
+			t.Parallel()
+			repo, vault, work := setup(t)
+			calls := 0
+			agents, _, chefCalls := decisionAgents(t, func() (string, error) {
+				calls++
+				m := map[string]any{"what_user_can_do": "### Capacidad\nLeer dos líneas.", "expected_result": "El archivo termina en dos.\nReference: repetida\n- **reference:** otra más",
+					"reference": "Reference: reference: ejemplo acordado", "must_respect": "El formato actual.", "proves": "grep de la línea.", "out_of_scope": "Otras líneas.",
+					"recommendations": testRecs(1), "assumptions": []string{"La línea va al final"}}
+				if calls < 3 {
+					m["proves"] = "" // el gate pide otro intento
+				}
+				return jsonText(m), nil
+			}, ftdReply("Dentro: src/a.txt.", []string{decFormato}, nil))
+			if !promoted {
+				agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+					return `{"authorizes_change":"yes","scope_size":"bounded","decisions_interdependent":"false","clarification_question":"","affected_paths":["src/"],"open_decisions":["` + decFormato + `"]}`, nil
+				}}
+			}
+			var log bytes.Buffer
+			o := opts(repo, vault, work, agents, &log)
+			o.Request = quotedRequest
+			res, err := Run(context.Background(), o)
+			if err != nil || res.Stage != StageSpecApproval || calls != 3 || *chefCalls != 0 {
+				t.Fatalf("%+v %v (redactor %d, chef %d)\n%s", res, err, calls, *chefCalls, log.String())
+			}
+			spec := readText(t, res.Doc)
+			checkOnce(t, spec, "~~~text\n"+quotedRequest+"\n~~~\n", "Capacidad\n", "Leer dos líneas.", "El archivo termina en dos.",
+				"Reference: ejemplo acordado\n", "El formato actual.", "grep de la línea.", "Otras líneas.",
+				"- [ ] Formato de la línea (condiciona: el test de aceptación)\n"+testRecText(1), "- Recomendación:", "- Supuesto: La línea va al final\n")
+			checkOnce(t, strings.ToLower(spec), "reference:")
+			if promoted {
+				checkPromoted(t, vault, res, decFormato)
+				checkOnce(t, spec, "~~~text\nDel FTD promovido (Intent):\n\nAñadir la segunda línea.\n~~~\n", "~~~text\nTrabajo ya hecho en el FTD promovido")
+			}
+		})
+	}
+}
+
+// specRun corre un pedido ASDD con dos decisiones y un redactor de specs que da
+// replies[n] en su llamada n (la última se repite). Devuelve también los
+// prompts que recibió.
+func specRun(t *testing.T, replies ...specAnswer) (Result, []string, error) {
+	t.Helper()
+	repo, vault, work := setup(t)
+	agents, _ := mockFactory(t, "FTD", false)
+	agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
+		return jsonText(map[string]any{"authorizes_change": "yes", "scope_size": "bounded", "decisions_interdependent": "false",
+			"clarification_question": "", "affected_paths": []string{"src/"}, "open_decisions": []string{decFormato, decLectura}}), nil
+	}}
+	var prompts []string
+	agents["spec"] = MockAgent{ID: "spec", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
+		prompts = append(prompts, req.Prompt)
+		return jsonText(replies[min(len(prompts), len(replies))-1]), nil
+	}}
+	var log bytes.Buffer
+	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+	if err == nil && res.Stage != StageSpecApproval {
+		t.Fatalf("debe detenerse en spec-approval: %+v\n%s", res, log.String())
+	}
+	return res, prompts, err
+}
+
+// checkPendingSpec comprueba que la spec solo espera a la persona: want
+// decisiones pendientes, contadas también en decisions_seeded; no se puede
+// aprobar hasta resolverlas y, resueltas, el gate de contenido da OK.
+func checkPendingSpec(t *testing.T, path string, want int) {
+	t.Helper()
+	spec := readText(t, path)
+	if n := waitingDecisions(spec); n != want {
+		t.Fatalf("%d decisiones pendientes, se esperaban %d:\n%s", n, want, spec)
+	}
+	checkOnce(t, spec, fmt.Sprintf("decisions_seeded: %d\n", want))
+	if n := strings.Count(spec, "\n## "); n != len(specwriter.SpecSections) {
+		t.Errorf("%d secciones:\n%s", n, spec)
+	}
+	full, err := specwriter.Gate(path, false)
+	if err != nil || full.OK || !strings.Contains(issueLines(full.Issues), fmt.Sprintf("%d decisión(es) sin resolver", want)) {
+		t.Fatalf("el gate completo debe contar %d pendientes: %+v %v", want, full, err)
+	}
+	content, err := specwriter.Gate(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range content.Issues {
+		if i.Section != "## Open decisions" {
+			t.Errorf("solo deben faltar las decisiones: %s", i)
+		}
+	}
+	if err := specwriter.Approve(path, "Ana", fixedNow); err == nil {
+		t.Fatal("una recomendación no resuelve la decisión: no se puede aprobar")
+	}
+	resolved := filepath.Join(filepath.Dir(path), "resuelta.md")
+	if err := os.WriteFile(resolved, []byte(regexp.MustCompile(`(?m)^- \[ \] (.+)$`).ReplaceAllString(spec, "- [x] $1 — resuelta")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if content, err = specwriter.Gate(resolved, true); err != nil || !content.OK {
+		t.Fatalf("con las decisiones resueltas el contenido debe dar OK: %+v %v", content, err)
+	}
+	if err := specwriter.Approve(resolved, "Ana", fixedNow); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Pedido concreto: cada recomendación bajo su decisión, sin propuesta ni
+// decisión extra.
+func TestRunSpecRecommendations(t *testing.T) {
+	t.Parallel()
+	a := testSpecAnswer(2)
+	a.Recommendations[0], a.Recommendations[1] = a.Recommendations[1], a.Recommendations[0] // el orden lo da order
+	a.Recommendations[0].DependsOn = 1
+	a.Recommendations[0].MissingData = "cuántas personas leen el archivo"
+	a.Assumptions = []string{"La línea va al final", "- Supuesto: La línea va al final"}
+	res, prompts, err := specRun(t, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDecideFirst(t, res)
+	spec := readText(t, res.Doc)
+	checkOnce(t, spec,
+		"- [ ] Formato de la línea (condiciona: el test de aceptación)\n"+testRecText(1)+
+			"- [ ] Quién la lee (condiciona: los permisos del archivo)\n"+
+			strings.Replace(testRecText(2), "Motivo: ", "Motivo: Depende de la decisión 1. ", 1)+
+			"  - Falta el dato: cuántas personas leen el archivo\n",
+		"- Supuesto: La línea va al final\n")
+	if !strings.Contains(sectionBody(spec, "## What it must respect"), "- Supuesto: ") {
+		t.Errorf("el supuesto va en «What it must respect»:\n%s", spec)
+	}
+	if strings.Contains(spec, proposalHeading) || strings.Contains(spec, proposalDecision) {
+		t.Errorf("un pedido concreto no lleva propuesta:\n%s", spec)
+	}
+	checkPendingSpec(t, res.Doc, 2)
+	for _, want := range []string{"No resuelvas las «Open decisions»", "recommendations", "missing_data", "depends_on", "assumptions", "open_brief", "proposal", "no amplíes un pedido concreto"} {
+		if !strings.Contains(prompts[0], want) {
+			t.Errorf("falta %q en el prompt", want)
+		}
+	}
+}
+
+// Carta abierta: la propuesta añade una decisión, una sola vez aunque el gate
+// pida otros intentos.
+func TestRunSpecOpenBriefProposal(t *testing.T) {
+	t.Parallel()
+	good := testSpecAnswer(2)
+	good.OpenBrief, good.Proposal = true, testPieces(maxProposal)
+	retry := good
+	retry.Proves = "" // el gate pide otro intento
+	res, prompts, err := specRun(t, retry, retry, good)
+	if err != nil || len(prompts) != 3 {
+		t.Fatalf("%v (%d intentos)", err, len(prompts))
+	}
+	spec := readText(t, res.Doc)
+	checkOnce(t, spec, proposalHeading+"\n\n- Pieza 1 (pedido, primera entrega): aporte 1\n- Pieza 2 (propuesto, recortable): aporte 2\n- Pieza 3 (propuesto, primera entrega): aporte 3\n",
+		"- [ ] "+proposalDecision+"\n  - Recomendación: primera entrega: Pieza 1, Pieza 3, ", testRecText(1), testRecText(2))
+	if !strings.Contains(sectionBody(spec, "## What the user can do"), proposalHeading) {
+		t.Errorf("la propuesta va en «What the user can do»:\n%s", spec)
+	}
+	checkPendingSpec(t, res.Doc, 3)
+}
+
+// spec decide entiende lo que escribe applySpec: muestra cada recomendación, «sí»
+// la toma salvo que falte un dato y, resueltas todas, la spec se puede aprobar.
+func TestRunSpecThenDecideAndApprove(t *testing.T) {
+	t.Parallel()
+	a := testSpecAnswer(2)
+	a.Recommendations[1].MissingData = "cuántas personas leen el archivo"
+	a.OpenBrief, a.Proposal = true, testPieces(3)
+	res, _, err := specRun(t, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := readText(t, res.Doc)
+	for line, resolution := range map[string]string{
+		"Formato de la línea (condiciona: el test de aceptación)": "opción 1 (recomendada)",
+		"Quién la lee (condiciona: los permisos del archivo)":     "solo el equipo",
+		proposalDecision: "primera entrega: Pieza 1, Pieza 3 (recomendada)",
+	} {
+		checkOnce(t, want, "- [ ] "+line+"\n")
+		want = strings.Replace(want, "- [ ] "+line+"\n", "- [x] "+line+" — "+resolution+"\n", 1)
+	}
+
+	var out bytes.Buffer
+	// El segundo «sí» no se admite (falta el dato) y se vuelve a preguntar.
+	pending, err := specwriter.Decide(res.Doc, strings.NewReader("sí\nsí\nsolo el equipo\nsí\n"), &out)
+	if err != nil || pending != 0 {
+		t.Fatalf("quedan %d: %v\n%s", pending, err, out.String())
+	}
+	checkOnce(t, out.String(), "Recomendación: opción 1\n", "Recomendación: opción 2\n", "Falta el dato: cuántas personas leen el archivo\n",
+		"No se admite: falta un dato", "Recomendación: primera entrega: Pieza 1, Pieza 3\n")
+	if got := readText(t, res.Doc); got != want {
+		t.Fatalf("solo deben cambiar las líneas de las decisiones:\n%s\nesperado:\n%s", got, want)
+	}
+	if err := specwriter.Approve(res.Doc, "Ana", fixedNow); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := specwriter.Gate(res.Doc, false); err != nil || !rep.OK {
+		t.Fatalf("decidida y aprobada, el gate completo debe pasar: %+v %v", rep, err)
+	}
+}
+
+// Una respuesta incoherente se rechaza, el aviso del reintento lo explica y la
+// respuesta corregida continúa.
+func TestRunSpecRejectsBadAnswers(t *testing.T) {
+	t.Parallel()
+	open := func(a *specAnswer, pieces int) { a.OpenBrief, a.Proposal = true, testPieces(pieces) }
+	for name, tc := range map[string]struct {
+		change func(*specAnswer)
+		want   string
+	}{
+		"ausente":                {func(a *specAnswer) { a.Recommendations = testRecs(1) }, "falta la recomendación de la decisión 2"},
+		"repetida":               {func(a *specAnswer) { a.Recommendations[1].Order = 1 }, "la decisión 1 está repetida"},
+		"fuera de rango":         {func(a *specAnswer) { a.Recommendations = testRecs(3) }, "order 3 está fuera de rango"},
+		"sin alternativa":        {func(a *specAnswer) { a.Recommendations[0].Alternative = "" }, "necesita recommendation, reason, alternative y tradeoff"},
+		"depende de sí misma":    {func(a *specAnswer) { a.Recommendations[0].DependsOn = 1 }, "depends_on 1 de la decisión 1"},
+		"depende de otra que no": {func(a *specAnswer) { a.Recommendations[0].DependsOn = 9 }, "depends_on 9 de la decisión 1"},
+		"abierta sin propuesta":  {func(a *specAnswer) { a.OpenBrief = true }, "la propuesta está vacía"},
+		"concreta con propuesta": {func(a *specAnswer) { open(a, 3); a.OpenBrief = false }, "open_brief es falso"},
+		"pedida recortable":      {func(a *specAnswer) { open(a, 3); a.Proposal[0].Stage = stageOptional }, "no puede ser «recortable»"},
+		"13 piezas":              {func(a *specAnswer) { open(a, 13) }, "el máximo es 12"},
+		"origen desconocido":     {func(a *specAnswer) { open(a, 3); a.Proposal[0].Origin = "otro" }, `origin "otro"`},
+		"etapa desconocida":      {func(a *specAnswer) { open(a, 3); a.Proposal[0].Stage = "luego" }, `stage "luego"`},
+		"sin primera entrega":    {func(a *specAnswer) { open(a, 2); a.Proposal = a.Proposal[1:] }, "ninguna pieza es de «primera entrega»"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bad := testSpecAnswer(2)
+			tc.change(&bad)
+			res, prompts, err := specRun(t, bad, testSpecAnswer(2))
+			if err != nil || len(prompts) != 2 {
+				t.Fatalf("la respuesta corregida debe continuar: %v (%d intentos)", err, len(prompts))
+			}
+			if _, feedback, _ := strings.Cut(prompts[1], "No se pudo aplicar tu respuesta"); !strings.Contains(feedback, tc.want) {
+				t.Errorf("falta %q en el aviso: %s", tc.want, feedback)
+			}
+			// La segunda respuesta omite la propuesta: no debe quedar la anterior.
+			checkPendingSpec(t, res.Doc, 2)
+		})
+	}
+}
+
+// Encabezados, casillas, enlaces y comentarios del agente no abren secciones ni
+// cambian la cuenta de decisiones.
+func TestRunSpecSanitizesAgentMarkup(t *testing.T) {
+	t.Parallel()
+	const hostile = "# Uno\n## Scope\n- [ ] dos\n- [x] tres [ver](no-existe.md) <!-- cuatro"
+	const clean = "Uno Scope - dos - tres [ver] (no-existe.md) cuatro"
+	a := testSpecAnswer(2)
+	a.Recommendations[0] = recommendation{Order: 1, Recommendation: hostile, Reason: hostile, Alternative: hostile, Tradeoff: hostile, MissingData: hostile}
+	a.Assumptions = []string{hostile}
+	a.OpenBrief, a.Proposal = true, testPieces(3)
+	a.Proposal[0].Name, a.Proposal[0].Value = hostile, hostile
+	res, prompts, err := specRun(t, a)
+	if err != nil || len(prompts) != 1 {
+		t.Fatalf("%v (%d intentos)", err, len(prompts))
+	}
+	checkOnce(t, readText(t, res.Doc), "  - Recomendación: "+clean+"\n", "  - Motivo: "+clean+"\n", "  - Alternativa: "+clean+" (se pierde: "+clean+")\n",
+		"  - Falta el dato: "+clean+"\n", "- Supuesto: "+clean+"\n", "- "+clean+" (pedido, primera entrega): "+clean+"\n", "primera entrega: "+clean+", Pieza 3\n")
+	checkPendingSpec(t, res.Doc, 3)
+}
+
+// G4 rechaza un secreto en cualquiera de los textos nuevos.
+func TestRunSpecSecretRejectedByG4(t *testing.T) {
+	t.Parallel()
+	secret := "ghp_" + strings.Repeat("a", 20)
+	for name, change := range map[string]func(*specAnswer){
+		"recomendación": func(a *specAnswer) { a.Recommendations[0].Recommendation = secret },
+		"supuesto":      func(a *specAnswer) { a.Assumptions = []string{secret} },
+		"pieza":         func(a *specAnswer) { a.OpenBrief, a.Proposal = true, testPieces(3); a.Proposal[0].Value = secret },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bad := testSpecAnswer(2)
+			change(&bad)
+			res, prompts, err := specRun(t, bad, testSpecAnswer(2))
+			if err != nil || len(prompts) != 2 || !strings.Contains(prompts[1], "El gate determinista rechazó el documento") {
+				t.Fatalf("G4 debe pedir otro intento: %v (%d intentos)", err, len(prompts))
+			}
+			if strings.Contains(readText(t, res.Doc), secret) {
+				t.Error("el secreto no debe quedar en la spec corregida")
+			}
+			checkPendingSpec(t, res.Doc, 2)
+			if _, _, err := specRun(t, bad); err == nil {
+				t.Error("si insiste, la corrida debe fallar")
+			}
+		})
+	}
+}
+
 // Con solo supuestos se construye: aparecen una vez aunque haya reintentos.
 func TestRunFTDAssumptionsOnlyBuilds(t *testing.T) {
 	t.Parallel()
@@ -1321,7 +1741,7 @@ func TestRunFTDAssumptionsOnlyBuilds(t *testing.T) {
 	rejected := ftdReply("Dentro: src/a.txt.\n- [ ] algo pendiente", nil, supuestos)
 	agents, prompts, chefCalls := decisionAgents(t, func() (string, error) {
 		t.Error("sin decisiones no hay spec")
-		return specReply, nil
+		return specReply(0), nil
 	}, rejected, rejected, ftdReply("Dentro: src/a.txt.", []string{}, supuestos))
 	var log bytes.Buffer
 	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
@@ -1351,7 +1771,7 @@ func TestRunFTDRejectsAgentDecisions(t *testing.T) {
 		t.Run(name+"/insiste", func(t *testing.T) {
 			t.Parallel()
 			repo, vault, work := setup(t)
-			agents, prompts, chefCalls := decisionAgents(t, func() (string, error) { return specReply, nil }, tc.bad)
+			agents, prompts, chefCalls := decisionAgents(t, func() (string, error) { return specReply(1), nil }, tc.bad)
 			var log bytes.Buffer
 			res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
 			if err == nil || !strings.Contains(err.Error(), "no queda listo tras 3 intento(s)") {
@@ -1368,7 +1788,7 @@ func TestRunFTDRejectsAgentDecisions(t *testing.T) {
 			}
 			repo, vault, work := setup(t)
 			// La segunda respuesta omite open_decisions: no debe quedar la anterior.
-			agents, prompts, chefCalls := decisionAgents(t, func() (string, error) { return specReply, nil },
+			agents, prompts, chefCalls := decisionAgents(t, func() (string, error) { return specReply(1), nil },
 				tc.bad, ftdReply("Dentro: src/a.txt.", nil, []string{"Separador tabulador porque ya se usa"}))
 			var log bytes.Buffer
 			res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))

@@ -74,7 +74,9 @@ func extractJSON(out string, v any) error {
 
 // ---------------------------------------------------------------- saneado
 
-var reHeadingLine = regexp.MustCompile(`(?m)^\s{0,3}#`)
+// reHeadingLine toma todas las almohadillas: quitar solo la primera dejaría
+// «### x» como «## x», que abre una sección.
+var reHeadingLine = regexp.MustCompile(`(?m)^[ \t]*#[# \t]*`)
 
 // prose limpia texto de un agente para una sección: sin encabezados (que
 // abrirían secciones nuevas) ni casillas marcadas.
@@ -175,32 +177,200 @@ func cmdValue(s string) (string, error) {
 
 func inline(s string) string { return strings.Join(strings.Fields(prose(s)), " ") }
 
+var (
+	reBoxMark   = regexp.MustCompile(`\[[ \txX]\]`)
+	plainMarkup = strings.NewReplacer("<!--", "", "-->", "", "](", "] (")
+)
+
+// plain deja un texto del agente en una línea sin encabezados, casillas,
+// comentarios HTML ni enlaces. Repite hasta que nada cambia: quitar una marca
+// puede formar otra.
+func plain(s string) string {
+	for {
+		next := plainMarkup.Replace(reBoxMark.ReplaceAllString(inline(s), ""))
+		if next == s {
+			return s
+		}
+		s = next
+	}
+}
+
+// assumptionLines escribe los supuestos del redactor como «- Supuesto: …», sin
+// repetirlos ni copiar los que ya están en text.
+func assumptionLines(raw []string, text string) []string {
+	seen := map[string]bool{}
+	for _, l := range strings.Split(text, "\n") {
+		seen[strings.TrimSpace(l)] = true
+	}
+	var out []string
+	for _, x := range raw {
+		x = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(plain(x), "- ")), "Supuesto:"))
+		if line := "- Supuesto: " + x; x != "" && !seen[line] {
+			seen[line] = true
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+var reFenceMark = regexp.MustCompile("^(?:`{3,}|~{3,})")
+
+// hiddenLines indica qué líneas están en un bloque de código o un comentario
+// HTML (delimitadores incluidos), con las reglas del gate de 2_Spec_Writer, y
+// si al final queda alguno sin cerrar.
+func hiddenLines(lines []string) (hidden []bool, open bool) {
+	hidden = make([]bool, len(lines))
+	fence, comment := "", false
+	for i, l := range lines {
+		t := strings.TrimSpace(l)
+		mark := reFenceMark.FindString(t)
+		switch {
+		case fence != "":
+			hidden[i] = true
+			if mark != "" && mark[0] == fence[0] && len(mark) >= len(fence) && t == mark {
+				fence = ""
+			}
+		case comment || strings.HasPrefix(t, "<!--"):
+			hidden[i] = true
+			comment = !strings.Contains(t, "-->")
+		case mark != "" && (mark[0] == '~' || !strings.Contains(t[len(mark):], "`")):
+			hidden[i], fence = true, mark
+		}
+	}
+	return hidden, fence != "" || comment
+}
+
+// sectionRange devuelve los límites del contenido de una sección. Los
+// encabezados dentro de una cita no abren ni cierran secciones.
+func sectionRange(content, heading string) (start, end int, ok bool) {
+	lines := strings.Split(content, "\n")
+	hidden, _ := hiddenLines(lines)
+	at := 0
+	for i, l := range lines {
+		if !hidden[i] {
+			if ok && strings.HasPrefix(l, "## ") {
+				return start, at, true
+			}
+			if !ok && l == heading && i > 0 && i < len(lines)-1 {
+				start, ok = at+len(l)+1, true
+			}
+		}
+		at += len(l) + 1
+	}
+	return start, len(content), ok
+}
+
 // setSection reemplaza el contenido de una sección «## …» (hasta la siguiente).
+// Rechaza un contenido que deje algo sin cerrar: ocultaría las secciones que
+// siguen y el próximo reemplazo las borraría.
 func setSection(content, heading, body string) (string, error) {
-	i := strings.Index(content, "\n"+heading+"\n")
-	if i < 0 {
+	start, end, ok := sectionRange(content, heading)
+	if !ok {
 		return content, fmt.Errorf("falta la sección %s", heading)
 	}
-	start := i + len(heading) + 2
-	end := len(content)
-	if j := strings.Index(content[start:], "\n## "); j >= 0 {
-		end = start + j + 1
+	if _, open := hiddenLines(strings.Split(body, "\n")); open {
+		return content, fmt.Errorf("el texto de %s deja sin cerrar un bloque de código o un comentario HTML: ciérralo", heading)
 	}
 	return content[:start] + "\n" + strings.TrimSpace(body) + "\n\n" + content[end:], nil
 }
 
 // sectionBody devuelve el contenido actual de una sección.
 func sectionBody(content, heading string) string {
-	i := strings.Index(content, "\n"+heading+"\n")
-	if i < 0 {
+	start, end, ok := sectionRange(content, heading)
+	if !ok {
 		return ""
 	}
-	start := i + len(heading) + 2
-	end := len(content)
-	if j := strings.Index(content[start:], "\n## "); j >= 0 {
-		end = start + j + 1
-	}
 	return content[start:end]
+}
+
+// reRequestLabel es la línea con que 2_Spec_Writer presenta la petición citada.
+var reRequestLabel = regexp.MustCompile(`^Petición original \([^)]*\):$`)
+
+// bfLead devuelve el bloque inicial de una sección que escribe BF: comentarios
+// guía y citas «~~~text» (la petición original, el material de un FTD
+// promovido) hasta su mismo delimitador, aunque tengan encabezados dentro. Lo
+// que sigue es del redactor y se reemplaza en cada intento.
+func bfLead(body string) string {
+	lines := strings.Split(body, "\n")
+	n := 0 // líneas de BF
+	for i := 0; i < len(lines); {
+		t := strings.TrimSpace(lines[i])
+		if t == "" {
+			i++
+			continue
+		}
+		end := -1
+		if strings.HasPrefix(t, "<!--") {
+			if j := slices.IndexFunc(lines[i:], func(l string) bool { return strings.Contains(l, "-->") }); j >= 0 {
+				end = i + j + 1
+			}
+		} else {
+			j := i
+			if reRequestLabel.MatchString(t) {
+				for j++; j < len(lines) && strings.TrimSpace(lines[j]) == ""; j++ {
+				}
+			}
+			end = quoteEnd(lines, j)
+		}
+		if end < 0 {
+			break
+		}
+		i, n = end, end
+	}
+	return strings.TrimSpace(strings.Join(lines[:n], "\n"))
+}
+
+// quoteEnd devuelve la línea siguiente a la cita «~~~text» que empieza en
+// lines[i], o -1 si ahí no empieza una cita cerrada.
+func quoteEnd(lines []string, i int) int {
+	if i >= len(lines) {
+		return -1
+	}
+	fence, ok := strings.CutSuffix(lines[i], "text")
+	if !ok || len(fence) < 3 || strings.Trim(fence, "~") != "" {
+		return -1
+	}
+	j := slices.Index(lines[i+1:], fence)
+	if j < 0 {
+		return -1
+	}
+	return i + j + 2
+}
+
+var reQuoteOpen = regexp.MustCompile(`(?m)^(~{3,})text$`)
+
+// afterLead une el bloque de BF de una sección con el texto nuevo del agente.
+// Ese texto no puede empezar como un bloque de BF (comentario o «~~~text»): el
+// intento siguiente lo conservaría y se acumularía.
+func afterLead(section, text string) string {
+	text = prose(text)
+	for strings.HasPrefix(text, "<!--") {
+		_, rest, ok := strings.Cut(text, "-->")
+		if !ok {
+			break // setSection lo rechaza
+		}
+		text = prose(rest)
+	}
+	return bfLead(section) + "\n\n" + reQuoteOpen.ReplaceAllString(text, "$1")
+}
+
+// reReferencePrefix reconoce «Reference:» al empezar una línea, repetido y con
+// los adornos (viñeta, negrita) que también admite el gate.
+var reReferencePrefix = regexp.MustCompile(`(?im)^(?:\s*(?:[-*+]\s+)?[*_]*reference[*_]*\s*:[*_]*\s*)+`)
+
+// expectedResult escribe el resultado y una sola línea «Reference: …»: la del
+// campo reference, sin las que el agente repita en el resultado. Un ejemplo
+// citado en un bloque de código no se toca.
+func expectedResult(result, reference string) string {
+	lines := strings.Split(prose(result), "\n")
+	hidden, _ := hiddenLines(lines)
+	var kept []string
+	for i, l := range lines {
+		if hidden[i] || !reReferencePrefix.MatchString(l) {
+			kept = append(kept, l)
+		}
+	}
+	return strings.Join(kept, "\n") + "\n\nReference: " + inline(reReferencePrefix.ReplaceAllString(prose(reference), ""))
 }
 
 // ---------------------------------------------------------------- 1_Intake
@@ -406,8 +576,8 @@ func applyFTD(path, repoRoot string, a ftdAnswer) error {
 	if s, err = updateCoversPaths(s, repoRoot, a.CoversPaths); err != nil {
 		return err
 	}
-	// Intent: se conserva la petición citada y se añade el texto del agente.
-	if s, err = setSection(s, "## Intent", strings.TrimSpace(sectionBody(s, "## Intent"))+"\n\n"+prose(a.Intent)); err != nil {
+	// Intent: se conserva la petición citada y se reemplaza el texto del agente.
+	if s, err = setSection(s, "## Intent", afterLead(sectionBody(s, "## Intent"), a.Intent)); err != nil {
 		return err
 	}
 	scope, err := agentScope(a.Scope)
@@ -434,19 +604,10 @@ func applyFTD(path, repoRoot string, a ftdAnswer) error {
 	if len(pending) == 0 {
 		pending = previous
 	}
-	var assumptions []string
-	inScope := strings.Split(scope, "\n")
-	for _, x := range a.Assumptions {
-		x = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(inline(x), "- "), "Supuesto:"))
-		line := "- Supuesto: " + x
-		if x != "" && !slices.Contains(assumptions, line) && !slices.Contains(inScope, line) {
-			assumptions = append(assumptions, line)
-		}
-	}
 	for _, d := range pending {
 		kept = append(kept, scopeDecision+" "+d)
 	}
-	for _, block := range [][]string{assumptions, kept} {
+	for _, block := range [][]string{assumptionLines(a.Assumptions, scope), kept} {
 		if len(block) > 0 {
 			scope += "\n\n" + strings.Join(block, "\n")
 		}
@@ -478,6 +639,216 @@ type specAnswer struct {
 	Proves         string   `json:"proves"`
 	OutOfScope     string   `json:"out_of_scope"`
 	CoversPaths    []string `json:"covers_paths,omitempty"`
+	// Recommendations: una por decisión abierta. Recomienda; decide la persona.
+	Recommendations []recommendation `json:"recommendations,omitempty"`
+	// Assumptions: elecciones menores del redactor, con su motivo.
+	Assumptions []string `json:"assumptions,omitempty"`
+	// OpenBrief: el pedido deja el alcance abierto. Proposal es obligatoria
+	// entonces y va vacía en los demás casos.
+	OpenBrief bool            `json:"open_brief,omitempty"`
+	Proposal  []proposalPiece `json:"proposal,omitempty"`
+}
+
+type recommendation struct {
+	Order          int    `json:"order"` // desde 1, en el orden de «Open decisions»
+	Recommendation string `json:"recommendation"`
+	Reason         string `json:"reason"`
+	Alternative    string `json:"alternative"`
+	Tradeoff       string `json:"tradeoff"` // qué se pierde con la alternativa
+	MissingData    string `json:"missing_data,omitempty"`
+	DependsOn      int    `json:"depends_on,omitempty"` // order de otra decisión; 0 si ninguna
+}
+
+type proposalPiece struct {
+	Name   string `json:"name"`
+	Value  string `json:"value"`
+	Origin string `json:"origin"`
+	Stage  string `json:"stage"`
+}
+
+const (
+	originAsked    = "pedido"
+	originProposed = "propuesto"
+	stageFirst     = "primera entrega"
+	stageOptional  = "recortable"
+
+	maxProposal      = 12
+	proposalHeading  = "Propuesta del redactor (lo que no aceptes queda fuera):"
+	proposalDecision = "Qué piezas de la propuesta entran (condiciona: qué se construye y qué queda fuera)"
+)
+
+// reset borra los campos opcionales antes de cada intento: si el agente los
+// omite, no deben quedar los del intento anterior.
+func (a *specAnswer) reset() {
+	a.Recommendations, a.Assumptions, a.OpenBrief, a.Proposal = nil, nil, false, nil
+}
+
+var (
+	// reDecisionBox reconoce una casilla como el gate de 2_Spec_Writer.
+	reDecisionBox = regexp.MustCompile(`^\s*[-*]\s+\[([ xX])\]\s+(\S.*)$`)
+	// reRecommendation reconoce las subviñetas que escribe recommendationLines.
+	reRecommendation = regexp.MustCompile(`^\s+- (?:Recomendación|Motivo|Alternativa|Falta el dato): `)
+)
+
+// specDecisions devuelve las líneas de «Open decisions» sin lo que BF escribió
+// en un intento anterior (las recomendaciones de las decisiones pendientes y la
+// decisión de propuesta, si sigue pendiente) y la posición de cada decisión
+// pendiente. Lo que ya resolvió una persona no se toca.
+func specDecisions(body string) (lines []string, open []int) {
+	all := strings.Split(body, "\n")
+	hidden, _ := hiddenLines(all)
+	pending := false
+	for i, l := range all {
+		if !hidden[i] {
+			if m := reDecisionBox.FindStringSubmatch(l); m != nil {
+				pending = m[1] == " "
+				if pending && strings.HasPrefix(m[2], proposalDecision) {
+					continue
+				}
+				if pending {
+					open = append(open, len(lines))
+				}
+			} else if pending && reRecommendation.MatchString(l) {
+				continue
+			}
+		}
+		lines = append(lines, l)
+	}
+	return lines, open
+}
+
+// checkRecommendations exige una recomendación completa por cada una de las n
+// decisiones pendientes y las devuelve en su orden.
+func checkRecommendations(recs []recommendation, n int) ([]recommendation, error) {
+	out := make([]recommendation, n)
+	var bad []string
+	add := func(format string, args ...any) { bad = append(bad, fmt.Sprintf(format, args...)) }
+	for _, r := range recs {
+		if r.Order < 1 || r.Order > n {
+			add("la recomendación con order %d está fuera de rango", r.Order)
+			continue
+		}
+		if out[r.Order-1].Order != 0 {
+			add("la recomendación de la decisión %d está repetida", r.Order)
+			continue
+		}
+		r.Recommendation, r.Reason, r.MissingData = plain(r.Recommendation), plain(r.Reason), plain(r.MissingData)
+		r.Alternative, r.Tradeoff = plain(r.Alternative), plain(r.Tradeoff)
+		out[r.Order-1] = r
+		if r.Recommendation == "" || r.Reason == "" || r.Alternative == "" || r.Tradeoff == "" {
+			add("la recomendación de la decisión %d necesita recommendation, reason, alternative y tradeoff", r.Order)
+		}
+		if r.DependsOn != 0 && (r.DependsOn < 1 || r.DependsOn > n || r.DependsOn == r.Order) {
+			add("depends_on %d de la decisión %d no es otra decisión pendiente", r.DependsOn, r.Order)
+		}
+	}
+	for i, r := range out {
+		if r.Order == 0 {
+			add("falta la recomendación de la decisión %d", i+1)
+		}
+	}
+	if len(bad) > 0 {
+		return nil, fmt.Errorf("recommendations: hay %d decisión(es) pendiente(s) en «Open decisions», numeradas desde 1, y cada una lleva exactamente una recomendación:\n- %s", n, strings.Join(bad, "\n- "))
+	}
+	return out, nil
+}
+
+// recommendationLines escribe una recomendación como subviñetas sin casilla:
+// nunca cuenta como resolución.
+func recommendationLines(r recommendation) []string {
+	reason := r.Reason
+	if r.DependsOn != 0 {
+		reason = fmt.Sprintf("Depende de la decisión %d. %s", r.DependsOn, reason)
+	}
+	out := []string{
+		"  - Recomendación: " + r.Recommendation,
+		"  - Motivo: " + reason,
+		"  - Alternativa: " + r.Alternative + " (se pierde: " + r.Tradeoff + ")",
+	}
+	if r.MissingData != "" {
+		out = append(out, "  - Falta el dato: "+r.MissingData)
+	}
+	return out
+}
+
+// checkProposal valida la propuesta y devuelve su texto para «What the user can
+// do» y las piezas de la primera entrega. Sin propuesta, ambos van vacíos.
+func checkProposal(openBrief bool, pieces []proposalPiece) (text string, first []string, err error) {
+	switch {
+	case openBrief && len(pieces) == 0:
+		return "", nil, errors.New("proposal: open_brief es verdadero y la propuesta está vacía; propón las piezas o, si el pedido es concreto, pon open_brief en false")
+	case !openBrief && len(pieces) > 0:
+		return "", nil, errors.New("proposal: open_brief es falso y hay propuesta; un pedido concreto no se amplía: déjala vacía o, si el pedido deja el alcance abierto, pon open_brief en true")
+	case len(pieces) > maxProposal:
+		return "", nil, fmt.Errorf("proposal: %d piezas; el máximo es %d", len(pieces), maxProposal)
+	case len(pieces) == 0:
+		return "", nil, nil
+	}
+	lines := []string{proposalHeading, ""}
+	for i, p := range pieces {
+		name, value, origin, stage := plain(p.Name), plain(p.Value), plain(p.Origin), plain(p.Stage)
+		switch {
+		case name == "" || value == "":
+			return "", nil, fmt.Errorf("proposal: la pieza %d necesita name y value", i+1)
+		case origin != originAsked && origin != originProposed:
+			return "", nil, fmt.Errorf("proposal: la pieza %d tiene origin %q; usa «%s» o «%s»", i+1, origin, originAsked, originProposed)
+		case stage != stageFirst && stage != stageOptional:
+			return "", nil, fmt.Errorf("proposal: la pieza %d tiene stage %q; usa «%s» o «%s»", i+1, stage, stageFirst, stageOptional)
+		case origin == originAsked && stage == stageOptional:
+			return "", nil, fmt.Errorf("proposal: la pieza %d es «%s» y no puede ser «%s»", i+1, originAsked, stageOptional)
+		}
+		if stage == stageFirst {
+			first = append(first, name)
+		}
+		lines = append(lines, fmt.Sprintf("- %s (%s, %s): %s", name, origin, stage, value))
+	}
+	if len(first) == 0 {
+		return "", nil, fmt.Errorf("proposal: ninguna pieza es de «%s»: no hay nada que recomendar", stageFirst)
+	}
+	return strings.Join(lines, "\n"), first, nil
+}
+
+// applyDecisions escribe las recomendaciones bajo sus decisiones pendientes, la
+// decisión de propuesta si hay piezas y la cuenta decisions_seeded.
+func applyDecisions(content string, recs []recommendation, first []string) (string, error) {
+	const heading = "## Open decisions"
+	lines, open := specDecisions(sectionBody(content, heading))
+	recs, err := checkRecommendations(recs, len(open))
+	if err != nil {
+		return content, err
+	}
+	var out []string
+	for i, l := range lines {
+		out = append(out, l)
+		if len(open) > 0 && open[0] == i {
+			out = append(out, recommendationLines(recs[0])...)
+			open, recs = open[1:], recs[1:]
+		}
+	}
+	decided := func(l string) bool { // la persona ya la resolvió
+		m := reDecisionBox.FindStringSubmatch(l)
+		return m != nil && strings.HasPrefix(m[2], proposalDecision)
+	}
+	if len(first) > 0 && !slices.ContainsFunc(out, decided) {
+		out = append(strings.Split(strings.TrimRight(strings.Join(out, "\n"), " \t\n"), "\n"), "- [ ] "+proposalDecision)
+		out = append(out, recommendationLines(recommendation{
+			Recommendation: stageFirst + ": " + strings.Join(first, ", "),
+			Reason:         "son las piezas que el redactor sitúa en la " + stageFirst + "; las demás son recortables",
+			Alternative:    "elegir otra combinación de piezas",
+			Tradeoff:       "el recorte que propone el redactor",
+		})...)
+	}
+	hidden, _ := hiddenLines(out)
+	seeded := 0
+	for i, l := range out {
+		if !hidden[i] && reDecisionBox.MatchString(l) {
+			seeded++
+		}
+	}
+	if content, err = setSection(content, heading, strings.Join(out, "\n")); err != nil {
+		return content, err
+	}
+	return intake.SetFrontmatter(content, []string{"decisions_seeded"}, map[string]string{"decisions_seeded": fmt.Sprint(seeded)})
 }
 
 func applySpec(path, repoRoot string, a specAnswer) error {
@@ -489,26 +860,28 @@ func applySpec(path, repoRoot string, a specAnswer) error {
 	if s, err = updateCoversPaths(s, repoRoot, a.CoversPaths); err != nil {
 		return err
 	}
-	// En una spec promovida desde un FTD, el motivo y el trabajo hecho van
-	// citados al principio de estas secciones: se conservan.
-	promoted := isPromotedSpec(s)
-	withQuote := func(h, text string) string {
-		if promoted {
-			return leadingQuote(sectionBody(s, h)) + "\n\n" + prose(text)
-		}
-		return prose(text)
+	// La petición original y, en una spec promovida desde un FTD, el motivo y el
+	// trabajo hecho van citados al principio de estas secciones: se conservan.
+	withLead := func(h, text string) string { return afterLead(sectionBody(s, h), text) }
+	proposal, first, err := checkProposal(a.OpenBrief, a.Proposal)
+	if err != nil {
+		return err
 	}
+	assumptions := strings.Join(assumptionLines(a.Assumptions, a.MustRespect), "\n")
 	sets := []struct{ h, body string }{
-		{"## What the user can do", strings.TrimSpace(sectionBody(s, "## What the user can do")) + "\n\n" + prose(a.WhatUserCanDo)},
-		{"## Expected result", prose(a.ExpectedResult) + "\n\nReference: " + inline(a.Reference)},
-		{"## What it must respect", withQuote("## What it must respect", a.MustRespect)},
-		{"## How it proves it", withQuote("## How it proves it", a.Proves)},
-		{"## Out of scope", prose(a.OutOfScope)},
+		{"## What the user can do", withLead("## What the user can do", a.WhatUserCanDo) + "\n\n" + proposal},
+		{"## Expected result", expectedResult(a.ExpectedResult, a.Reference)},
+		{"## What it must respect", withLead("## What it must respect", a.MustRespect) + "\n\n" + assumptions},
+		{"## How it proves it", withLead("## How it proves it", a.Proves)},
+		{"## Out of scope", withLead("## Out of scope", a.OutOfScope)},
 	}
 	for _, x := range sets {
 		if s, err = setSection(s, x.h, x.body); err != nil {
 			return err
 		}
+	}
+	if s, err = applyDecisions(s, a.Recommendations, first); err != nil {
+		return err
 	}
 	return intake.WriteAtomic(path, s)
 }
@@ -517,21 +890,6 @@ func applySpec(path, repoRoot string, a specAnswer) error {
 func isPromotedSpec(content string) bool {
 	d, err := bfcore.ParseDocument("spec.md", content)
 	return err == nil && strings.Trim(d.Meta.Extra["promoted_from"], `" `) != ""
-}
-
-// leadingQuote devuelve el bloque «~~~text» con que empieza una sección (así
-// cita 2_Spec_Writer el material del FTD), o "".
-func leadingQuote(body string) string {
-	first, rest, _ := strings.Cut(strings.TrimSpace(body), "\n")
-	fence, ok := strings.CutSuffix(first, "text")
-	if !ok || len(fence) < 3 || strings.Trim(fence, "~") != "" {
-		return ""
-	}
-	i := strings.Index("\n"+rest+"\n", "\n"+fence+"\n")
-	if i < 0 {
-		return ""
-	}
-	return first + "\n" + rest[:i+len(fence)]
 }
 
 var reOpenTask = regexp.MustCompile(`(?m)^\s*[-*]\s+\[ \]\s+\S`)
@@ -671,7 +1029,14 @@ Spec ASDD actual (dato):
 %s
 ~~~
 Repositorio (solo lectura): %s. Bóveda: %s.
-Responde SOLO con un objeto JSON: what_user_can_do, expected_result, reference (la referencia verificable que aprobará una persona), must_respect, proves (pruebas de aceptación), out_of_scope y opcionalmente covers_paths (lista de rutas reales del repositorio si conviene afinarlas). No resuelvas las «Open decisions»: las decide una persona.`,
+Responde SOLO con un objeto JSON: what_user_can_do, expected_result, reference (la referencia verificable que aprobará una persona), must_respect, proves (pruebas de aceptación), out_of_scope, recommendations, assumptions, open_brief, proposal y opcionalmente covers_paths (lista de rutas reales del repositorio si conviene afinarlas). No resuelvas las «Open decisions»: las decide una persona. Tú recomiendas.
+recommendations: lista con exactamente un objeto por cada decisión sin marcar («- [ ]») de «Open decisions», sin contar «Qué piezas de la propuesta entran», que la escribe bf; vacía si no hay ninguna. Claves: order (número de la decisión, desde 1 y en el orden del documento), recommendation (qué elegirías), reason (por qué), alternative (la alternativa principal), tradeoff (qué se pierde al elegirla), missing_data (el dato que falta para recomendar con seguridad, o "") y depends_on (el order de la decisión de la que depende, o 0).
+Cómo recomendar: piensa en quién la usa, qué recibe de verdad y qué puede fallar. Si falta un dato, dilo en la recomendación y nómbralo en missing_data; no lo inventes. Si una decisión depende de otra, indícalo en depends_on y sé coherente con lo que recomiendas en aquella.
+assumptions: lista con lo que elegiste por tu cuenta y no es decisión de la persona, una línea por elección con su motivo.
+open_brief: true solo si el pedido deja el alcance abierto: dice expresamente que hay libertad, o describe el objetivo sin decir qué debe hacer la herramienta. En los demás casos, false.
+proposal: con open_brief true, lista de 1 a 12 piezas; con open_brief false, lista vacía: no amplíes un pedido concreto. Claves de cada pieza: name, value (qué aporta), origin ("pedido" si la persona la pidió, "propuesto" si es idea tuya) y stage ("primera entrega" o "recortable"). Al menos una es de "primera entrega" y lo pedido nunca es "recortable".
+Cómo proponer: piensa en grande e incluye ideas que la persona no pidió si resuelven su objetivo; separa lo pedido de lo propuesto. Proponer es enseñar opciones: solo entra lo que la persona acepte.
+En ningún campo escribas encabezados Markdown ni casillas.`,
 		r.skill("2_Spec_Writer/skills/spec-write/SKILL.md"), string(raw), r.o.Repo, r.o.Vault)
 	var a specAnswer
 	return r.docLoop(ctx, r.res.Doc, prompt, &a, func() error { return applySpec(r.res.Doc, r.o.Repo, a) }, specContent)
