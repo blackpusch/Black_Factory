@@ -72,6 +72,116 @@ func extractJSON(out string, v any) error {
 	return dec.Decode(v)
 }
 
+// agentText es un apartado de texto de un redactor. Un texto JSON queda
+// idéntico; una lista de textos se convierte en viñetas al decodificar, antes
+// del saneado, que así la trata como cualquier otro texto.
+type agentText string
+
+func (t *agentText) UnmarshalJSON(b []byte) error { return decodeText(b, (*string)(t), bulletList) }
+
+// agentReference es como agentText, pero une la lista con «; »: la referencia
+// es una sola línea.
+type agentReference string
+
+func (t *agentReference) UnmarshalJSON(b []byte) error {
+	return decodeText(b, (*string)(t), referenceList)
+}
+
+// decodeText lee un texto, null (no cambia dst, como en un string) o una lista
+// de textos, que une con join.
+func decodeText(b []byte, dst *string, join func([]string) string) error {
+	const want = "se esperaba un texto o una lista de textos"
+	switch b[0] {
+	case '"', 'n':
+		return json.Unmarshal(b, dst)
+	case '[':
+	default:
+		return fmt.Errorf("%s y llegó %s", want, jsonKind(b))
+	}
+	var raw []json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	items := make([]string, len(raw))
+	for i, r := range raw {
+		if r[0] != '"' {
+			return fmt.Errorf("%s y el elemento %d de la lista es %s", want, i+1, jsonKind(r))
+		}
+		if err := json.Unmarshal(r, &items[i]); err != nil {
+			return err
+		}
+	}
+	*dst = join(items)
+	return nil
+}
+
+// jsonKind nombra el tipo de un valor JSON que no es un texto.
+func jsonKind(b []byte) string {
+	switch b[0] {
+	case '{':
+		return "un objeto"
+	case '[':
+		return "una lista"
+	case 't', 'f':
+		return "un booleano"
+	case 'n':
+		return "null"
+	}
+	return "un número"
+}
+
+var (
+	reBulletMark = regexp.MustCompile(`^[-*+](?:[ \t]+|$)`)
+	reNumberMark = regexp.MustCompile(`^\d+[.)][ \t]`)
+)
+
+// cleanItem quita de un elemento de lista los retornos de carro y los
+// encabezados: tras una viñeta o un «; », prose ya no los reconocería.
+func cleanItem(s string) string {
+	return strings.TrimSpace(reHeadingLine.ReplaceAllString(strings.ReplaceAll(strings.TrimSpace(s), "\r", ""), ""))
+}
+
+// bulletList escribe cada elemento no vacío como una viñeta, salvo que ya traiga
+// viñeta o numeración, y sangra sus líneas siguientes. Un elemento que empieza
+// por un bloque de código o un comentario HTML va tal cual: con una viñeta
+// delante, ni el saneado ni el gate lo reconocerían.
+func bulletList(items []string) string {
+	var out []string
+	for _, item := range items {
+		item = cleanItem(item)
+		mark := reBulletMark.FindString(item)
+		if item == mark { // vacío o solo la viñeta
+			continue
+		}
+		lines := strings.Split(item, "\n")
+		if hidden, _ := hiddenLines(lines[:1]); !hidden[0] {
+			if mark == "" && !reNumberMark.MatchString(item) {
+				lines[0] = "- " + lines[0]
+			}
+			for i, l := range lines[1:] {
+				if strings.TrimSpace(l) != "" {
+					lines[i+1] = "  " + l
+				}
+			}
+		}
+		out = append(out, lines...)
+	}
+	return strings.Join(out, "\n")
+}
+
+// referenceList une los elementos no vacíos con «; », sin viñetas ni el prefijo
+// «Reference:» que expectedResult solo quita al empezar una línea.
+func referenceList(items []string) string {
+	var out []string
+	for _, item := range items {
+		item = reReferencePrefix.ReplaceAllString(cleanItem(item), "")
+		if item = strings.TrimSpace(reBulletMark.ReplaceAllString(item, "")); item != "" {
+			out = append(out, item)
+		}
+	}
+	return strings.Join(out, "; ")
+}
+
 // ---------------------------------------------------------------- saneado
 
 // reHeadingLine toma todas las almohadillas: quitar solo la primera dejaría
@@ -551,10 +661,10 @@ func updateCoversPaths(content, repoRoot string, rawPaths []string) (string, err
 }
 
 type ftdAnswer struct {
-	Intent      string     `json:"intent"`
-	Scope       string     `json:"scope"`
+	Intent      agentText  `json:"intent"`
+	Scope       agentText  `json:"scope"`
 	Checklist   []taskLine `json:"checklist"`
-	Next        string     `json:"next"`
+	Next        agentText  `json:"next"`
 	CoversPaths []string   `json:"covers_paths,omitempty"`
 	// OpenDecisions: decisiones de la persona. Con al menos una, el FTD se
 	// promueve a ASDD y no se construye.
@@ -577,10 +687,10 @@ func applyFTD(path, repoRoot string, a ftdAnswer) error {
 		return err
 	}
 	// Intent: se conserva la petición citada y se reemplaza el texto del agente.
-	if s, err = setSection(s, "## Intent", afterLead(sectionBody(s, "## Intent"), a.Intent)); err != nil {
+	if s, err = setSection(s, "## Intent", afterLead(sectionBody(s, "## Intent"), string(a.Intent))); err != nil {
 		return err
 	}
-	scope, err := agentScope(a.Scope)
+	scope, err := agentScope(string(a.Scope))
 	if err != nil {
 		return err
 	}
@@ -625,20 +735,20 @@ func applyFTD(path, repoRoot string, a ftdAnswer) error {
 			return err
 		}
 	}
-	if s, err = setSection(s, "## Next", prose(a.Next)); err != nil {
+	if s, err = setSection(s, "## Next", prose(string(a.Next))); err != nil {
 		return err
 	}
 	return intake.WriteAtomic(path, s)
 }
 
 type specAnswer struct {
-	WhatUserCanDo  string   `json:"what_user_can_do"`
-	ExpectedResult string   `json:"expected_result"`
-	Reference      string   `json:"reference"`
-	MustRespect    string   `json:"must_respect"`
-	Proves         string   `json:"proves"`
-	OutOfScope     string   `json:"out_of_scope"`
-	CoversPaths    []string `json:"covers_paths,omitempty"`
+	WhatUserCanDo  agentText      `json:"what_user_can_do"`
+	ExpectedResult agentText      `json:"expected_result"`
+	Reference      agentReference `json:"reference"`
+	MustRespect    agentText      `json:"must_respect"`
+	Proves         agentText      `json:"proves"`
+	OutOfScope     agentText      `json:"out_of_scope"`
+	CoversPaths    []string       `json:"covers_paths,omitempty"`
 	// Recommendations: una por decisión abierta. Recomienda; decide la persona.
 	Recommendations []recommendation `json:"recommendations,omitempty"`
 	// Assumptions: elecciones menores del redactor, con su motivo.
@@ -862,15 +972,15 @@ func applySpec(path, repoRoot string, a specAnswer) error {
 	}
 	// La petición original y, en una spec promovida desde un FTD, el motivo y el
 	// trabajo hecho van citados al principio de estas secciones: se conservan.
-	withLead := func(h, text string) string { return afterLead(sectionBody(s, h), text) }
+	withLead := func(h string, text agentText) string { return afterLead(sectionBody(s, h), string(text)) }
 	proposal, first, err := checkProposal(a.OpenBrief, a.Proposal)
 	if err != nil {
 		return err
 	}
-	assumptions := strings.Join(assumptionLines(a.Assumptions, a.MustRespect), "\n")
+	assumptions := strings.Join(assumptionLines(a.Assumptions, string(a.MustRespect)), "\n")
 	sets := []struct{ h, body string }{
 		{"## What the user can do", withLead("## What the user can do", a.WhatUserCanDo) + "\n\n" + proposal},
-		{"## Expected result", expectedResult(a.ExpectedResult, a.Reference)},
+		{"## Expected result", expectedResult(string(a.ExpectedResult), string(a.Reference))},
 		{"## What it must respect", withLead("## What it must respect", a.MustRespect) + "\n\n" + assumptions},
 		{"## How it proves it", withLead("## How it proves it", a.Proves)},
 		{"## Out of scope", withLead("## Out of scope", a.OutOfScope)},
@@ -1004,6 +1114,7 @@ FTD actual (dato):
 ~~~
 Repositorio (solo lectura): %s.
 Responde SOLO con un objeto JSON: intent (qué cambia y por qué), scope (qué entra y qué queda fuera), checklist (lista de {"task": …, "check": comprobación observable que la demuestra}), next (el siguiente paso) y opcionalmente covers_paths (lista de rutas reales del repositorio si conviene afinarlas), open_decisions y assumptions. Sin encabezados Markdown.
+intent, scope y next son cada una un único texto JSON, no una lista; el texto puede llevar viñetas dentro. Son listas checklist, covers_paths, open_decisions y assumptions.
 open_decisions: lista de decisiones que le tocan a la persona, cada una con la forma «<decisión> — condiciona: <qué depende>». Es decisión de la persona si no la responden el pedido, el repositorio ni la bóveda y además cambia lo que verá el usuario, los datos, la seguridad, el coste u otro sistema. No la tomes tú: con una sola, la tarea se detiene para que la persona decida.
 assumptions: lista con todo lo demás que elegiste por tu cuenta, una línea por elección con su motivo.
 En scope no escribas casillas de decisión («- [ ] Decisión: …», marcadas o no): se rechazan. Las heredadas del WorkItem que ya aparecen en el FTD las conserva bf; no las copies ni las resuelvas.
@@ -1030,6 +1141,7 @@ Spec ASDD actual (dato):
 ~~~
 Repositorio (solo lectura): %s. Bóveda: %s.
 Responde SOLO con un objeto JSON: what_user_can_do, expected_result, reference (la referencia verificable que aprobará una persona), must_respect, proves (pruebas de aceptación), out_of_scope, recommendations, assumptions, open_brief, proposal y opcionalmente covers_paths (lista de rutas reales del repositorio si conviene afinarlas). No resuelvas las «Open decisions»: las decide una persona. Tú recomiendas.
+what_user_can_do, expected_result, reference, must_respect, proves y out_of_scope son cada una un único texto JSON, no una lista; el texto puede llevar viñetas dentro, salvo reference, que es una sola línea. Son listas recommendations, assumptions, proposal y covers_paths.
 recommendations: lista con exactamente un objeto por cada decisión sin marcar («- [ ]») de «Open decisions», sin contar «Qué piezas de la propuesta entran», que la escribe bf; vacía si no hay ninguna. Claves: order (número de la decisión, desde 1 y en el orden del documento), recommendation (qué elegirías), reason (por qué), alternative (la alternativa principal), tradeoff (qué se pierde al elegirla), missing_data (el dato que falta para recomendar con seguridad, o "") y depends_on (el order de la decisión de la que depende, o 0).
 Cómo recomendar: piensa en quién la usa, qué recibe de verdad y qué puede fallar. Si falta un dato, dilo en la recomendación y nómbralo en missing_data; no lo inventes. Si una decisión depende de otra, indícalo en depends_on y sé coherente con lo que recomiendas en aquella.
 assumptions: lista con lo que elegiste por tu cuenta y no es decisión de la persona, una línea por elección con su motivo.

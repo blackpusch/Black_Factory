@@ -1282,7 +1282,8 @@ func TestASDDStopsForApprovalThenResumes(t *testing.T) {
 }
 
 // ftdReply es la respuesta JSON de un redactor de FTD simulado.
-func ftdReply(scope string, open, assumptions []string) string {
+// scope es un texto o una lista.
+func ftdReply(scope any, open, assumptions []string) string {
 	m := map[string]any{"intent": "Añadir la segunda línea.", "scope": scope, "next": "Construir.",
 		"checklist": []taskLine{{Task: "Añadir la línea dos", Check: "el archivo contiene dos"}}}
 	if open != nil {
@@ -1668,6 +1669,16 @@ func TestRunSpecRetriesKeepOneCopy(t *testing.T) {
 // prompts que recibió.
 func specRun(t *testing.T, replies ...specAnswer) (Result, []string, error) {
 	t.Helper()
+	var raw []string
+	for _, a := range replies {
+		raw = append(raw, jsonText(a))
+	}
+	return specRunRaw(t, raw...)
+}
+
+// specRunRaw es specRun con las respuestas tal como las escribe el redactor.
+func specRunRaw(t *testing.T, replies ...string) (Result, []string, error) {
+	t.Helper()
 	repo, vault, work := setup(t)
 	agents, _ := mockFactory(t, "FTD", false)
 	agents["intake"] = MockAgent{ID: "intake", Fam: "familia-a", Fn: func(AgentRequest) (string, error) {
@@ -1677,7 +1688,7 @@ func specRun(t *testing.T, replies ...specAnswer) (Result, []string, error) {
 	var prompts []string
 	agents["spec"] = MockAgent{ID: "spec", Fam: "familia-a", Fn: func(req AgentRequest) (string, error) {
 		prompts = append(prompts, req.Prompt)
-		return jsonText(replies[min(len(prompts), len(replies))-1]), nil
+		return replies[min(len(prompts), len(replies))-1], nil
 	}}
 	var log bytes.Buffer
 	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
@@ -1685,6 +1696,140 @@ func specRun(t *testing.T, replies ...specAnswer) (Result, []string, error) {
 		t.Fatalf("debe detenerse en spec-approval: %+v\n%s", res, log.String())
 	}
 	return res, prompts, err
+}
+
+// specReplyWith es specReply(2) con los campos de fields cambiados.
+func specReplyWith(t *testing.T, fields map[string]any) string {
+	t.Helper()
+	m := map[string]any{}
+	if err := json.Unmarshal([]byte(specReply(2)), &m); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range fields {
+		m[k] = v
+	}
+	return jsonText(m)
+}
+
+// Los apartados de texto que llegan como lista se aprovechan a la primera, como
+// viñetas y en orden; si el gate pide otro intento, el texto queda una vez.
+func TestRunSpecTextFieldsAsLists(t *testing.T) {
+	t.Parallel()
+	good := map[string]any{
+		"must_respect": []string{"El formato actual.", "- El orden de las líneas.", "  ", "1. La codificación.", "El final\r\nsin espacios\n\ny con salto."},
+		"proves":       []string{"grep de la línea.", "go test pasa."},
+		"reference":    []string{"Reference: ejemplo acordado", "", "- guía interna"},
+	}
+	empty := map[string]any{"must_respect": good["must_respect"], "reference": good["reference"], "proves": []string{}}
+	for name, replies := range map[string][]string{
+		"una llamada":  {specReplyWith(t, good)},
+		"dos intentos": {specReplyWith(t, empty), specReplyWith(t, good)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			res, prompts, err := specRunRaw(t, replies...)
+			if err != nil || len(prompts) != len(replies) {
+				t.Fatalf("%v (%d intentos, se esperaban %d)", err, len(prompts), len(replies))
+			}
+			spec := readText(t, res.Doc)
+			checkOnce(t, spec,
+				"\n- El formato actual.\n- El orden de las líneas.\n1. La codificación.\n- El final\n  sin espacios\n\n  y con salto.\n",
+				"\n- grep de la línea.\n- go test pasa.\n", "\nReference: ejemplo acordado; guía interna\n",
+				"El formato actual.", "El orden de las líneas.", "La codificación.", "grep de la línea.", "go test pasa.")
+			checkOnce(t, strings.ToLower(spec), "reference:")
+			checkPendingSpec(t, res.Doc, 2)
+			if !strings.Contains(prompts[0], "must_respect, proves y out_of_scope son cada una un único texto") {
+				t.Error("el prompt debe decir qué claves son un único texto")
+			}
+		})
+	}
+}
+
+// Una lista con algo que no es texto se rechaza con un aviso claro y la
+// respuesta corregida continúa.
+func TestRunSpecRejectsListsWithoutText(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		value any
+		want  string
+	}{
+		"número":        {[]any{"a", 7}, "el elemento 2 de la lista es un número"},
+		"objeto":        {[]any{map[string]any{"a": "b"}}, "el elemento 1 de la lista es un objeto"},
+		"lista anidada": {[]any{"a", []string{"b"}}, "el elemento 2 de la lista es una lista"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			res, prompts, err := specRunRaw(t, specReplyWith(t, map[string]any{"must_respect": tc.value}), specReply(2))
+			if err != nil || len(prompts) != 2 {
+				t.Fatalf("la respuesta corregida debe continuar: %v (%d intentos)", err, len(prompts))
+			}
+			_, feedback, _ := strings.Cut(prompts[1], "Tu respuesta no era el JSON pedido")
+			for _, want := range []string{"se esperaba un texto o una lista de textos", tc.want} {
+				if !strings.Contains(feedback, want) {
+					t.Errorf("falta %q en el aviso: %s", want, feedback)
+				}
+			}
+			checkPendingSpec(t, res.Doc, 2)
+		})
+	}
+}
+
+// Encabezados, casillas marcadas y secretos dentro de una lista reciben el mismo
+// trato que en un texto.
+func TestRunSpecSanitizesLists(t *testing.T) {
+	t.Parallel()
+	const want = "\n- Open decisions\n- [ ] hecho\n- [ ] otro\n"
+	for name, proves := range map[string]any{
+		"texto": "## - Open decisions\n- [x] hecho\n- [X] otro",
+		"lista": []string{"## Open decisions", "[x] hecho", "- [X] otro"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			res, prompts, err := specRunRaw(t, specReplyWith(t, map[string]any{"proves": proves}))
+			if err != nil || len(prompts) != 1 {
+				t.Fatalf("%v (%d intentos)", err, len(prompts))
+			}
+			checkOnce(t, readText(t, res.Doc), want)
+			checkPendingSpec(t, res.Doc, 2)
+		})
+	}
+
+	secret := "ghp_" + strings.Repeat("a", 20)
+	for name, value := range map[string]any{"secreto en texto": "- a\n- " + secret, "secreto en lista": []string{"a", secret}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			res, prompts, err := specRunRaw(t, specReplyWith(t, map[string]any{"proves": value}), specReply(2))
+			if err != nil || len(prompts) != 2 || !strings.Contains(prompts[1], "El gate determinista rechazó el documento") {
+				t.Fatalf("G4 debe pedir otro intento: %v (%d intentos)", err, len(prompts))
+			}
+			if strings.Contains(readText(t, res.Doc), secret) {
+				t.Error("el secreto no debe quedar en la spec corregida")
+			}
+		})
+	}
+}
+
+// El alcance de un FTD como lista se construye con una sola llamada.
+func TestRunFTDScopeAsList(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("comandos POSIX en los chunks de prueba")
+	}
+	repo, vault, work := setup(t)
+	agents, prompts, chefCalls := decisionAgents(t, func() (string, error) {
+		t.Error("sin decisiones no hay spec")
+		return specReply(0), nil
+	}, ftdReply([]string{"Dentro: src/a.txt.", "", "* Fuera: lo demás.", "Sin cambios\nen otros archivos."}, nil, nil))
+	var log bytes.Buffer
+	res, err := Run(context.Background(), opts(repo, vault, work, agents, &log))
+	if err != nil || res.Stage != StageIntegrated || len(*prompts) != 1 || *chefCalls == 0 {
+		t.Fatalf("%+v %v (redactor %d, chef %d)\n%s", res, err, len(*prompts), *chefCalls, log.String())
+	}
+	checkOnce(t, readText(t, res.Doc), "\n- Dentro: src/a.txt.\n* Fuera: lo demás.\n- Sin cambios\n  en otros archivos.\n",
+		"Dentro: src/a.txt.", "Fuera: lo demás.", "en otros archivos.")
+	if !strings.Contains((*prompts)[0], "intent, scope y next son cada una un único texto") {
+		t.Error("el prompt debe decir qué claves son un único texto")
+	}
 }
 
 // checkPendingSpec comprueba que la spec solo espera a la persona: want
@@ -1948,6 +2093,8 @@ func TestRunFTDRejectsAgentDecisions(t *testing.T) {
 		"casilla sin marcar": {ftdReply("Dentro: src/a.txt.\n- [ ] Decisión: Separador — tabulador", nil, nil), "Separador — tabulador"},
 		"casilla marcada":    {ftdReply("Dentro: src/a.txt.\n- [x] Decisión: Separador — tabulador", nil, nil), "Separador — tabulador"},
 		"variante sin tilde": {ftdReply("Dentro: src/a.txt.\n- [ ] Decision: Separador — tabulador", nil, nil), "Separador — tabulador"},
+		"lista sin viñeta":   {ftdReply([]string{"Dentro: src/a.txt.", "[ ] Decisión: Separador — tabulador"}, nil, nil), "Separador — tabulador"},
+		"lista con viñeta":   {ftdReply([]string{"Dentro: src/a.txt.", "- [ ] Decisión: Separador — tabulador"}, nil, nil), "Separador — tabulador"},
 		"sin condiciona":     {ftdReply("Dentro: src/a.txt.", []string{"Separador o tabulador"}, nil), "Separador o tabulador"},
 	} {
 		t.Run(name+"/insiste", func(t *testing.T) {

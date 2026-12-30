@@ -143,8 +143,9 @@ func TestApplyFTDReplacesIntentKeepingQuotedRequest(t *testing.T) {
 	}
 
 	// Un bloque sin cerrar ocultaría el resto del documento.
-	for _, bad := range []string{"texto\n~~~\nsin cerrar", "<!-- sin cerrar"} {
-		a.Intent = bad
+	for _, bad := range []string{"texto\n~~~\nsin cerrar", "<!-- sin cerrar",
+		bulletList([]string{"texto\n~~~\nsin cerrar", "b"}), bulletList([]string{"a", "~~~\nsin cerrar"}), bulletList([]string{"a", "<!-- sin cerrar"})} {
+		a.Intent = agentText(bad)
 		if err := applyFTD(p, dir, a); err == nil || !strings.Contains(err.Error(), "sin cerrar") {
 			t.Errorf("%q debía rechazarse: %v", bad, err)
 		}
@@ -266,6 +267,104 @@ func TestExpectedResultSingleReference(t *testing.T) {
 			t.Errorf("expectedResult(%q, %q) = %q, se esperaba %q", tc.result, tc.reference, got, tc.want)
 		}
 	}
+}
+
+// Un texto queda idéntico y una lista de textos se convierte sin perder ni
+// reordenar nada.
+func TestAgentTextDecodes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		in              any
+		text, reference string
+	}{
+		{"texto", "  # x\r\n- y ", "  # x\r\n- y ", "  # x\r\n- y "},
+		{"lista", []string{"a", "b"}, "- a\n- b", "a; b"},
+		{"ya con viñeta o numeración", []string{"- a", "* b", "+ c", "1. d", "12) e", "-5 grados", "**f**"},
+			"- a\n* b\n+ c\n1. d\n12) e\n- -5 grados\n- **f**", "a; b; c; 1. d; 12) e; -5 grados; **f**"},
+		{"vacíos", []string{"", "  ", "\n", "- ", "a", ""}, "- a", "a"},
+		{"lista vacía", []string{}, "", ""},
+		{"varias líneas", []string{"a\r\nb\n\n  c", "d"}, "- a\n  b\n\n    c\n- d", "a\nb\n\n  c; d"},
+		{"encabezados", []string{"## A\n### B", "# - c"}, "- A\n  B\n- c", "A\nB; c"},
+		{"código y comentario", []string{"a", "```go\nx\n```", "<!-- n -->", "b"}, "- a\n```go\nx\n```\n<!-- n -->\n- b", "a; ```go\nx\n```; <!-- n -->; b"},
+		{"prefijo repetido", []string{"Reference: a", "- **Reference:** b"}, "- Reference: a\n- **Reference:** b", "a; b"},
+	} {
+		var a specAnswer
+		if err := extractJSON(jsonText(map[string]any{"proves": tc.in, "reference": tc.in}), &a); err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if string(a.Proves) != tc.text || string(a.Reference) != tc.reference {
+			t.Errorf("%s: texto %q y referencia %q, se esperaba %q y %q", tc.name, a.Proves, a.Reference, tc.text, tc.reference)
+		}
+	}
+
+	// null no cambia el valor, como en un string.
+	a := specAnswer{Proves: "x", Reference: "y"}
+	if err := extractJSON(`{"proves":null,"reference":null}`, &a); err != nil || a.Proves != "x" || a.Reference != "y" {
+		t.Errorf("null: %+v %v", a, err)
+	}
+	for _, field := range []string{"proves", "reference"} {
+		for bad, kind := range map[string]string{
+			`7`: "llegó un número", `true`: "llegó un booleano", `{"a":"b"}`: "llegó un objeto",
+			`["a",7]`: "elemento 2 de la lista es un número", `["a",{"b":"c"}]`: "elemento 2 de la lista es un objeto",
+			`[["a"]]`: "elemento 1 de la lista es una lista", `["a",null]`: "elemento 2 de la lista es null",
+		} {
+			err := extractJSON(`{"`+field+`":`+bad+`}`, &specAnswer{})
+			if err == nil || !strings.Contains(err.Error(), "se esperaba un texto o una lista de textos") || !strings.Contains(err.Error(), kind) {
+				t.Errorf("%s = %s debía rechazarse con un aviso claro: %v", field, bad, err)
+			}
+		}
+	}
+	if err := extractJSON(`{"proves":["a"],"otra":["b"]}`, &specAnswer{}); err == nil {
+		t.Error("una clave desconocida se sigue rechazando")
+	}
+}
+
+// Una respuesta con textos da el mismo documento que antes de aceptar listas,
+// byte por byte.
+func TestTextAnswersKeepDocumentBytes(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	check := func(name, doc, want string, apply func(path string) error) {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(doc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := apply(p); err != nil {
+			t.Fatal(err)
+		}
+		if got := readText(t, p); got != want {
+			t.Errorf("%s:\n%q\nse esperaba:\n%q", name, got, want)
+		}
+	}
+
+	const ftdHead = "---\ntype: ftd\nstatus: in-progress\n---\n\n"
+	check("ftd.md", ftdHead+"## Intent\n\n## Scope\n\n## Checklist\n\n## Evidence\n\n## Next\n\n",
+		ftdHead+"## Intent\n\nPor qué.\nMotivo\n- a\n\n\n- b\n\n## Scope\n\n- Entra: a.go\n* [ ] hecho — sí\nsangrado\n\n"+
+			"## Checklist\n\n- [ ] hacer — go test pasa\n\n## Evidence\n\n## Next\n\n1) construir\n\n",
+		func(p string) error {
+			var a ftdAnswer
+			if err := extractJSON(`{"intent":"  Por qué.\r\n### Motivo\n- a\n\n\n- b  ","scope":"- Entra: a.go\n* [x] hecho — sí\n  # sangrado",`+
+				`"checklist":[{"task":"hacer","check":"go test pasa"}],"next":"1) construir"}`, &a); err != nil {
+				return err
+			}
+			return applyFTD(p, dir, a)
+		})
+
+	const specHead = "---\ntype: spec\nstatus: draft\ndecisions_seeded: 0\n---\n\n"
+	check("spec.md", specHead+"## What the user can do\n\n## Expected result\n\n## What it must respect\n\n## How it proves it\n\n## Out of scope\n\n## Open decisions\n\nNinguna.\n\n",
+		specHead+"## What the user can do\n\nLeer:\n- uno\n- dos\n\n## Expected result\n\nUn CSV.\n\nReference: guía versión 2\n\n"+
+			"## What it must respect\n\nEl formato.\n  - sangrado\n\n## How it proves it\n\n1. grep\n\n## Out of scope\n\nLo demás.\n\n## Open decisions\n\nNinguna.\n\n",
+		func(p string) error {
+			var a specAnswer
+			if err := extractJSON(`{"what_user_can_do":"## Leer:\n- uno\n- dos","expected_result":"Un CSV.\nReference: otra","reference":"- **Reference:** guía\nversión 2",`+
+				`"must_respect":"El formato.\n  - sangrado\n","proves":"1. grep","out_of_scope":"Lo demás."}`, &a); err != nil {
+				return err
+			}
+			return applySpec(p, dir, a)
+		})
 }
 
 func TestAgentScopeRejectsDecisionBoxes(t *testing.T) {

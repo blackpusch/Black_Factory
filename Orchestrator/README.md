@@ -553,6 +553,11 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
   piezas de la propuesta entran»; un pedido concreto no se amplía. `bf` rechaza
   y reintenta una respuesta a la que le falte una recomendación o cuya
   propuesta sea incoherente.
+- **Apartados de texto que llegan como lista**: si el redactor de la spec o del
+  FTD devuelve una lista de textos donde va un texto, `bf` la convierte en
+  viñetas, en el mismo orden (en `reference`, en una línea unida con «; »), y la
+  sanea igual que un texto. Una lista con algo que no sea texto se rechaza y se
+  reintenta.
 - **Resolver y aprobar una spec**: con decisiones pendientes, el mensaje de
   `spec-approval` nombra primero `2_Spec_Writer/spec decide '<spec>'` y después
   `spec approve`. `spec decide` pregunta por cada decisión en tu terminal: «sí»
