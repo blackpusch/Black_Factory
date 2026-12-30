@@ -471,6 +471,46 @@
         "TestIrisMastersChangedForcesHITL",
         "TestCheckRejectsChangedSheetOrMaster"
       ]
+    },
+    {
+      "id": "BCSX-R29",
+      "nombre": "Revisor gratuito solo con permiso y firma humana",
+      "enunciado": "Un proveedor gratuito solo revisa como último respaldo de reviewer:security y reviewer:quality, y solo si el .blackfactory.json del commit base declara free_reviewers además de free_providers (sin él es un error); ninguna bandera lo concede. Como principal, delante de uno normal o en otro rol revisor es un error al cargar, y no cuenta para la viabilidad de los respaldos. Recibe una carpeta temporal autocontenida con los archivos del commit revisado, sin directorios adicionales, bóveda, lecciones ni factoría. Antes de llamarlo, un control de fallo cerrado lo descarta sin enviar nada si alguna copia tiene hallazgos G4, el nombre de otro proyecto de la bóveda o un término de wiki/terminos-privados.txt, o si esa lista falta; el aviso no copia el término. El Orquestador fija provider y free en el informe, nunca el texto del modelo. Si un informe obligatorio vigente es gratuito, el gate exige HITL en cualquier nivel con el motivo «revisor gratuito: <roles>». bf banco lo mide con el mismo material, sin permiso ni lista de términos, pero con el control G4.",
+      "origen": "AM30 (2026-12-30): revisor gratuito de respaldo",
+      "archivos": [
+        "pkg/bfcore/project_config.go",
+        "Orchestrator/engine/agents.go",
+        "Orchestrator/engine/config.go",
+        "Orchestrator/engine/pipeline.go",
+        "Orchestrator/engine/free_reviewer.go",
+        "Orchestrator/engine/banco_revisores.go",
+        "4_Revisores/engine/submit.go",
+        "6_Filtro_de_Riesgo/engine/riskgate.go"
+      ],
+      "pruebas": [
+        "TestFreeReviewersOnlyFromBase",
+        "TestFreeReviewersRequireFreeProviders",
+        "TestFreeReviewerOnlyAsLastFallback",
+        "TestFreeReviewerRejectedInOtherRoles",
+        "TestFallbackViabilityIgnoresFreeReviewers",
+        "TestFreeReviewerReviewsAndNeedsHuman",
+        "TestFreeReviewerWithoutPermissionPauses",
+        "TestFreeReviewerNotCalledWithQuota",
+        "TestFreeReviewerP1Reworks",
+        "TestFreeReviewerChunked",
+        "TestFreeReviewerReportReusedOnResume",
+        "TestFreeReviewerMaterial",
+        "TestFreeReviewerPrivacy",
+        "TestFreeReviewerPrivacyCurrentProject",
+        "TestFreeReviewerFamilies",
+        "TestFreeReviewerPermissionFromBase",
+        "TestSubmitFromProvenance",
+        "TestFreeReviewerForcesHITL",
+        "TestReportWithoutProvenanceUnchanged",
+        "TestBancoGratuitoMaterial",
+        "TestBancoGratuitoG4",
+        "TestBancoGratuitoCasosReales"
+      ]
     }
   ]
 }

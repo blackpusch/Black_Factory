@@ -260,6 +260,15 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 			r.Reasons = appendUnique(r.Reasons, "archivos fuera del alcance actual del documento (covers_paths reducido tras build task): "+strings.Join(outNow, ", "))
 		}
 	}
+	// BCSX-R29: Revisor gratuito solo con permiso y firma humana
+	// Un revisor gratuito no libera nada por sí solo, sea cual sea el nivel.
+	free, err := freeReviewers(taskDir, p)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(free) > 0 {
+		r.Reasons = appendUnique(r.Reasons, "revisor gratuito: "+strings.Join(free, ", "))
+	}
 	for _, f := range forced {
 		if f = strings.TrimSpace(f); f != "" {
 			r.Forced = appendUnique(r.Forced, f)
@@ -271,6 +280,26 @@ func Evaluate(taskDir string, forced []string) (Result, error) {
 		r.Route = RouteHITL
 	}
 	return r, nil
+}
+
+// freeReviewers devuelve los roles obligatorios cuyo informe vigente es de un
+// revisor gratuito. Un informe sin procedencia es de un revisor normal. Si un
+// informe obligatorio no se puede leer o es de otro paquete, falla (cerrado).
+func freeReviewers(taskDir string, p reviewers.PacketInfo) ([]string, error) {
+	var free []string
+	for _, role := range p.Required {
+		var rep reviewers.Report
+		if err := readJSON(filepath.Join(taskDir, "review", role+".json"), &rep); err != nil {
+			return nil, fmt.Errorf("informe %s ilegible: %w", role, err)
+		}
+		if rep.PacketHead != p.Head || rep.PacketDirty != p.DirtyHash {
+			return nil, fmt.Errorf("el informe %s no es del paquete vigente: repite el panel y cycle decide", role)
+		}
+		if rep.Free {
+			free = append(free, role)
+		}
+	}
+	return free, nil
 }
 
 // rules aplica las reglas deterministas: devuelve los motivos de HITL y los

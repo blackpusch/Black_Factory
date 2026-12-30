@@ -45,6 +45,14 @@ el nivel es B. Si la configuración es ilegible o inválida, la evaluación se d
 - Archivos fuera de `covers_paths` del documento aprobado, o un documento sin
   alcance acotado (vacío, o un patrón de solo comodines: `*`, `**`, `**/*`…).
 - Cambio que supera el límite de archivos o de bytes de su nivel, o diff truncado.
+- Algún informe obligatorio vigente es de un revisor gratuito (BCSX-R29). El
+  motivo es `revisor gratuito: <roles>`, por ejemplo `revisor gratuito: security,
+  quality`. Es duro en todos los niveles, nunca una nota, y se ve en `gate.md`.
+  Sale del campo `free` de `review/<rol>.json`; un informe sin él es de un
+  revisor normal. `gate bench` no lo evalúa, porque no lee informes. Antes de
+  aprobar, recuerda que ese revisor solo vio los archivos cambiados, no el resto
+  del repositorio. Cómo se activa y qué se envía: [Revisor gratuito de
+  respaldo](../Orchestrator/README.md#revisor-gratuito-de-respaldo-free_reviewers).
 
 Los mismos límites se aplican a FTD y ASDD. Por ejemplo, un FTD que cambia
 30 archivos de nivel B requiere HITL por tamaño.

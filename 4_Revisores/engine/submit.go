@@ -37,6 +37,16 @@ type Report struct {
 	PacketHead  string    `json:"packet_head"`
 	PacketDirty string    `json:"packet_dirty"`
 	SubmittedAt string    `json:"submitted_at"`
+	// Procedencia: la fija quien entrega el informe (SubmitFrom), nunca el texto
+	// del modelo. Un informe sin estos campos es de un revisor normal.
+	Provider string `json:"provider,omitempty"`
+	Free     bool   `json:"free,omitempty"` // revisor gratuito: el filtro exige una persona
+}
+
+// Provenance indica qué proveedor hizo la revisión y si es gratuito.
+type Provenance struct {
+	Provider string
+	Free     bool
 }
 
 const (
@@ -146,10 +156,23 @@ func validRole(r string) bool {
 
 // Submit valida el informe de un revisor y lo registra. packetID es el ID del
 // paquete que se entregó al revisor: si el paquete vigente es otro (se
-// regeneró mientras revisaba), el informe se rechaza.
+// regeneró mientras revisaba), el informe se rechaza. El informe queda sin
+// procedencia, es decir, como el de un revisor normal.
 func Submit(taskDir, packetID, reviewer, reportPath string, now time.Time) (Report, error) {
+	return SubmitFrom(taskDir, packetID, reviewer, reportPath, Provenance{}, now)
+}
+
+// BCSX-R29: Revisor gratuito solo con permiso y firma humana
+
+// SubmitFrom es Submit con la procedencia del informe. Provider y Free salen
+// solo de from: lo que el texto del informe diga sobre ellos no cuenta.
+func SubmitFrom(taskDir, packetID, reviewer, reportPath string, from Provenance, now time.Time) (Report, error) {
 	if !validRole(reviewer) {
 		return Report{}, fmt.Errorf("revisor desconocido %q (%s)", reviewer, strings.Join(Roles, " | "))
+	}
+	from.Provider = strings.TrimSpace(from.Provider)
+	if from.Free && from.Provider == "" {
+		return Report{}, fmt.Errorf("el informe de un revisor gratuito debe indicar su proveedor")
 	}
 	p, err := readPacket(taskDir)
 	if err != nil {
@@ -175,7 +198,8 @@ func Submit(taskDir, packetID, reviewer, reportPath string, now time.Time) (Repo
 	if err != nil {
 		return Report{}, err
 	}
-	rep := Report{Reviewer: reviewer, Verdict: verdict, Findings: findings, Human: human, PacketID: p.ID, PacketHead: p.Head, PacketDirty: p.DirtyHash, SubmittedAt: now.Format(time.RFC3339)}
+	rep := Report{Reviewer: reviewer, Verdict: verdict, Findings: findings, Human: human, PacketID: p.ID, PacketHead: p.Head, PacketDirty: p.DirtyHash, SubmittedAt: now.Format(time.RFC3339),
+		Provider: from.Provider, Free: from.Free}
 	dir := filepath.Join(taskDir, "review")
 	js, _ := json.MarshalIndent(rep, "", "  ")
 	if err := os.WriteFile(filepath.Join(dir, reviewer+".json"), append(js, '\n'), 0o644); err != nil {

@@ -35,11 +35,17 @@ const (
 
 // FreeProviders son los proveedores gratuitos (sin coste, calidad inferior):
 // solo pueden ocupar los roles de FreeProviderRoles, y solo en repositorios
-// cuyo .blackfactory.json (commit base) declara "free_providers": true.
+// cuyo .blackfactory.json (commit base) declara "free_providers": true. En los
+// roles de FreeReviewerRoles, models.json los admite como último respaldo.
 var FreeProviders = map[string]bool{"opencode": true, "grok": true}
 
-// FreeProviderRoles son los únicos roles que admiten un proveedor gratuito.
+// FreeProviderRoles son los únicos roles que admiten un proveedor gratuito en
+// cualquier posición de su cadena.
 var FreeProviderRoles = map[string]bool{"intake": true, "retro": true}
+
+// FreeReviewerRoles son los roles revisores que admiten un proveedor gratuito,
+// solo como respaldo y sin ninguno que no sea gratuito detrás.
+var FreeReviewerRoles = map[string]bool{"reviewer:security": true, "reviewer:quality": true}
 
 // IsFreeAgent indica si el agente usa un proveedor gratuito.
 func IsFreeAgent(a Agent) bool {
@@ -56,6 +62,20 @@ func FreeProvidersAllowed(repo, ref string) bool {
 	}
 	cfg, err := bfcore.LoadProjectConfigFromGit(repo, ref)
 	return err == nil && cfg.FreeProviders
+}
+
+// BCSX-R29: Revisor gratuito solo con permiso y firma humana
+
+// FreeReviewersAllowed indica si el repositorio permite un revisor gratuito de
+// respaldo: lo decide su .blackfactory.json en el commit base de la tarea, con
+// free_providers y free_reviewers (fallo cerrado: sin repositorio, sin commit
+// base o con un error, no se permite).
+func FreeReviewersAllowed(repo, base string) bool {
+	if strings.TrimSpace(repo) == "" || strings.TrimSpace(base) == "" {
+		return false
+	}
+	cfg, err := bfcore.LoadProjectConfigFromGit(repo, base)
+	return err == nil && cfg.FreeProviders && cfg.FreeReviewers
 }
 
 // WithoutFreeAgents quita de la lista los agentes de proveedores gratuitos.
@@ -138,6 +158,10 @@ type AgentRequest struct {
 	// seen dice si una respuesta demuestra que el agente vio las imágenes. Solo
 	// lo usa la telemetría (campo «seen»); nunca llega al agente.
 	seen func(out string) bool
+	// freeReview es la revisión que recibiría un candidato gratuito en lugar de
+	// este prompt y estas carpetas; nil si el rol no admite uno. Nunca llega al
+	// agente.
+	freeReview *freeReviewRequest
 }
 
 // Usage es el consumo de una invocación, según lo informa cada CLI.
@@ -215,6 +239,10 @@ type CLIAgent struct {
 // revisor es el modelo.
 func (a CLIAgent) Family() string {
 	m := strings.ToLower(a.Model)
+	if a.Provider == "opencode" {
+		// opencode nombra los modelos «proveedor/modelo»: cuenta el modelo.
+		m = m[strings.LastIndex(m, "/")+1:]
+	}
 	switch {
 	case strings.HasPrefix(m, "claude") || m == "opus" || m == "sonnet" || m == "haiku" || m == "fable":
 		return FamilyAnthropic

@@ -333,6 +333,15 @@ sintético o un commit pasado sin necesitar una tarea real.
     informe: las entradas mal escritas, por encima de un límite o con
     archivos de prioridad que no son cambiados se descartan y solo se cuentan;
   - solo se acepta contra el paquete vigente.
+- **Procedencia (BCSX-R29):** `review/<rol>.json` puede llevar `provider` y
+  `free`. Los fija quien entrega el informe con `SubmitFrom` (el Orquestador),
+  nunca el texto del modelo. `Submit` y `review submit` no los registran, y un
+  informe sin ellos es de un revisor normal. Un informe con `free: true` se
+  valida y bloquea como los demás, pero `6_Filtro_de_Riesgo` exige entonces
+  aprobación humana. En una revisión por trozos basta con que un gratuito haga
+  una pasada para que el informe fundido sea gratuito. Permisos, material que se
+  envía y avisos: [Revisor gratuito de
+  respaldo](../Orchestrator/README.md#revisor-gratuito-de-respaldo-free_reviewers).
 - Si el worktree cambia (un commit, una edición sin commitear o el contenido
   de un archivo sin seguimiento), el paquete y los informes anteriores dejan de
   valer, y `review status` no da el panel por completo hasta repetir la

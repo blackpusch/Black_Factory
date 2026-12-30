@@ -223,6 +223,77 @@ func TestSubmitAndStatus(t *testing.T) {
 	}
 }
 
+// La procedencia la fija quien entrega el informe: el texto no la cambia.
+func TestSubmitFromProvenance(t *testing.T) {
+	t.Parallel()
+	task, _ := fixture(t, map[string]string{"src/a.go": "package a\n"})
+	if _, err := Packet(task, emptyVault(t), now); err != nil {
+		t.Fatal(err)
+	}
+	stored := func() (Report, map[string]any) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(task, "review", RoleQuality+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep Report
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		return rep, fields
+	}
+
+	// El texto declara otra procedencia en el detalle y en el bloque final.
+	claim := func(provider string, free bool) string {
+		line := fmt.Sprintf(`"provider": %q, "free": %t`, provider, free)
+		return "- [P2] src/a.go:1 — nombre confuso — cuesta mantenerlo\n  " + line + "\n\n" + HumanHeading + "\n\n- esfuerzo: 1\n" + line + "\n"
+	}
+	free := Provenance{Provider: "opencode", Free: true}
+	rep, err := SubmitFrom(task, pid(t, task), RoleQuality, writeReport(t, claim("agy", false)), free, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := stored()
+	for _, r := range []Report{rep, saved} {
+		if r.Provider != "opencode" || !r.Free || len(r.Findings) != 1 {
+			t.Fatalf("el texto cambió la procedencia: %+v", r)
+		}
+	}
+	if st, err := GetStatus(task); err != nil || !st.Complete {
+		t.Fatalf("un informe gratuito vigente completa el panel: %+v %v", st, err)
+	}
+
+	// Submit conserva su comportamiento: sin procedencia, diga lo que diga el texto.
+	if _, err := Submit(task, pid(t, task), RoleQuality, writeReport(t, claim("opencode", true)), now); err != nil {
+		t.Fatal(err)
+	}
+	saved, fields := stored()
+	if saved.Provider != "" || saved.Free {
+		t.Fatalf("Submit no debe registrar procedencia: %+v", saved)
+	}
+	for _, k := range []string{"provider", "free"} {
+		if _, ok := fields[k]; ok {
+			t.Errorf("sin procedencia el informe no debe llevar el campo %q", k)
+		}
+	}
+
+	// Un proveedor normal se registra sin marcarlo como gratuito.
+	if rep, err := SubmitFrom(task, pid(t, task), RoleQuality, writeReport(t, lgtmLine), Provenance{Provider: "agy"}, now); err != nil || rep.Provider != "agy" || rep.Free {
+		t.Fatalf("proveedor normal: %+v %v", rep, err)
+	}
+	// Un gratuito sin proveedor se rechaza y no pisa el informe anterior.
+	if _, err := SubmitFrom(task, pid(t, task), RoleQuality, writeReport(t, lgtmLine), Provenance{Provider: " ", Free: true}, now); err == nil {
+		t.Fatal("un informe gratuito sin proveedor debe rechazarse")
+	}
+	if saved, _ := stored(); saved.Provider != "agy" || saved.Free {
+		t.Fatalf("una entrega rechazada cambió el informe: %+v", saved)
+	}
+}
+
 func TestUntrackedContentEntersDiffG4AndStaleness(t *testing.T) {
 	t.Parallel()
 	task, wt := fixture(t, nil)

@@ -40,6 +40,8 @@ type opts struct {
 	// irisScreen copia irisDir a iris/<irisScreen> y escribe iris.json del HEAD
 	irisScreen string
 	remove     string // ruta que borra un commit manual posterior al anillo
+	// provenance es la procedencia del informe de cada rol (vacía: revisor normal)
+	provenance map[string]reviewers.Provenance
 }
 
 // pipeline construye una tarea real (3_Builder + gengis + evidencia), genera
@@ -98,7 +100,7 @@ func pipeline(t *testing.T, o opts) (task, wt string) {
 		}
 		f := filepath.Join(t.TempDir(), role+".md")
 		os.WriteFile(f, []byte(content), 0o644)
-		if _, err := reviewers.Submit(b.TaskDir, p.ID, role, f, now); err != nil {
+		if _, err := reviewers.SubmitFrom(b.TaskDir, p.ID, role, f, o.provenance[role], now); err != nil {
 			t.Fatalf("submit %s: %v", role, err)
 		}
 	}
@@ -106,6 +108,112 @@ func pipeline(t *testing.T, o opts) (task, wt string) {
 		t.Fatal(err)
 	}
 	return b.TaskDir, b.Worktree
+}
+
+// Un informe gratuito vigente exige una persona en cualquier nivel, aunque
+// todo lo demás permita la vía rápida.
+func TestFreeReviewerForcesHITL(t *testing.T) {
+	t.Parallel()
+	free := reviewers.Provenance{Provider: "opencode", Free: true}
+	normal := reviewers.Provenance{Provider: "agy"}
+	type prov = map[string]reviewers.Provenance
+	for _, tc := range []struct {
+		name, level string
+		provenance  prov
+		reason      string // motivo del revisor gratuito; vacío si no debe haberlo
+	}{
+		{"nivel A", reviewers.LevelA, prov{"quality": free}, "revisor gratuito: quality"},
+		{"nivel B", reviewers.LevelB, prov{"quality": free}, "revisor gratuito: quality"},
+		{"nivel C, los dos", reviewers.LevelC, prov{"security": free, "quality": free}, "revisor gratuito: security, quality"},
+		{"nivel C, solo uno", reviewers.LevelC, prov{"security": free, "quality": normal}, "revisor gratuito: security"},
+		{"proveedor normal", reviewers.LevelB, prov{"quality": normal}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := map[string]string{}
+			if tc.level != reviewers.LevelB {
+				base[".blackfactory.json"] = fmt.Sprintf(`{"levels":{"%s":["src/"]}}`, tc.level)
+			}
+			task, _ := pipeline(t, opts{initFiles: base, files: map[string]string{"src/x.go": "package x\n"},
+				covers: []string{"src/"}, provenance: tc.provenance})
+			r, err := Check(task, nil, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want []string
+			if tc.level == reviewers.LevelC {
+				want = append(want, "nivel C (HITL fijo): src/x.go")
+			}
+			if tc.reason != "" {
+				want = append(want, tc.reason)
+			}
+			route := RouteFast
+			if len(want) > 0 {
+				route = RouteHITL
+			}
+			if r.Level != tc.level || r.Route != route || !slices.Equal(r.Reasons, want) || len(r.SoftNotes) != 0 {
+				t.Fatalf("nivel %s, ruta %s, motivos %q, notas %q; esperado %s %q", r.Level, r.Route, r.Reasons, r.SoftNotes, route, want)
+			}
+			md, err := os.ReadFile(filepath.Join(task, "gate", "gate.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.reason == "" {
+				if strings.Contains(string(md), "revisor gratuito") {
+					t.Fatalf("gate.md no debe hablar de un revisor gratuito:\n%s", md)
+				}
+				return
+			}
+			if !strings.Contains(string(md), "\n- "+tc.reason+"\n") {
+				t.Fatalf("gate.md no muestra %q:\n%s", tc.reason, md)
+			}
+			if st, err := GetStatus(task); err != nil || st.Cleared {
+				t.Fatalf("sin firma humana no se libera: %+v %v", st, err)
+			}
+			if _, err := Approve(task, "Ana", shown(t, task), now); err != nil {
+				t.Fatal(err)
+			}
+			if st, err := GetStatus(task); err != nil || !st.Cleared {
+				t.Fatalf("con la aprobación humana se libera: %+v %v", st, err)
+			}
+		})
+	}
+}
+
+// Un informe anterior a la procedencia (sin provider ni free) es de un revisor
+// normal: la vía rápida sigue igual.
+func TestReportWithoutProvenanceUnchanged(t *testing.T) {
+	t.Parallel()
+	task, _ := pipeline(t, opts{files: map[string]string{"src/x.go": "package x\n"}, covers: []string{"src/"}})
+	path := filepath.Join(task, "review", "quality.json")
+	var fields map[string]any
+	if err := readJSON(path, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"provider", "free"} {
+		if _, ok := fields[k]; ok {
+			t.Fatalf("el informe antiguo no lleva %q: %v", k, fields)
+		}
+	}
+	r, err := Check(task, nil, now)
+	if err != nil || r.Route != RouteFast || len(r.Reasons) != 0 {
+		t.Fatalf("informe antiguo: ruta %s, motivos %q, %v", r.Route, r.Reasons, err)
+	}
+	if st, err := GetStatus(task); err != nil || !st.Cleared {
+		t.Fatalf("informe antiguo: %+v %v", st, err)
+	}
+
+	// Si el informe vigente pasa a ser gratuito, la comprobación anterior no vale.
+	fields["provider"], fields["free"] = "opencode", true
+	if err := writeJSON(path, fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetStatus(task); err == nil {
+		t.Fatal("un informe gratuito posterior a gate check debe invalidar la vía rápida")
+	}
+	if r, err := Check(task, nil, now); err != nil || r.Route != RouteHITL || !slices.Equal(r.Reasons, []string{"revisor gratuito: quality"}) {
+		t.Fatalf("informe gratuito: ruta %s, motivos %q, %v", r.Route, r.Reasons, err)
+	}
 }
 
 const testBCSXRegistry = `{"version":1,"reglas":[{"id":"BCSX-R01","nombre":"Rutas","enunciado":"Revisar rutas.",

@@ -129,13 +129,6 @@ func TestFreeProvidersOnlyInIntakeAndRetro(t *testing.T) {
 		t.Fatalf("chef gratuito: %v", err)
 	}
 	c = base()
-	rq := paid
-	rq.Fallbacks = []RoleConfig{{Provider: "grok", Binary: "/bin/grok"}}
-	c.Roles["reviewer:quality"] = rq
-	if _, err := BuildFallbackChains(c); err == nil {
-		t.Fatal("un revisor no admite respaldo gratuito")
-	}
-	c = base()
 	in := paid
 	in.Fallbacks = []RoleConfig{free, {Provider: "grok", Binary: "/bin/grok"}}
 	c.Roles["intake"] = in
@@ -152,6 +145,123 @@ func TestFreeProvidersOnlyInIntakeAndRetro(t *testing.T) {
 	}
 	if got := WithoutFreeAgents(chain); len(got) != 1 || got[0].Name() != chain[2].Name() {
 		t.Fatalf("sin gratuitos: %v", got)
+	}
+}
+
+// freeReviewerConfig asigna claude a todos los roles y la cadena dada a role.
+func freeReviewerConfig(role string, providers ...string) Config {
+	rcs := make([]RoleConfig, len(providers))
+	for i, p := range providers {
+		rcs[i] = RoleConfig{Provider: p, Binary: "/bin/" + p}
+	}
+	c := Config{Roles: map[string]RoleConfig{}}
+	for _, r := range RequiredRoles {
+		c.Roles[r] = RoleConfig{Provider: "claude", Binary: "/bin/claude"}
+	}
+	rc := rcs[0]
+	rc.Fallbacks = rcs[1:]
+	c.Roles[role] = rc
+	return c
+}
+
+// Un gratuito se admite en security y quality solo como último respaldo.
+func TestFreeReviewerOnlyAsLastFallback(t *testing.T) {
+	t.Parallel()
+	for _, role := range []string{"reviewer:security", "reviewer:quality"} {
+		for _, provs := range [][]string{{"agy", "opencode"}, {"agy", "codex", "opencode", "grok"}} {
+			c := freeReviewerConfig(role, provs...)
+			if _, err := BuildAgents(c); err != nil {
+				t.Errorf("%s %v: agentes: %v", role, provs, err)
+			}
+			chains, err := BuildFallbackChains(c)
+			if err != nil || len(chains[role]) != len(provs)-1 {
+				t.Errorf("%s %v: cadena %v, error %v", role, provs, chains[role], err)
+			}
+			if chain, err := BuildRoleChain(c, role, role); err != nil || len(chain) != len(provs) {
+				t.Errorf("%s %v: cadena del rol %v, error %v", role, provs, chain, err)
+			}
+		}
+
+		// Delante de uno normal, aunque haya otro gratuito en medio.
+		for _, provs := range [][]string{{"agy", "opencode", "codex"}, {"agy", "opencode", "grok", "codex"}} {
+			c := freeReviewerConfig(role, provs...)
+			if _, err := BuildFallbackChains(c); err == nil || !strings.Contains(err.Error(), "delante de codex") {
+				t.Errorf("%s %v: delante de uno normal: %v", role, provs, err)
+			}
+			if _, err := BuildRoleChain(c, role, role); err == nil {
+				t.Errorf("%s %v: BuildRoleChain debe rechazarlo", role, provs)
+			}
+		}
+		// El campo fallback va delante de fallbacks.
+		c := freeReviewerConfig(role, "agy", "codex")
+		rc := c.Roles[role]
+		rc.Fallback = &RoleConfig{Provider: "opencode", Binary: "/bin/opencode"}
+		c.Roles[role] = rc
+		if _, err := BuildFallbackChains(c); err == nil {
+			t.Errorf("%s: fallback gratuito delante de fallbacks normales", role)
+		}
+
+		// Como principal, con o sin respaldos.
+		for _, provs := range [][]string{{"opencode"}, {"grok", "opencode"}, {"opencode", "agy"}} {
+			c := freeReviewerConfig(role, provs...)
+			if _, err := BuildAgents(c); err == nil || !strings.Contains(err.Error(), "principal") {
+				t.Errorf("%s %v: BuildAgents con principal gratuito: %v", role, provs, err)
+			}
+			if _, err := BuildFallbackChains(c); err == nil {
+				t.Errorf("%s %v: BuildFallbackChains con principal gratuito", role, provs)
+			}
+			if _, err := BuildRoleChain(c, role, role); err == nil {
+				t.Errorf("%s %v: BuildRoleChain con principal gratuito", role, provs)
+			}
+			if _, err := BuildRoleAgent(c, role, role); err == nil {
+				t.Errorf("%s %v: BuildRoleAgent con principal gratuito", role, provs)
+			}
+		}
+	}
+}
+
+// En los demás roles un gratuito sigue siendo un error, también de respaldo.
+func TestFreeReviewerRejectedInOtherRoles(t *testing.T) {
+	t.Parallel()
+	for _, role := range []string{"reviewer:ui", "reviewer:ux", "spec", "prep", "chef"} {
+		if _, err := BuildFallbackChains(freeReviewerConfig(role, "agy", "opencode")); err == nil || !strings.Contains(err.Error(), role) {
+			t.Errorf("%s con respaldo gratuito: %v", role, err)
+		}
+		if _, err := BuildAgents(freeReviewerConfig(role, "grok")); err == nil {
+			t.Errorf("%s con principal gratuito", role)
+		}
+	}
+}
+
+// Una configuración que solo es viable gracias a los gratuitos es inválida.
+func TestFallbackViabilityIgnoresFreeReviewers(t *testing.T) {
+	t.Parallel()
+	check := func(security ...string) error {
+		t.Helper()
+		c := freeReviewerConfig("reviewer:security", security...)
+		for _, r := range []string{"reviewer:quality", "reviewer:ui", "reviewer:ux"} {
+			c.Roles[r] = RoleConfig{Provider: "agy", Binary: "/bin/agy"}
+		}
+		chef := c.Roles["chef"]
+		chef.Fallbacks = []RoleConfig{{Provider: "codex", Binary: "/bin/codex"}}
+		c.Roles["chef"] = chef
+		agents, err := BuildAgents(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chains, err := BuildFallbackChains(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return CheckFallbackViability(agents, chains)
+	}
+	for _, provs := range [][]string{{"codex", "opencode"}, {"codex", "opencode", "grok"}} {
+		if err := check(provs...); err == nil || !strings.Contains(err.Error(), "reviewer:security") {
+			t.Errorf("%v solo es viable por los gratuitos: %v", provs, err)
+		}
+	}
+	if err := check("codex", "agy", "opencode"); err != nil {
+		t.Errorf("con un respaldo normal independiente es viable: %v", err)
 	}
 }
 

@@ -43,6 +43,7 @@ hasta el código que la hace cumplir.
 | BCSX-R26 | Comprobación del pedido antes de bf run | M4a de The Game (2026-12-19): dos paradas en intake por el pedido |
 | BCSX-R27 | Capturas de IRIS del commit revisado | IW2 de IRIS (2026-12-26): capturas en cada tarea |
 | BCSX-R28 | Los revisores de interfaz ven la captura | IW3 de IRIS (2026-12-29): revisores que ven |
+| BCSX-R29 | Revisor gratuito solo con permiso y firma humana | AM30 (2026-12-30): revisor gratuito de respaldo |
 
 ## Cómo se cambia una regla
 

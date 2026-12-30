@@ -68,13 +68,15 @@ paquete con ID, ciclos, filtro de riesgo).
   `bf run` no cambia.
 - `effort` (codex, agy) fija el nivel de razonamiento.
 
-### Proveedores gratuitos: OpenCode y Grok (solo `intake` y `retro`)
+### Proveedores gratuitos: OpenCode y Grok (`intake`, `retro` y último respaldo de revisión)
 
 Dos proveedores sin coste, de calidad inferior a Claude, GPT y Gemini, para
 ahorrar cuota donde el riesgo es bajo. Tres candados, todos de fallo cerrado:
 
-1. **Roles:** `opencode` y `grok` solo se aceptan en `intake` y `retro`
-   (principal o respaldo). En cualquier otro rol, `models.json` da error al
+1. **Roles:** `opencode` y `grok` se aceptan en `intake` y `retro` (principal o
+   respaldo) y, con un permiso aparte, como último respaldo de
+   `reviewer:security` y `reviewer:quality` (ver «Revisor gratuito de
+   respaldo»). En cualquier otro rol o posición, `models.json` da error al
    cargar (`bf check`, `bf run`).
 2. **Repositorio:** solo se usan si el `.blackfactory.json` del repositorio, leído
    de Git (`HEAD`), declara `"free_providers": true`. Sin el campo, con otro
@@ -186,6 +188,94 @@ La carpeta se borra siempre al terminar: con éxito, con error y con cancelació
    si el modelo pide una ruta absoluta de fuera, nada en BF se lo impide. Lo
    que BF garantiza es que el prompt y la carpeta no le dan ninguna ruta del
    equipo.
+
+#### Revisor gratuito de respaldo (`free_reviewers`)
+
+Cuando todos los revisores anteriores de `security` o `quality` fallan por cuota
+o tiempo, o quedan descartados por familia, puede revisar un gratuito en vez de
+pausar la corrida (BCSX-R29). **Nunca libera nada por sí solo:** si un informe
+obligatorio vigente es suyo, el filtro exige aprobación humana con el motivo
+`revisor gratuito: <roles>`. Sus hallazgos bloquean como los de cualquiera.
+
+**Permisos.** Hacen falta los dos campos en el `.blackfactory.json` del commit
+base de la tarea; ninguna bandera de la CLI los concede:
+
+```json
+{ "free_providers": true, "free_reviewers": true }
+```
+
+- `free_providers` solo no permite revisar. `free_reviewers` sin
+  `free_providers` es un error de configuración.
+- En `models.json`, el gratuito va en `fallbacks` de `reviewer:security` o
+  `reviewer:quality`, sin ninguno que no sea gratuito detrás. Como principal,
+  delante de uno normal, o en `ui`, `ux`, `spec`, `prep` o `chef`, da error al
+  cargar.
+- No cuenta para la viabilidad de los respaldos del chef: una configuración que
+  solo es viable gracias a un gratuito sigue siendo inválida. La regla de
+  familias distintas se le aplica igual.
+- Sin permiso, se descarta con un aviso `[bf] … descartado: proveedor gratuito
+  no permitido aquí` y la corrida se pausa por cuota, como siempre.
+
+**Qué se envía.** Una carpeta temporal, su único directorio, que se borra al
+terminar:
+
+- `instrucciones/`: el rol, `_formato.md` y las listas del lenguaje del diff;
+- `review/`: `packet.md` o, en una revisión por trozos, solo el trozo que toca;
+- `documento.md`: el documento aprobado;
+- `archivos/`: los archivos cambiados completos, leídos con git del commit
+  revisado y no del disco. Los que una CLI cargaría como instrucciones propias
+  (`CLAUDE.md`, `.claude/`…) van en `archivos_de_agente/` con otro nombre;
+- `archivos.txt`: la lista de cambiados. Nombra los eliminados y los que no se
+  copian: enlaces simbólicos, binarios y submódulos.
+
+**Qué no se envía.** La bóveda (salvo el documento aprobado), las lecciones, la
+carpeta de la factoría, los archivos sin cambios ni el borrador de otro revisor.
+En las copias, las rutas del equipo que BF conoce se sustituyen por las de la
+carpeta, o por `[ruta no incluida]` si no tienen copia.
+
+**Control de privacidad.** Se pasa antes de cada llamada a todas las copias y al
+prompt. El gratuito se descarta sin enviarle nada si:
+
+- G4 encuentra algo;
+- aparece, como palabra completa y sin distinguir mayúsculas, el nombre de otro
+  proyecto de la bóveda (cada carpeta de `projects/`; el de la tarea no cuenta)
+  o un término de `<bóveda>/wiki/terminos-privados.txt`;
+- ese archivo o la lista de proyectos no existe o no se puede leer.
+
+El aviso dice la regla y el archivo, nunca el término ni el texto.
+`terminos-privados.txt` lo escribe la persona: un término por línea; se ignoran
+las líneas vacías y las que empiezan por `#`. Un archivo vacío es válido. No lo
+guardes en un repositorio público.
+
+**Si también falla,** la corrida se pausa por cuota. Al reanudar, un informe
+gratuito vigente se reutiliza. Para repetir la revisión con un revisor normal
+cuando recupere su cuota, borra `<tarea>/review/<rol>.json`:
+
+- Si la corrida está en pausa (`paused-quota`), `bf resume` relanza solo ese
+  revisor.
+- Si ya se detuvo en HITL, `bf resume` no relanza revisores: sin ese informe el
+  filtro da error. Repite la revisión a mano con `review submit`, `cycle decide`
+  y `gate check` (ver los README de esos equipos).
+
+**Cómo activarlo,** en este orden:
+
+1. Añade el candidato al final de `fallbacks` del rol en `models.json`. Sin el
+   permiso del repositorio no se usa en ninguna corrida.
+2. Mídelo con `bf banco --role <rol> --candidate N`: no necesita el permiso ni
+   la lista de términos (ver «Banco de trampas para revisores»).
+3. Decide con los resultados y los informes literales.
+4. Escribe `<bóveda>/wiki/terminos-privados.txt`.
+5. Declara `free_reviewers` con un commit manual en la rama base. Solo vale para
+   las tareas que partan de ese commit.
+
+**Avisos:**
+
+- Solo tiene sentido en código que **ya es público**.
+- **BF no puede comprobar** que lo sea: lo decide la persona. El control de
+  privacidad reduce descuidos, no lo garantiza.
+- **Un modelo gratuito puede conservar lo que recibe** o usarlo para entrenar.
+- El límite de `grok` descrito arriba (puede leer fuera de su carpeta) vale
+  también aquí.
 
 ## Carril corto (`short_lane`)
 
@@ -486,7 +576,9 @@ pedido frente al BRIEF del proyecto: eso lo decide intake con un modelo.
   (`[{"extensions": [".go"], "command": ["gofmt", "-w"]}]`, sin intérpretes de
   shell), `sidecars` (`[".uid", ".import"]`), `ignore_generated` (`[".godot/**"]`) y
   `free_providers` (`true` permite OpenCode y Grok en `intake` y `retro`; ver
-  «Proveedores gratuitos») y `approver_keys` (claves públicas de `bf-llave`: las
+  «Proveedores gratuitos»), `free_reviewers` (`true` los permite además como
+  último respaldo de `security` y `quality`; ver «Revisor gratuito de
+  respaldo») y `approver_keys` (claves públicas de `bf-llave`: las
   aprobaciones HITL se firman con Touch ID; ver `6_Filtro_de_Riesgo/README.md`) `bastion` (`true` activa los escáneres de seguridad; ver `BASTION/README.md`), `short_lane` (`true` permite el carril corto; ver «Carril corto») e `iris` (capturas de pantalla en cada tarea; ver «Capturas de IRIS en cada tarea»).
 - `levels` asigna niveles A, C y D por ruta. Las rutas sin patrón son B. El gate
   usa los niveles del commit base y detiene la tarea si la configuración es
@@ -865,6 +957,15 @@ lecciones ni la carpeta de la factoría. Tampoco recibe la prueba oculta, la
 versión corregida ni la explicación del defecto. El informe se valida con
 `reviewers.ValidateReport`. Si el formato no es válido, el mismo agente lo
 corrige con el límite de intentos de producción.
+
+**Candidato gratuito.** Un `opencode` o `grok` de la cadena recibe el mismo
+material autocontenido que en una corrida, sin carpetas adicionales (ver
+«Revisor gratuito de respaldo»). Como los casos son inventados y públicos, no
+hacen falta `free_reviewers` ni `terminos-privados.txt`. El control G4 sí se
+aplica: si encuentra algo en un caso, el candidato se descarta sin enviarle nada
+y la ejecución queda incompleta, con el caso y el archivo en el error.
+`--continue` no lo resuelve: hay que corregir el caso o las instrucciones y
+empezar una ejecución nueva.
 
 **Resultados.** La comparación es determinista: ningún modelo juzga a otro. Qué
 bloquea lo decide la regla de `5_Cycle_Approver` (perfil `prod`): un P0, o un

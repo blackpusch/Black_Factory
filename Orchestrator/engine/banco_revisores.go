@@ -10,6 +10,11 @@ package orchestrator
 // el texto del revisor de reviewerPrompt, la misma función que usa
 // (*run).reviewer. El revisor solo puede leer esas carpetas temporales: nunca
 // la bóveda real, las lecciones ni la carpeta de la factoría.
+//
+// Un candidato gratuito no recibe esas carpetas: trabaja como en producción, en
+// una carpeta autocontenida (ver free_reviewer.go). Los casos son inventados y
+// públicos, así que no hacen falta free_reviewers ni la lista de términos
+// privados, pero el control G4 se aplica igual.
 
 import (
 	"bytes"
@@ -457,8 +462,8 @@ func bancoHuellaCasos(casos []bancoCaso) (string, error) {
 }
 
 // bancoHuellaInstrucciones cubre lo que se copia al revisor (rol, formato y
-// listas de lenguaje) y la plantilla del prompt.
-func bancoHuellaInstrucciones(factoryRoot, role string) (string, error) {
+// listas de lenguaje) y la plantilla del prompt, que en un gratuito es otra.
+func bancoHuellaInstrucciones(factoryRoot, role string, free bool) (string, error) {
 	src := filepath.Join(factoryRoot, "4_Revisores", "reviewers")
 	files := []string{role + ".md", "_formato.md"}
 	langs, err := filepath.Glob(filepath.Join(src, "lang", "*.md"))
@@ -478,8 +483,12 @@ func bancoHuellaInstrucciones(factoryRoot, role string) (string, error) {
 		fmt.Fprintf(h, "%s\x00%d\x00", f, len(raw))
 		h.Write(raw)
 	}
-	h.Write([]byte(reviewerPrompt(reviewerPromptInput{Role: role, RoleFile: "<rol>", FormatFile: "<formato>", PacketID: "<id>",
-		PacketFile: "<paquete>", Vault: "<boveda>", LangPacks: []string{"<lista>"}}) + dataNote))
+	prompt := reviewerPrompt(reviewerPromptInput{Role: role, RoleFile: "<rol>", FormatFile: "<formato>", PacketID: "<id>",
+		PacketFile: "<paquete>", Vault: "<boveda>", LangPacks: []string{"<lista>"}}) + dataNote
+	if free {
+		prompt = freeReviewPrompt(freeReviewRequest{packet: reviewers.PacketInfo{ID: "<id>"}, role: role}, "<paquete>", []string{"<lista>"})
+	}
+	h.Write([]byte(prompt))
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
@@ -571,7 +580,7 @@ func Banco(ctx context.Context, o BancoOptions) (BancoResultado, error) {
 		if err != nil {
 			return res, err
 		}
-		huellaInstr, err := bancoHuellaInstrucciones(o.FactoryRoot, res.Rol)
+		huellaInstr, err := bancoHuellaInstrucciones(o.FactoryRoot, res.Rol, IsFreeAgent(agent))
 		if err != nil {
 			return res, err
 		}
@@ -609,7 +618,7 @@ func Banco(ctx context.Context, o BancoOptions) (BancoResultado, error) {
 		if err != nil {
 			return res, err
 		}
-		huellaInstr, err := bancoHuellaInstrucciones(o.FactoryRoot, o.Role)
+		huellaInstr, err := bancoHuellaInstrucciones(o.FactoryRoot, o.Role, IsFreeAgent(agent))
 		if err != nil {
 			return res, err
 		}
@@ -643,7 +652,7 @@ func Banco(ctx context.Context, o BancoOptions) (BancoResultado, error) {
 	}
 
 	modelo := ""
-	b := &bancoMotor{o: o, res: &res, dir: dir, role: role, agent: bancoAgente{Agent: agent, modelo: &modelo},
+	b := &bancoMotor{o: o, res: &res, dir: dir, role: role, agent: bancoAgente{Agent: agent, modelo: &modelo}, free: IsFreeAgent(agent),
 		r: &run{o: Options{Telemetry: o.Telemetry, Project: o.Project, Pricing: o.Pricing, NetworkAfter: o.NetworkAfter, Now: o.Now, Log: o.Log},
 			res: Result{WorkItem: filepath.Base(dir)}}}
 	b.r.logf("banco %s con %s: %d caso(s) × %d repetición(es); %d llamada(s) previstas al agente (hasta %d si hay que corregir el formato), de una en una",
@@ -712,7 +721,44 @@ type bancoMotor struct {
 	dir   string
 	role  string
 	agent Agent
+	free  bool // candidato gratuito: material autocontenido
 	r     *run
+}
+
+// BCSX-R29: Revisor gratuito solo con permiso y firma humana
+
+// preguntar llama al agente con el caso preparado en e. Un candidato gratuito
+// recibe el material autocontenido de producción como único directorio, sin
+// AddDirs; si G4 encuentra algo en él, se descarta sin llamarlo.
+func (b *bancoMotor) preguntar(ctx context.Context, e bancoEspacio, work, feedback string, meta map[string]any) (string, error) {
+	req := AgentRequest{Role: BancoTelemetryRole(b.role), Meta: meta}
+	if !b.free {
+		req.WorkDir, req.AddDirs, req.Prompt = work, e.Legibles(), e.Prompt+feedback+dataNote
+		return b.r.invokeWithNetworkRetry(ctx, req.Role, b.agent, req)
+	}
+	var (
+		out    string
+		err    error
+		called bool
+	)
+	q := freeReviewRequest{packet: e.Paquete, role: b.role, feedback: feedback}
+	roots := freeReviewRoots(e.Revisor, e.Repo, e.Paquete, e.Boveda, e.Raiz, b.o.FactoryRoot)
+	dirErr := withFreeReviewDir(ctx, e.Revisor, q, roots, freeReviewG4, func(dir, prompt string) error {
+		called = true
+		req.WorkDir, req.Prompt = dir, prompt
+		out, err = b.r.invokeWithNetworkRetry(ctx, req.Role, b.agent, req)
+		return nil
+	})
+	if !called {
+		if cerr := ctx.Err(); cerr != nil {
+			return "", cerr
+		}
+		return "", fmt.Errorf("%s descartado, no se le envió nada: %w", b.agent.Name(), dirErr)
+	}
+	if dirErr != nil {
+		b.r.logf("banco: aviso: %v", dirErr)
+	}
+	return out, err
 }
 
 // ejecutar prepara el caso en carpetas temporales, llama al agente en solo
@@ -748,12 +794,10 @@ func (b *bancoMotor) ejecutar(ctx context.Context, c bancoCaso, rep int) (BancoE
 	}
 	feedback := ""
 	for attempt := 0; ; attempt++ {
-		req := AgentRequest{WorkDir: work, AddDirs: e.Legibles(), Prompt: e.Prompt + feedback + dataNote,
-			Meta: map[string]any{"banco_caso": c.Nombre, "banco_repeticion": rep, "attempt": attempt + 1, "candidate": b.o.Candidato}}
-		req.Role = BancoTelemetryRole(b.role)
-		out, err := b.r.invokeWithNetworkRetry(ctx, req.Role, b.agent, req)
+		out, err := b.preguntar(ctx, e, work, feedback,
+			map[string]any{"banco_caso": c.Nombre, "banco_repeticion": rep, "attempt": attempt + 1, "candidate": b.o.Candidato})
 		if err != nil {
-			return ej, err
+			return ej, fmt.Errorf("caso %s: %w", c.Nombre, err)
 		}
 		out = strings.TrimSpace(out)
 		name := fmt.Sprintf("r%d-i%d.md", rep, attempt+1)

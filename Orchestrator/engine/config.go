@@ -121,28 +121,52 @@ func cliAgent(rc RoleConfig) (Agent, error) {
 	}, nil
 }
 
-// BuildFallbackChains crea la cadena ordenada de agentes de respaldo por rol declarada en models.json.
-// checkFreeRole rechaza un proveedor gratuito fuera de FreeProviderRoles.
-func checkFreeRole(role string, rc RoleConfig) error {
-	if FreeProviders[rc.Provider] && !FreeProviderRoles[role] {
-		return fmt.Errorf("el proveedor gratuito %s solo se admite en los roles intake y retro, no en %q", rc.Provider, role)
+// checkFreePrimary rechaza un proveedor gratuito como principal de un rol que
+// no sea de FreeProviderRoles.
+func checkFreePrimary(role string, rc RoleConfig) error {
+	return checkFreeRole(role, []RoleConfig{rc}, 0)
+}
+
+// BCSX-R29: Revisor gratuito solo con permiso y firma humana
+
+// checkFreeRole comprueba si chain[i] puede ocupar esa posición en la cadena
+// completa del rol (chain[0] es el principal). Un proveedor gratuito se admite
+// en cualquier posición de FreeProviderRoles; en FreeReviewerRoles, solo como
+// respaldo y si detrás no hay ninguno que no sea gratuito.
+func checkFreeRole(role string, chain []RoleConfig, i int) error {
+	provider := chain[i].Provider
+	if !FreeProviders[provider] || FreeProviderRoles[role] {
+		return nil
+	}
+	if !FreeReviewerRoles[role] {
+		return fmt.Errorf("el proveedor gratuito %s solo se admite en los roles intake y retro, y como último respaldo de reviewer:security y reviewer:quality, no en %q", provider, role)
+	}
+	if i == 0 {
+		return fmt.Errorf("el proveedor gratuito %s no puede ser el principal de %q: solo se admite como último respaldo", provider, role)
+	}
+	for _, next := range chain[i+1:] {
+		if !FreeProviders[next.Provider] {
+			return fmt.Errorf("el proveedor gratuito %s de %q va delante de %s: solo se admite como último respaldo", provider, role, next.Provider)
+		}
 	}
 	return nil
 }
 
+// BuildFallbackChains crea la cadena ordenada de agentes de respaldo por rol declarada en models.json.
 func BuildFallbackChains(c Config) (map[string][]Agent, error) {
 	chains := map[string][]Agent{}
 	for role, rc := range c.Roles {
-		if err := checkFreeRole(role, rc); err != nil {
+		if err := checkFreePrimary(role, rc); err != nil {
 			return nil, err
 		}
 		fbs := rc.AllFallbacks()
 		if len(fbs) == 0 {
 			continue
 		}
+		full := append([]RoleConfig{rc}, fbs...)
 		var list []Agent
 		for i, f := range fbs {
-			if err := checkFreeRole(role, f); err != nil {
+			if err := checkFreeRole(role, full, i+1); err != nil {
 				return nil, fmt.Errorf("respaldo #%d de %s: %w", i+1, role, err)
 			}
 			a, err := cliAgent(f)
@@ -173,6 +197,7 @@ func BuildFallbacks(c Config) (map[string]Agent, error) {
 
 // CheckFallbackViability comprueba que cada respaldo del chef deje al menos un
 // candidato de otra familia en cada rol revisor cuando enforce_distinct_reviewer_family está activo.
+// Los gratuitos no cuentan: una configuración que solo es viable gracias a ellos es inválida.
 func CheckFallbackViability(agents map[string]Agent, chains map[string][]Agent) error {
 	for _, chefCand := range chains["chef"] {
 		cf := chefCand.Family()
@@ -187,7 +212,7 @@ func CheckFallbackViability(agents map[string]Agent, chains map[string][]Agent) 
 			cands := append([]Agent{agents[role]}, chains[role]...)
 			ok := false
 			for _, rc := range cands {
-				if rc != nil && (rc.Family() == FamilyMock || rc.Family() != cf) {
+				if rc != nil && !IsFreeAgent(rc) && (rc.Family() == FamilyMock || rc.Family() != cf) {
 					ok = true
 					break
 				}
@@ -212,7 +237,7 @@ func BuildAgents(c Config) (map[string]Agent, error) {
 		if !ok || rc.Provider == "" {
 			return nil, fmt.Errorf("models.json no asigna proveedor al rol %q", role)
 		}
-		if err := checkFreeRole(role, rc); err != nil {
+		if err := checkFreePrimary(role, rc); err != nil {
 			return nil, err
 		}
 		a, err := cliAgent(rc)
@@ -261,7 +286,7 @@ func BuildRoleAgent(c Config, role, def string) (Agent, error) {
 			return nil, fmt.Errorf("models.json no asigna proveedor a %q ni a %q", role, def)
 		}
 	}
-	if err := checkFreeRole(role, rc); err != nil {
+	if err := checkFreePrimary(role, rc); err != nil {
 		return nil, err
 	}
 	return cliAgent(rc)
@@ -277,9 +302,10 @@ func BuildRoleChain(c Config, role, def string) ([]Agent, error) {
 			return nil, fmt.Errorf("models.json no asigna proveedor a %q ni a %q", role, def)
 		}
 	}
+	full := append([]RoleConfig{rc}, rc.AllFallbacks()...)
 	var list []Agent
-	for i, r := range append([]RoleConfig{rc}, rc.AllFallbacks()...) {
-		if err := checkFreeRole(role, r); err != nil {
+	for i, r := range full {
+		if err := checkFreeRole(role, full, i); err != nil {
 			return nil, err
 		}
 		a, err := cliAgent(r)

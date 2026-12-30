@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1414,6 +1415,161 @@ func TestBancoTelemetriaRol(t *testing.T) {
 	}
 	if s := out.String(); !strings.Contains(s, "banco:security") || !strings.Contains(s, "banco:quality") || strings.Contains(s, "reviewer:") {
 		t.Fatalf("bf stats:\n%s", s)
+	}
+}
+
+// ------------------------------------------------------ candidato gratuito
+
+// Estas pruebas no son paralelas: cambian freeIntakeTempParent y ejecutan un
+// opencode falso recién escrito (ver free_providers_test.go).
+
+// bancoGratuitoSinFugas comprueba que lo que recibió el gratuito en su llamada
+// n no lleva carpetas adicionales, rutas del equipo ni los textos prohibidos.
+func bancoGratuitoSinFugas(t *testing.T, f fakeFreeReviewer, n int, prohibidos ...string) map[string]string {
+	t.Helper()
+	if args := f.read(t, "args", n); strings.Contains(args, "--add-dir") {
+		t.Errorf("llamada %d: recibió carpetas adicionales:\n%s", n, args)
+	}
+	m := f.material(t, n)
+	todo := maps.Clone(m)
+	todo["(prompt)"] = f.read(t, "prompt", n)
+	// «/rev-» es el comienzo de las carpetas temporales del caso.
+	for _, malo := range append([]string{bancoFactoria(t), "/rev-"}, prohibidos...) {
+		for name, txt := range todo {
+			if malo != "" && strings.Contains(txt, malo) {
+				t.Errorf("llamada %d: %s contiene %q", n, name, malo)
+			}
+		}
+	}
+	return m
+}
+
+// El candidato gratuito recibe la carpeta autocontenida, sin AddDirs, y no
+// necesita free_reviewers ni la lista de términos: el caso no los tiene. Corrige
+// el formato como los demás.
+func TestBancoGratuitoMaterial(t *testing.T) {
+	parent := useFreeIntakeTempParent(t)
+	fake := newFakeFreeReviewer(t, "sin formato", bancoInforme("P0", 0, "uno/uno.go", 11))
+	principal, reg := bancoMock("principal", func(string, int) (string, error) { return bancoLGTM, nil })
+	c := bancoCasoPrueba("uno", false)
+	root := bancoFactoria(t)
+	o, log := bancoOpcionesPrueba(t, root, []bancoCaso{c}, principal, fake.agent())
+	o.Candidato = 1
+	res, err := Banco(context.Background(), o)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	if ej := res.Ejecuciones; len(ej) != 1 || ej[0].Resultado != BancoBloqueada || ej[0].Intentos != 2 || !res.Completo {
+		t.Fatalf("resultado: %+v", res)
+	}
+	if fake.calls(t) != 2 || reg.llamadas() != 0 {
+		t.Fatalf("llamadas: gratuito %d, principal %d", fake.calls(t), reg.llamadas())
+	}
+	assertFreeIntakeParentEmpty(t, parent)
+
+	want := []string{"archivos.txt", "archivos/uno/uno.go", "documento.md", "instrucciones/_formato.md",
+		"instrucciones/lang/go.md", "instrucciones/security.md", "review/packet.md"}
+	for n := 1; n <= 2; n++ {
+		m := bancoGratuitoSinFugas(t, fake, n, c.Explicacion)
+		if got := slices.Sorted(maps.Keys(m)); !slices.Equal(got, want) {
+			t.Fatalf("llamada %d: archivos de la carpeta:\n%v\nquiero\n%v", n, got, want)
+		}
+		if m["archivos/uno/uno.go"] != c.Despues["uno/uno.go"] || m["documento.md"] != c.Documento {
+			t.Errorf("llamada %d: el archivo cambiado o el documento no son los del caso", n)
+		}
+	}
+	const rechazo = "rechazada por el validador"
+	if strings.Contains(fake.read(t, "prompt", 1), rechazo) {
+		t.Error("la primera llamada no lleva corrección")
+	}
+	if p := fake.read(t, "prompt", 2); !strings.Contains(p, rechazo) || !strings.Contains(p, "sin formato") {
+		t.Errorf("la corrección no devuelve el error ni el borrador:\n%s", p)
+	}
+
+	normal, err := bancoHuellaInstrucciones(root, "security", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.HuellaInstrucciones == normal {
+		t.Error("la huella de un gratuito debe cubrir su propio prompt")
+	}
+}
+
+// Si G4 encuentra algo en el material, el gratuito se descarta sin llamarlo y el
+// error dice el archivo, pero no el texto. Un candidato normal no pasa este
+// control.
+func TestBancoGratuitoG4(t *testing.T) {
+	const secreto = "hunter2hunter2"
+	linea := "pass" + "word=" + secreto
+	conDocumento := bancoCasoPrueba("uno", false)
+	conDocumento.Documento += "\n" + linea + "\n"
+	conCodigo := bancoCasoPrueba("uno", false)
+	conCodigo.Despues["uno/uno.go"] += "// " + linea + "\n"
+	for _, tc := range []struct {
+		name, file string
+		caso       bancoCaso
+	}{
+		{"documento", "documento.md", conDocumento},
+		{"código", "review/packet.md", conCodigo}, // el diff se comprueba antes que los archivos
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := useFreeIntakeTempParent(t)
+			fake := newFakeFreeReviewer(t, bancoLGTM)
+			o, log := bancoOpcionesPrueba(t, bancoFactoria(t), []bancoCaso{tc.caso}, fake.agent())
+			res, err := Banco(context.Background(), o)
+			var private *freePrivacyError
+			if !errors.As(err, &private) || private.file != tc.file || !strings.Contains(err.Error(), "(G4)") {
+				t.Fatalf("err = %v; quiero el rechazo de G4 en %s", err, tc.file)
+			}
+			if fake.calls(t) != 0 || res.Completo || len(res.Ejecuciones) != 0 {
+				t.Fatalf("llamadas %d, resultado %+v", fake.calls(t), res)
+			}
+			assertFreeIntakeParentEmpty(t, parent)
+			raw, rerr := os.ReadFile(filepath.Join(res.Carpeta, "resultado.json"))
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			if strings.Contains(err.Error()+log.String()+string(raw), secreto) {
+				t.Fatalf("el aviso copia el texto: %v\n%s\n%s", err, log.String(), raw)
+			}
+
+			normal, reg := bancoMock("normal", func(string, int) (string, error) { return bancoLGTM, nil })
+			o, _ = bancoOpcionesPrueba(t, bancoFactoria(t), []bancoCaso{tc.caso}, normal)
+			if _, err := Banco(context.Background(), o); err != nil || reg.llamadas() != 1 {
+				t.Fatalf("candidato normal: %v, llamadas %d", err, reg.llamadas())
+			}
+		})
+	}
+}
+
+// Todos los casos reales superan el control G4: el banco puede medir a un
+// gratuito entero, sin darle rutas ni respuestas.
+func TestBancoGratuitoCasosReales(t *testing.T) {
+	for _, role := range bancoRoles {
+		t.Run(role, func(t *testing.T) {
+			parent := useFreeIntakeTempParent(t)
+			fake := newFakeFreeReviewer(t, bancoLGTM)
+			o, log := bancoOpcionesPrueba(t, bancoFactoria(t), nil, fake.agent())
+			o.Role = role
+			res, err := Banco(context.Background(), o)
+			if err != nil || !res.Completo {
+				t.Fatalf("%+v %v\n%s", res, err, log.String())
+			}
+			casos, err := bancoSeleccion(bancoCasos(), role, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fake.calls(t) != len(casos) {
+				t.Fatalf("llamadas %d, quiero %d", fake.calls(t), len(casos))
+			}
+			for i, c := range casos {
+				m := bancoGratuitoSinFugas(t, fake, i+1, c.Nombre, c.Explicacion)
+				if c.Trampa() && m["archivos/"+c.Archivo] != c.Despues[c.Archivo] {
+					t.Errorf("%s: falta el archivo del defecto tal como queda tras el cambio", c.Nombre)
+				}
+			}
+			assertFreeIntakeParentEmpty(t, parent)
+		})
 	}
 }
 

@@ -42,6 +42,14 @@ type ProjectConfig struct {
 	// del commit base; ninguna bandera de la CLI lo cambia.
 	FreeProviders bool `json:"free_providers,omitempty"`
 
+	// BCSX-R29: Revisor gratuito solo con permiso y firma humana
+
+	// FreeReviewers permite además un proveedor gratuito como último respaldo de
+	// reviewer:security y reviewer:quality. Es un permiso aparte: free_providers
+	// no lo concede, pero hace falta (declararlo solo es un error). Solo cuenta
+	// el valor del commit base; ninguna bandera de la CLI lo cambia.
+	FreeReviewers bool `json:"free_reviewers,omitempty"`
+
 	// ApproverKeys son las claves públicas (P-256, DER SubjectPublicKeyInfo en
 	// base64, las que escribe bf-llave) que firman las aprobaciones HITL de
 	// gate approve. Si hay alguna, una aprobación sin firma válida de una de
@@ -221,8 +229,12 @@ func normalizeAndValidateProjectConfig(cfg ProjectConfig) (ProjectConfig, error)
 	out := ProjectConfig{
 		Maturity:      strings.TrimSpace(cfg.Maturity),
 		FreeProviders: cfg.FreeProviders,
+		FreeReviewers: cfg.FreeReviewers,
 		Bastion:       cfg.Bastion,
 		ShortLane:     cfg.ShortLane,
+	}
+	if out.FreeReviewers && !out.FreeProviders {
+		return ProjectConfig{}, errors.New(`free_reviewers necesita además "free_providers": true`)
 	}
 	for _, k := range cfg.ApproverKeys {
 		k = strings.TrimSpace(k)
@@ -582,13 +594,14 @@ func LoadProjectConfigFromGit(repo, ref string) (ProjectConfig, error) {
 // Si ninguno define Maturity, fija MaturityProd ("prod"). Levels se toma siempre de base
 // (el archivo) y nunca de overrides. Valida la configuracion resultante.
 func MergeProjectConfig(base, overrides ProjectConfig) (ProjectConfig, error) {
-	// FreeProviders, ApproverKeys, Bastion, ShortLane, Levels e Iris salen siempre de la base:
-	// no hay override. Iris se copia en profundidad y el de overrides se ignora, para que
+	// FreeProviders, FreeReviewers, ApproverKeys, Bastion, ShortLane, Levels e Iris salen
+	// siempre de la base: no hay override. Iris se copia en profundidad y el de overrides se ignora, para que
 	// una rama no pueda activar, ampliar ni relajar las capturas de IRIS.
 	merged := ProjectConfig{
 		Maturity:      strings.TrimSpace(base.Maturity),
 		Levels:        cloneLevels(base.Levels),
 		FreeProviders: base.FreeProviders,
+		FreeReviewers: base.FreeReviewers,
 		ApproverKeys:  append([]string(nil), base.ApproverKeys...),
 		Bastion:       base.Bastion,
 		ShortLane:     base.ShortLane,

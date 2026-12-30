@@ -427,6 +427,47 @@ func TestFreeProvidersOnlyFromBase(t *testing.T) {
 	}
 }
 
+func TestFreeReviewersOnlyFromBase(t *testing.T) {
+	cfg, err := ParseProjectConfig([]byte(`{"free_providers": true, "free_reviewers": true}`))
+	if err != nil || !cfg.FreeReviewers || !cfg.FreeProviders {
+		t.Fatalf("parse: %+v %v", cfg, err)
+	}
+	// free_providers no concede el permiso de revisar.
+	if cfg, err := ParseProjectConfig([]byte(`{"free_providers": true}`)); err != nil || cfg.FreeReviewers {
+		t.Fatalf("ausente debe ser false: %+v %v", cfg, err)
+	}
+	if _, err := ParseProjectConfig([]byte(`{"free_providers": true, "free_reviewers": "si"}`)); err == nil {
+		t.Fatal("un valor no booleano debe rechazarse")
+	}
+	// Las banderas de la CLI (overrides) nunca conceden ni retiran el permiso.
+	both := ProjectConfig{FreeProviders: true, FreeReviewers: true}
+	for _, base := range []ProjectConfig{{}, {FreeProviders: true}} {
+		merged, err := MergeProjectConfig(base, both)
+		if err != nil || merged.FreeReviewers {
+			t.Fatalf("override sobre %+v: %+v %v", base, merged, err)
+		}
+	}
+	merged, err := MergeProjectConfig(both, ProjectConfig{Maturity: "beta"})
+	if err != nil || !merged.FreeReviewers {
+		t.Fatalf("base: %+v %v", merged, err)
+	}
+}
+
+func TestFreeReviewersRequireFreeProviders(t *testing.T) {
+	for _, raw := range []string{`{"free_reviewers": true}`, `{"free_providers": false, "free_reviewers": true}`} {
+		if _, err := ParseProjectConfig([]byte(raw)); err == nil || !strings.Contains(err.Error(), "free_providers") {
+			t.Errorf("%s debe ser un error que nombre free_providers: %v", raw, err)
+		}
+	}
+	// Un free_providers de los overrides no completa el permiso de la base.
+	if _, err := MergeProjectConfig(ProjectConfig{FreeReviewers: true}, ProjectConfig{FreeProviders: true}); err == nil {
+		t.Error("la base sin free_providers debe seguir siendo un error")
+	}
+	if _, err := ParseProjectConfig([]byte(`{"free_reviewers": false}`)); err != nil {
+		t.Errorf("false sin free_providers es válido: %v", err)
+	}
+}
+
 func TestApproverKeys(t *testing.T) {
 	// Clave pública P-256 real escrita por bf-llave (DER SubjectPublicKeyInfo).
 	const key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9Q6cimAc2oIjdJHSm3GGZKj2xSVrMJSG2NqmUQFlsII/I51KYfe/ZT/6gHrQuN6sl7oGBN7dJid52T4NEyNl5Q=="

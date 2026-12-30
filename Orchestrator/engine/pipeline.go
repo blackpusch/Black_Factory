@@ -115,6 +115,9 @@ type run struct {
 	mu           sync.Mutex // eventos desde revisores en paralelo y familias del chef
 	chefFamilies map[string]bool
 	freeAllowed  *bool // permiso de proveedores gratuitos del repo (se lee una vez)
+	// answeredBy es el último agente que respondió en cada rol: la procedencia
+	// de los informes de revisión.
+	answeredBy map[string]Agent
 	// waiting es el record que lee Resume, hasta que la corrida continúa (endWait).
 	waiting     *Record
 	waitingPath string
@@ -266,7 +269,8 @@ func sortedFamilyKeys(m map[string]bool) string {
 }
 
 // chefCandidateAllowed verifica que añadir cand a las familias constructoras de
-// la tarea deje al menos un candidato revisor de otra familia en cada rol reviewer:*.
+// la tarea deje al menos un candidato revisor de otra familia en cada rol
+// reviewer:*. Los gratuitos no cuentan, como en CheckFallbackViability.
 func (r *run) chefCandidateAllowed(cand Agent) error {
 	if !r.o.EnforceDistinct || cand == nil || cand.Family() == "" || cand.Family() == FamilyMock {
 		return nil
@@ -281,7 +285,7 @@ func (r *run) chefCandidateAllowed(cand Agent) error {
 		cands := append([]Agent{r.o.Agents[role]}, r.fallbacksFor(role)...)
 		ok := false
 		for _, rc := range cands {
-			if rc != nil && (rc.Family() == FamilyMock || !fams[rc.Family()]) {
+			if rc != nil && !IsFreeAgent(rc) && (rc.Family() == FamilyMock || !fams[rc.Family()]) {
 				ok = true
 				break
 			}
@@ -343,10 +347,12 @@ type freeIntakeRequest struct {
 // agentWithFree recorre la cadena del rol como agent. En intake, un candidato
 // gratuito con free != nil recibe una carpeta aislada (copia de HEAD y
 // criterios) como único directorio de trabajo, sin AddDirs y con free.prompt;
-// si no se puede preparar, se descarta sin llamarlo. Cualquier error de un
-// gratuito del intake que no sea una cancelación pasa al siguiente candidato;
-// si no queda ninguno, se devuelve la cuota o el tiempo agotado de un no
-// gratuito anterior y, si no lo hubo, el error del gratuito.
+// si no se puede preparar, se descarta sin llamarlo. En reviewer:security y
+// reviewer:quality, un candidato gratuito permitido recibe del mismo modo la
+// carpeta y el prompt de req.freeReview (ver free_reviewer.go). Cualquier error
+// de un gratuito que no sea una cancelación pasa al siguiente candidato; si no
+// queda ninguno, se devuelve la cuota o el tiempo agotado de un no gratuito
+// anterior y, si no lo hubo, el error del gratuito.
 func (r *run) agentWithFree(ctx context.Context, role string, req AgentRequest, free *freeIntakeRequest) (string, error) {
 	return r.agentChain(ctx, role, req, free, r.invokeWithNetworkRetry)
 }
@@ -370,7 +376,7 @@ func (r *run) agentChain(ctx context.Context, role string, req AgentRequest, fre
 		lastReason         string
 		rotatedFromPrimary Agent
 		freeOut            string
-		freeErr            error    // último error de un gratuito del intake
+		freeErr            error    // último error de un gratuito
 		failures           []string // por qué no sirvió cada candidato invocado
 		blind              bool     // alguno no demostró que ve la captura
 	)
@@ -379,9 +385,13 @@ func (r *run) agentChain(ctx context.Context, role string, req AgentRequest, fre
 		if cand == nil {
 			continue
 		}
-		if IsFreeAgent(cand) && (!FreeProviderRoles[role] || !r.freeProvidersAllowed()) {
-			r.logf("%s: %s descartado: proveedor gratuito no permitido aquí (solo intake y retro, y con \"free_providers\": true en el .blackfactory.json del repositorio)", role, cand.Name())
-			continue
+		// BCSX-R29: Revisor gratuito solo con permiso y firma humana
+		isFree := IsFreeAgent(cand)
+		if isFree {
+			if why := r.freeAgentDenied(role, req.freeReview); why != "" {
+				r.logf("%s: %s descartado: proveedor gratuito no permitido aquí (%s)", role, cand.Name(), why)
+				continue
+			}
 		}
 		if role == "chef" && i > 0 {
 			if ferr := r.chefCandidateAllowed(cand); ferr != nil {
@@ -405,19 +415,30 @@ func (r *run) agentChain(ctx context.Context, role string, req AgentRequest, fre
 			r.logf("%s: %s en %s; uso el respaldo %s", role, lastReason, prevName, cand.Name())
 		}
 
-		freeIntake := role == "intake" && IsFreeAgent(cand)
 		var (
 			out string
 			err error
+			// isolate prepara la carpeta aislada de un gratuito y llama a fn con
+			// ella y con su prompt; nil si el candidato recibe lo de siempre. El
+			// permiso ya se comprobó arriba: sin él no se copia nada.
+			isolate func(fn func(dir, prompt string) error) error
 		)
-		if freeIntake && free != nil {
-			// El permiso free_providers ya se comprobó arriba: sin él no se
-			// llega aquí y no se copia nada.
+		switch {
+		case isFree && isReviewer:
+			isolate = func(fn func(dir, prompt string) error) error {
+				return r.withFreeReviewerDir(ctx, *req.freeReview, fn)
+			}
+		case isFree && role == "intake" && free != nil:
+			isolate = func(fn func(dir, prompt string) error) error {
+				return withFreeIntakeDir(ctx, r.o.Repo, free.criteria, func(dir string) error { return fn(dir, free.prompt) })
+			}
+		}
+		if isolate != nil {
 			called := false
-			dirErr := withFreeIntakeDir(ctx, r.o.Repo, free.criteria, func(dir string) error {
+			dirErr := isolate(func(dir, prompt string) error {
 				called = true
 				freq := req
-				freq.WorkDir, freq.AddDirs, freq.Prompt = dir, nil, free.prompt
+				freq.WorkDir, freq.AddDirs, freq.Prompt, freq.freeReview = dir, nil, prompt, nil
 				out, err = call(ctx, role, cand, freq)
 				return nil
 			})
@@ -425,8 +446,13 @@ func (r *run) agentChain(ctx context.Context, role string, req AgentRequest, fre
 				if cerr := ctx.Err(); cerr != nil {
 					return "", cerr
 				}
-				r.logf("%s: %s descartado: no se pudo preparar su carpeta aislada: %v", role, cand.Name(), dirErr)
-				freeOut, freeErr = "", fmt.Errorf("%s (%s): no se pudo preparar la carpeta aislada: %w", cand.Name(), role, dirErr)
+				why := fmt.Errorf("no se pudo preparar su carpeta aislada: %w", dirErr)
+				var private *freePrivacyError
+				if errors.As(dirErr, &private) {
+					why = fmt.Errorf("no se le envió nada: %w", private)
+				}
+				r.logf("%s: %s descartado: %v", role, cand.Name(), why)
+				freeOut, freeErr = "", fmt.Errorf("%s (%s): %w", cand.Name(), role, why)
 				continue
 			}
 			if dirErr != nil {
@@ -439,9 +465,10 @@ func (r *run) agentChain(ctx context.Context, role string, req AgentRequest, fre
 		isTimeout := errors.Is(err, ErrTimeout)
 		notSeen := errors.Is(err, errIrisNotSeen)
 		if err == nil {
+			r.setAnsweredBy(role, cand)
 			return out, nil
 		}
-		if freeIntake {
+		if isFree {
 			if cerr := ctx.Err(); cerr != nil {
 				return out, err
 			}
@@ -1266,21 +1293,24 @@ func (r *run) reviewer(ctx context.Context, p reviewers.PacketInfo, role string)
 	if len(p.Chunks) > 0 {
 		return r.chunkedReviewer(ctx, p, role, man.Worktree, prompt)
 	}
-	feedback := ""
+	feedback, freeFeedback := "", ""
 	for attempt := 0; ; attempt++ {
-		out, err := r.askReviewer(ctx, p, role, man.Worktree, prompt+r.lessons("reviewer")+feedback, irisSeesCapture(p, role))
+		out, err := r.askReviewer(ctx, role, man.Worktree, prompt+r.lessons("reviewer")+feedback, irisSeesCapture(p, role),
+			freeReviewRequest{packet: p, role: role, feedback: freeFeedback})
 		if err != nil {
 			return err
 		}
+		from := r.provenance(role)
 		file := filepath.Join(r.res.TaskDir, "review", role+"_respuesta.md")
 		if err := os.WriteFile(file, []byte(strings.TrimSpace(out)+"\n"), 0o644); err != nil {
 			return err
 		}
-		if _, err := reviewers.Submit(r.res.TaskDir, p.ID, role, file, r.o.Now()); err != nil {
+		if _, err := reviewers.SubmitFrom(r.res.TaskDir, p.ID, role, file, from, r.o.Now()); err != nil {
 			if attempt >= r.o.MaxRetries {
 				return fmt.Errorf("review submit (%s): %w", role, err)
 			}
 			feedback = retryFeedback(err, out)
+			freeFeedback = freeReviewFeedback(from, feedback)
 			continue
 		}
 		return nil
@@ -1289,22 +1319,25 @@ func (r *run) reviewer(ctx context.Context, p reviewers.PacketInfo, role string)
 
 // askReviewer hace una pregunta a un revisor con el contexto de lectura de la
 // tarea; con visual, además con las imágenes de IRIS y la prueba de que las ve.
-func (r *run) askReviewer(ctx context.Context, p reviewers.PacketInfo, role, worktree, prompt string, visual bool) (string, error) {
+// Un candidato gratuito recibe free en lugar de ese contexto y de prompt.
+func (r *run) askReviewer(ctx context.Context, role, worktree, prompt string, visual bool, free freeReviewRequest) (string, error) {
 	dirs := []string{worktree, r.res.TaskDir, r.o.Vault, r.o.FactoryRoot, filepath.Dir(r.res.Doc)}
 	// BCSX-R28: Los revisores de interfaz ven la captura
 	if visual {
-		return r.readOnlySeeing(ctx, "reviewer:"+role, dirs, prompt, p)
+		return r.readOnlySeeing(ctx, "reviewer:"+role, dirs, prompt, free.packet)
 	}
-	return r.readOnly(ctx, "reviewer:"+role, dirs, prompt)
+	return r.readOnlyRequest(ctx, "reviewer:"+role, AgentRequest{AddDirs: dirs, Prompt: prompt, freeReview: &free}, nil)
 }
 
 // chunkedReviewer revisa un diff grande por trozos (BCSX-R25): una pasada del
 // mismo revisor por cada review/packet-NN.md, cada respuesta validada (y
 // corregida por el revisor si hace falta) y todas fundidas en un solo informe
 // con reviewers.MergeChunkReports antes de entregarlo. Las imágenes de IRIS y
-// la prueba de que se ven van solo en la primera pasada.
+// la prueba de que se ven van solo en la primera pasada. Si un revisor gratuito
+// hizo alguna pasada, el informe fundido es de un revisor gratuito.
 func (r *run) chunkedReviewer(ctx context.Context, p reviewers.PacketInfo, role, worktree, prompt string) error {
 	var parts []string
+	var from reviewers.Provenance
 	for i, chunk := range p.Chunks {
 		chunkPrompt := prompt + reviewerChunkPrompt(i+1, len(p.Chunks), filepath.Join(r.res.TaskDir, "review", chunk))
 		visual := irisSeesCapture(p, role) && i == 0
@@ -1313,19 +1346,25 @@ func (r *run) chunkedReviewer(ctx context.Context, p reviewers.PacketInfo, role,
 		} else if irisSeesCapture(p, role) {
 			chunkPrompt += irisOtherChunksNote
 		}
-		feedback := ""
+		feedback, freeFeedback := "", ""
 		for attempt := 0; ; attempt++ {
-			out, err := r.askReviewer(ctx, p, role, worktree, chunkPrompt+r.lessons("reviewer")+feedback, visual)
+			out, err := r.askReviewer(ctx, role, worktree, chunkPrompt+r.lessons("reviewer")+feedback, visual,
+				freeReviewRequest{packet: p, role: role, chunk: i + 1, feedback: freeFeedback})
 			if err != nil {
 				return err
 			}
+			passFrom := r.provenance(role)
 			out = strings.TrimSpace(out)
 			if _, _, _, err := reviewers.ValidateReport(p, out); err != nil {
 				if attempt >= r.o.MaxRetries {
 					return fmt.Errorf("review submit (%s, trozo %d): %w", role, i+1, err)
 				}
 				feedback = retryFeedback(err, out)
+				freeFeedback = freeReviewFeedback(passFrom, feedback)
 				continue
+			}
+			if !from.Free {
+				from = passFrom
 			}
 			parts = append(parts, out)
 			break
@@ -1339,7 +1378,7 @@ func (r *run) chunkedReviewer(ctx context.Context, p reviewers.PacketInfo, role,
 	if err := os.WriteFile(file, []byte(merged), 0o644); err != nil {
 		return err
 	}
-	if _, err := reviewers.Submit(r.res.TaskDir, p.ID, role, file, r.o.Now()); err != nil {
+	if _, err := reviewers.SubmitFrom(r.res.TaskDir, p.ID, role, file, from, r.o.Now()); err != nil {
 		return fmt.Errorf("review submit (%s, informe fundido): %w", role, err)
 	}
 	return nil

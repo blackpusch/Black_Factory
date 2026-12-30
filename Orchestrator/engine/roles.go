@@ -50,15 +50,22 @@ func (r *run) readOnly(ctx context.Context, role string, contextDirs []string, p
 // carpeta aislada como único directorio de trabajo y free.prompt (al que se
 // añade la misma nota de datos).
 func (r *run) readOnlyWithFree(ctx context.Context, role string, contextDirs []string, prompt string, free *freeIntakeRequest) (string, error) {
+	if free != nil {
+		free = &freeIntakeRequest{prompt: free.prompt + dataNote, criteria: free.criteria}
+	}
+	return r.readOnlyRequest(ctx, role, AgentRequest{AddDirs: contextDirs, Prompt: prompt}, free)
+}
+
+// readOnlyRequest ejecuta req desde un directorio temporal vacío, con la nota
+// de datos al final del prompt.
+func (r *run) readOnlyRequest(ctx context.Context, role string, req AgentRequest, free *freeIntakeRequest) (string, error) {
 	tmp, err := os.MkdirTemp("", "bf-"+strings.ReplaceAll(role, ":", "-")+"-")
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(tmp)
-	if free != nil {
-		free = &freeIntakeRequest{prompt: free.prompt + dataNote, criteria: free.criteria}
-	}
-	return r.agentWithFree(ctx, role, AgentRequest{WorkDir: tmp, AddDirs: contextDirs, Prompt: prompt + dataNote}, free)
+	req.WorkDir, req.Prompt = tmp, req.Prompt+dataNote
+	return r.agentWithFree(ctx, role, req, free)
 }
 
 // extractJSON decodifica el primer objeto JSON de la respuesta de un agente.
