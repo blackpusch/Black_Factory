@@ -360,17 +360,6 @@ func TestPipelineFiltersFreeAgents(t *testing.T) {
 	}
 }
 
-// retryTextBusyOut reintenta como retryTextBusy, devolviendo la salida.
-func retryTextBusyOut(fn func() (string, error)) (string, error) {
-	var out string
-	err := retryTextBusy(func() error {
-		var err error
-		out, err = fn()
-		return err
-	})
-	return out, err
-}
-
 // ---------------------------------------------------------------- intake gratuito
 
 // Estas pruebas no son paralelas: cambian freeIntakeTempParent y ejecutan

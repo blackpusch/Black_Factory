@@ -358,17 +358,6 @@ func bancoPrepararCaso(t *testing.T, c bancoCaso, role, root string) bancoEspaci
 	return e
 }
 
-func bancoCasoPorNombre(t *testing.T, name string) bancoCaso {
-	t.Helper()
-	for _, c := range bancoCasos() {
-		if c.Nombre == name {
-			return c
-		}
-	}
-	t.Fatalf("no hay caso %q", name)
-	return bancoCaso{}
-}
-
 // bancoLineasPropias son las líneas de texto (sin sangría, de 16 caracteres o
 // más) que no están en conocidas: lo que delataría ese texto si apareciera.
 func bancoLineasPropias(texto string, conocidas map[string]bool) []string {
